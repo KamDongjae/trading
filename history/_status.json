@@ -469,115 +469,115 @@
  },
  "upbit_STEEM_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:35:55"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:35:39"
  },
  "upbit_STEEM_1h": {
   "complete_back": true,
-  "rows": 18674,
+  "rows": 18694,
   "first": "2024-10-05T13:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:35:56"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:41"
  },
  "upbit_TFUEL_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:35:58"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:35:44"
  },
  "upbit_TFUEL_1h": {
   "complete_back": true,
-  "rows": 18451,
+  "rows": 18472,
   "first": "2024-10-08T15:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:35:59"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:45"
  },
  "upbit_THETA_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:01"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:35:48"
  },
  "upbit_THETA_1h": {
   "complete_back": true,
-  "rows": 18435,
+  "rows": 18455,
   "first": "2024-10-12T10:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:02"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:50"
  },
  "upbit_TRX_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:03"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:35:52"
  },
  "upbit_TRX_1h": {
   "complete_back": true,
-  "rows": 18681,
+  "rows": 18702,
   "first": "2024-10-08T11:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:06"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:54"
  },
  "upbit_VET_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:07"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:35:56"
  },
  "upbit_VET_1h": {
   "complete_back": true,
-  "rows": 18676,
+  "rows": 18697,
   "first": "2024-10-07T21:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:08"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:58"
  },
  "upbit_WAVES_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:10"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:36:00"
  },
  "upbit_WAVES_1h": {
   "complete_back": true,
-  "rows": 18674,
+  "rows": 18695,
   "first": "2024-10-07T21:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:12"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:36:01"
  },
  "upbit_WAXP_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:14"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:36:03"
  },
  "upbit_WAXP_1h": {
   "complete_back": true,
-  "rows": 18652,
+  "rows": 18673,
   "first": "2024-10-05T08:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:16"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:36:06"
  },
  "upbit_XRP_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:20"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:36:11"
  },
  "upbit_XRP_1h": {
   "complete_back": true,
-  "rows": 18682,
+  "rows": 18703,
   "first": "2024-10-08T20:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:22"
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:36:13"
  },
  "upbit_ZIL_1d": {
   "complete_back": true,
@@ -595,22 +595,22 @@
  },
  "upbit_ZRX_1d": {
   "complete_back": true,
-  "rows": 1245,
+  "rows": 1246,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-11-27T00:00:00",
-  "updated": "2026-11-28 06:36:23"
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:36:14"
  },
  "upbit_ZRX_1h": {
   "complete_back": true,
-  "rows": 18425,
+  "rows": 18443,
   "first": "2024-10-09T11:00:00",
-  "last": "2026-11-27T21:00:00",
-  "updated": "2026-11-28 06:36:24"
+  "last": "2026-11-28T17:00:00",
+  "updated": "2026-11-29 03:36:16"
  },
  "_last_run": {
-  "finished": "2026-11-28 06:36:24",
-  "tickers": 40,
-  "seconds": 237
+  "finished": "2026-11-29 03:36:16",
+  "tickers": 44,
+  "seconds": 827
  },
  "upbit_HIVE_1d": {
   "complete_back": true,
@@ -636,22 +636,22 @@
   "missing": true
  },
  "bithumb_XPR_1d": {
-  "rows": 211,
+  "rows": 212,
   "first": "2026-05-01T15:00:00",
-  "last": "2026-11-27T15:00:00",
+  "last": "2026-11-28T15:00:00",
   "legacy": true,
-  "updated": "2026-11-28 06:36:18",
+  "updated": "2026-11-29 03:36:08",
   "complete_back": false
  },
  "upbit_XPR_1h": {
   "missing": true
  },
  "bithumb_XPR_1h": {
-  "rows": 448,
+  "rows": 468,
   "first": "2026-11-08T03:00:00",
-  "last": "2026-11-27T21:00:00",
+  "last": "2026-11-28T18:00:00",
   "legacy": true,
-  "updated": "2026-11-28 06:36:20",
+  "updated": "2026-11-29 03:36:10",
   "complete_back": false
  },
  "bithumb_ZIL_1d": {
@@ -707,5 +707,19 @@
   "first": "2024-11-23T19:00:00",
   "last": "2026-11-28T18:00:00",
   "updated": "2026-11-29 03:30:48"
+ },
+ "upbit_SOL_1d": {
+  "complete_back": true,
+  "rows": 1200,
+  "first": "2023-08-17T00:00:00",
+  "last": "2026-11-28T00:00:00",
+  "updated": "2026-11-29 03:32:23"
+ },
+ "upbit_SOL_1h": {
+  "complete_back": true,
+  "rows": 17600,
+  "first": "2024-11-23T21:00:00",
+  "last": "2026-11-28T18:00:00",
+  "updated": "2026-11-29 03:35:38"
  }
 }
