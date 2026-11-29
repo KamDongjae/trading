@@ -1,9 +1,9 @@
 {
- "ts": "2026-11-30 05:31:29",
+ "ts": "2026-11-30 06:11:59",
  "pid": 20768,
  "data_dir": "/storage/emulated/0/Documents",
- "balance": 202.57,
- "n_positions": 26,
+ "balance": 224.54,
+ "n_positions": 25,
  "positions": [
   {
    "ticker": "PENDLE",
@@ -172,14 +172,6 @@
    "leverage": 3,
    "entry_price": 3.4519959999999994,
    "entry_time": "2026-11-28 00:02:13"
-  },
-  {
-   "ticker": "AVA",
-   "type": "short",
-   "amount": 31.0,
-   "leverage": 3,
-   "entry_price": 0.2289858,
-   "entry_time": "2026-11-28 05:35:20"
   },
   {
    "ticker": "ACE",
