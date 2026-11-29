@@ -4038,18 +4038,20 @@ def _regime_of(exchange):
 
 def apply_prob_filter(results, exchange='bithumb'):
     """results 전체에 p_up을 채우고, 확률이 판정 방향과 안 맞으면 판정을 대기로 내린다."""
+    skipped = {r['ticker'] for r in results if r.get('_entry_age_blocked')}
+    prediction_args = {'eligible_tickers': {r['ticker'] for r in results} - skipped} if skipped else {}
     try:
-        if prob_model is not None:
+        if prob_model is not None and len(skipped) < len(results):
             prof = _pm_profile(exchange)  # [2026-11-23] 바이낸스 탭 — 바이낸스 전용 모델
             if prof == 'krw':
-                prob_model.predict(results)
+                prob_model.predict(results, **prediction_args)
             else:
-                prob_model.predict(results, profile=prof)
+                prob_model.predict(results, profile=prof, **prediction_args)
             # [2026-11-26 수동, 사용자 요청] 바이낸스 탭 롱은 원화 모델(IC 0.22, V3는 0.06)의 p_up·exp4로 판정 — 숏은 V3 그대로
             if exchange == 'binance' and BINANCE_LONG_MODEL == 'krw' and prof != 'krw':
                 _tmp = [{'ticker': r.get('ticker'), '_pmf': r.get('_pmf')} for r in results if r.get('_pmf')]
                 if _tmp:
-                    prob_model.predict(_tmp)
+                    prob_model.predict(_tmp, **prediction_args)
                     _km = {d['ticker']: (d.get('p_up'), d.get('exp4')) for d in _tmp}
                     for r in results:
                         r['p_up_krw'], r['exp4_krw'] = _km.get(r.get('ticker'), (None, None))
@@ -4070,6 +4072,9 @@ def apply_prob_filter(results, exchange='bithumb'):
         mkt_r4 = mkt_r24 = None
     for r in results:
         r.pop('_pmf', None)
+        if r.pop('_entry_age_blocked', False):
+            r['verdict'], r['verdict_raw'], r['verdict_reason_raw'] = '', '', ''
+            continue
         p = r.get('p_up')
         if p is None:
             _long_reject(r, '모델 확률 없음')
@@ -5352,8 +5357,17 @@ def _process_ticker_binance_raw(ticker):
 
 def process_ticker_binance(ticker):
     r = _process_ticker_binance_raw(ticker)
-    if r:
-        r['verdict'], r['verdict_reason'] = calc_verdict(r)
+    if not r:
+        return r
+    if BINANCE_UNIVERSE == 'v3':
+        days = _binance_listing_days(ticker)
+        if days is None or days < BINANCE_V3_MIN_LISTING_D:
+            r['_entry_age_blocked'] = True
+            r['verdict'] = ''
+            r['verdict_reason'] = (f"상장 {days}일({BINANCE_V3_MIN_LISTING_D}일 미만)"
+                                   if days is not None and days >= 0 else "상장일 확인 안 됨")
+            return r
+    r['verdict'], r['verdict_reason'] = calc_verdict(r)
     return r
 
 
