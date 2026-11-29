@@ -323,8 +323,7 @@ bank_total_deposit = 0.0
 bank_total_spent = 0.0
 fng_value = None
 fng_class = ""
-ALLOWED_INTERVALS = ["1h", "2h", "6h", "12h"]
-CHART_INTERVALS = ["10m", "30m", "1h", "2h", "6h", "12h"]  # 차트 팝업 전용(기준봉 전환 버튼과는 별개)
+CHART_INTERVALS = ["10m", "30m", "1h", "2h", "6h", "12h"]  # 차트 팝업 전용
 
 def _f(v, default=0.0):
     try:
@@ -367,6 +366,7 @@ def read_market_snapshot(path=None):
             for r in reader:
                 rows.append({
                     'ticker': r.get('ticker', ''),
+                    'interval': r.get('interval'),
                     'price': _f(r.get('price')),
                     'price_usd': _f(r.get('price_usd')) if r.get('price_usd') not in (None, '',) else None,
                     'chg_24h': _f(r.get('chg_24h'), 0),
@@ -800,18 +800,8 @@ class TradingClient:
         self._auto_last_seen = self._load_auto_seen()  # [2026-11-23] (거래소, 티커, 방향) -> 마지막으로 본 시각(파일 유지)
         self._auto_liq = self._load_auto_liq()          # [2026-11-23] 강제청산 누적 기록
 
-        # 타임프레임(계산 기준 캔들) 전환 버튼 — 테이블 바로 위
         tf_bar = tk.Frame(self.root)
         tf_bar.pack(side="top", fill="x", padx=4, pady=(2, 0))
-        tk.Label(tf_bar, text="기준봉:", font=("Arial", self.FONT_SMALL, "bold")).pack(side="left", padx=(2, 4))
-        self._tf_btn_widgets = {}
-        for iv in ALLOWED_INTERVALS:
-            b = tk.Label(tf_bar, text=iv, font=("Arial", self.FONT_SMALL, "bold"), bg="#eeeeee", fg="black",
-                         relief="raised", bd=1, cursor="hand2", padx=8, pady=2)
-            b.pack(side="left", padx=2)
-            b.bind("<ButtonRelease-1>", lambda e, i=iv: self.set_interval(i))
-            self._tf_btn_widgets[iv] = b
-        self._last_interval_shown = None
 
         tk.Label(tf_bar, text="검색:", font=("Arial", self.FONT_SMALL, "bold")).pack(side="left", padx=(10, 3))
         self.search_entry = tk.Entry(tf_bar, font=("Arial", self.FONT_SMALL), width=10)
@@ -1987,8 +1977,6 @@ class TradingClient:
                 rows, score_time, price_time = res
                 self._market_mtime = mt
                 self._render_table(rows)
-                if current_interval != self._last_interval_shown:
-                    self._highlight_interval_buttons(current_interval)
         age = time.time() - mt if mt else 1e9
         ex_label = EXCHANGE_LABELS.get(self.current_exchange, self.current_exchange)  # [2026-11-23] 바이낸스 탭
         if age > STALE_SEC:
@@ -2931,20 +2919,6 @@ class TradingClient:
         if amount and amount > 0:
             self._send_and_wait('bank_withdraw', amount=amount, label="외부통장 출금")
 
-    def set_interval(self, interval):
-        # 즉시 버튼 색을 눌린 것처럼 바꿔 반응성을 주고(서버 응답은 비동기),
-        # 실제 확정 색상은 다음 poll_files에서 서버가 돌려준 interval로 재반영된다.
-        self._highlight_interval_buttons(interval)
-        self._send_and_wait('set_interval', ticker=interval, label=f"기준봉 {interval} 전환")
-
-    def _highlight_interval_buttons(self, active_interval):
-        for iv, btn in self._tf_btn_widgets.items():
-            if iv == active_interval:
-                self._cfg(btn, bg="#1a7abf", fg="white")
-            else:
-                self._cfg(btn, bg="#eeeeee", fg="black")
-        self._last_interval_shown = active_interval
-
     def reset_balance(self):
         if not messagebox.askyesno(
             "잔고 리셋",
@@ -3506,6 +3480,8 @@ class TradingClient:
         ex = ex or self.current_exchange
         if not data_list:
             return  # [2026-11-23] 빈 스냅샷(서버 재시작 직후 "0개")으로 기준을 잡지 않음
+        if any(row.get('interval') != '1h' for row in data_list):
+            return  # 재시작 직후에도 이전 기준봉 스냅샷으로 주문하지 않는다.
         cur = {}
         rows_by_t = {}  # [2026-11-22 수동] 바이낸스 선물 여부(liq_risk NOFUT) 확인용
         for row in data_list:
@@ -4423,7 +4399,7 @@ class TradingClient:
                         "히스토리가 아직 안 쌓인 직후(서버/앱 재시작 직후)엔 중간값으로 보수적 처리된다."),
             ("차트 보기", "포지션 카드 탭, 또는 코인탭 하단 '차트' 버튼(티커 입력칸 값 기준)으로 차트 팝업이 "
                     "뜹니다. 시간봉 버튼: 10분/30분/1시간/2시간/6시간/12시간(2026-07-19, 10분·30분 추가). "
-                    "이 시간봉은 점수계산 기준(화면 상단 '기준봉' 버튼)과는 완전히 별개입니다."),
+                    "차트의 시간봉 선택은 차트에만 적용됩니다. 점수와 자동진입은 1시간봉을 사용합니다."),
             ("기록 보기", "청산된 거래 내역을 봅니다. '청산 기록 초기화' 버튼(2026-07-19 추가)으로 이 "
                     "기록만 지울 수 있고, 보유 중인 포지션은 전혀 영향받지 않습니다(별도로 관리됨)."),
             ("카드 조작", "탭 1번: 티커 자동 입력. 더블탭: 상단 고정/해제. "

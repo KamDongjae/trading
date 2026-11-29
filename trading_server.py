@@ -162,9 +162,8 @@ DATA_FILE = os.path.join(SCRIPT_DIR, "simulation_data_usd.csv")
 PRICE_INTERVAL = 2
 SCORE_INTERVAL = 10
 MAX_WORKERS = 8
-ALLOWED_INTERVALS = ["1h", "2h", "6h", "12h"]   # 클라이언트 버튼으로 전환 가능한 계산 기준 캔들("기준봉")
 CHART_INTERVALS = ["10m", "30m", "1h", "2h", "6h", "12h"]  # 포지션/티커 차트 팝업 전용(계산 기준봉과는 별개)
-CANDLE_INTERVAL = "1h"   # 점수 계산에 쓰는 기준 캔들. srv_set_interval()로 실행 중에도 전환 가능
+CANDLE_INTERVAL = "1h"   # 점수와 진입 판정에 사용하는 고정 기준봉
                           # (빗썸이 2h를 직접 지원하지 않아 2h는 1h 캔들 2개를 합쳐 재구성한다)
 CVD_WINDOW_CANDLES = 2   # CANDLE_INTERVAL 기준 캔들 개수(예: 1h면 최근 2시간, 6h면 최근 12시간)
 
@@ -5764,19 +5763,9 @@ def srv_reset_history():
     return False, f"기록 초기화 실패(3회 재시도 후에도 확인 안 됨): {last_err}"
 
 def srv_set_interval(interval):
-    """
-    계산 기준 캔들 간격을 전환한다 (1h/2h/6h/12h). 클라이언트의 타임프레임
-    버튼이 여기로 명령을 보낸다. 즉시 반영되며, 다음 score_updater 사이클
-    (SCORE_INTERVAL 초 이내)부터 새 간격으로 계산된 지표/점수가 나온다.
-    """
-    global CANDLE_INTERVAL
+    """이전 클라이언트의 기준봉 요청에도 고정 계산 간격을 유지한다."""
     interval = (interval or "").strip().lower()
-    if interval not in ALLOWED_INTERVALS:
-        return False, f"지원하지 않는 간격: {interval} (허용: {', '.join(ALLOWED_INTERVALS)})"
-    if interval == CANDLE_INTERVAL:
-        return True, f"이미 {interval} 기준입니다"
-    CANDLE_INTERVAL = interval
-    return True, f"계산 기준을 {interval}로 전환했습니다 (다음 갱신부터 반영)"
+    return interval == CANDLE_INTERVAL, f"점수와 자동진입 기준봉은 {CANDLE_INTERVAL}로 고정입니다"
 
 def srv_set_margin_mode(mode):
     """
