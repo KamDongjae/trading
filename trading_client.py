@@ -94,6 +94,8 @@ AUTO_RESIGNAL_GAP_H = 6
 AUTO_BEAR_REGIME_EX = "binance"
 AUTO_LIQ_BLOCK_H = 168  # [2026-11-24 수동, 사용자 요청] 48h→7일(168h). 바이낸스 백테스트(원화 코인): 청산 14→11, $+564→$+613, 최악월 -$69→-$18. 되돌리기: 48 또는 backups\20261124_liq_block_7d\trading_client.py
 AUTO_POS_FILE = os.path.join(SCRIPT_DIR, "auto_entry_positions.json")  # 자동진입으로 산 포지션(정리 예정 시각)
+AUTO_POS_MISS_SEC = 90  # [2026-11-30] 계좌에서 이 시간(초) 넘게 연속으로 안 보여야 자동진입 목록에서 지움
+AUTO_POS_MISS_N = 5     # [2026-11-30] 그리고 이 횟수 이상 연속 확인(2초 주기)
 # [2026-11-22 수동, 사용자 요청] Claude 보고용 사본 — 1분마다 trading\\claude_view\\ 에 자동진입 기록 복사 + client_status.json
 CLAUDE_VIEW = True
 CLAUDE_VIEW_SEC = 60
@@ -3737,11 +3739,26 @@ class TradingClient:
         held = set(pos_map)
         changed = False
         now = time.time()
+        # [2026-11-30 수동, 사용자 요청] 자동진입 목록 통째 삭제 버그 방지 — 서버가 계좌 파일을 쓰는 도중 읽으면
+        # 포지션이 0개로 읽혀 자동진입 포지션이 전부 '수동'이 되고 48h 자동정리가 안 됐음(11/26 ZIL, 11/28 22개).
+        # 이제 계좌에서 AUTO_POS_MISS_SEC초 넘게·AUTO_POS_MISS_N번 연속 안 보일 때만 목록에서 지운다.
+        # 되돌리기: backups\20261130_auto_pos_guard\trading_client.py
+        miss = getattr(self, '_auto_miss', None)
+        if miss is None:
+            miss = self._auto_miss = {}
+        for t in list(miss):
+            if t in held or t not in self._auto_pos:
+                miss.pop(t, None)
         for t, info in list(self._auto_pos.items()):
             if t not in held:
                 if t not in self._auto_closing and now - info.get('t', now) > 120:
-                    del self._auto_pos[t]   # 진입 직후 스냅샷 반영 전(2분)엔 지우지 않음
-                    changed = True
+                    first, cnt = miss.get(t, (now, 0))
+                    cnt += 1
+                    miss[t] = (first, cnt)
+                    if cnt >= AUTO_POS_MISS_N and now - first >= AUTO_POS_MISS_SEC:
+                        del self._auto_pos[t]   # 진입 직후 스냅샷 반영 전(2분)엔 지우지 않음
+                        miss.pop(t, None)
+                        changed = True
                 continue
             h = float(info.get('hold_h', 0) or 0)
             if t in self._auto_closing:
