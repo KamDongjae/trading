@@ -2,3 +2,6 @@ __pycache__/
 *.csv
 *.pdf0
 
+
+/claude_view/server_status.json
+/regime_state.json
