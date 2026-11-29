@@ -1,6 +1,6 @@
 {
- "ts": "2026-11-30 07:06:12",
- "pid": 16884,
+ "ts": "2026-11-30 07:41:58",
+ "pid": 14484,
  "data_dir": "/storage/emulated/0/Documents",
  "auto_entry": {
   "on": true,
@@ -15,7 +15,7 @@
   "skip_bear_long": true,
   "strong_x2": true
  },
- "auto_status_text": "07:02 AVA SHORT 진입",
+ "auto_status_text": "",
  "balance": 194.5,
  "n_positions": 26
 }
