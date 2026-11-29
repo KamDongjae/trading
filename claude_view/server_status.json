@@ -1,9 +1,9 @@
 {
- "ts": "2026-11-29 20:37:17",
+ "ts": "2026-11-29 21:11:40",
  "pid": 20768,
  "data_dir": "/storage/emulated/0/Documents",
- "balance": 232.61,
- "n_positions": 25,
+ "balance": 202.57,
+ "n_positions": 26,
  "positions": [
   {
    "ticker": "PENDLE",
@@ -204,6 +204,14 @@
    "leverage": 3,
    "entry_price": 0.01159824,
    "entry_time": "2026-11-29 00:02:05"
+  },
+  {
+   "ticker": "LDO",
+   "type": "short",
+   "amount": 30.0,
+   "leverage": 3,
+   "entry_price": 0.2446752,
+   "entry_time": "2026-11-29 21:02:04"
   }
  ],
  "note": "모의 서버 상태 사본. 실시간 손익은 server_account.csv, 청산 기록은 trade_history_usd.csv"
