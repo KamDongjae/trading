@@ -21,8 +21,12 @@ function Kill-Tree($names, $pattern, $label) {
   foreach ($p in $targets) {
     if (-not (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)) { continue }
     "$label : pid $($p.ProcessId) 종료 ($($p.Name))"
-    & taskkill /PID $p.ProcessId /T /F | Out-Null
-    if ($LASTEXITCODE -ne 0 -and (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)) {
+    # [2026-11-30] 앞 pid의 /T(자식까지 종료)로 이미 꺼진 pid면 taskkill이 오류를 내는데, Stop 모드에선 그 오류로 스크립트가 멈춰 서버만 꺼진 채 남았음 → 오류 무시하고 실제로 살아 있을 때만 실패 처리
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & taskkill /PID $p.ProcessId /T /F 2>&1 | Out-Null } catch {}
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $eap
+    if ($code -ne 0 -and (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)) {
       throw "$label 종료 실패 (pid $($p.ProcessId))"
     }
   }
