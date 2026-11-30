@@ -39,6 +39,10 @@ def main():
     ap.add_argument('--months', type=int, default=12)
     ap.add_argument('--cuts', type=float, nargs='+', default=CUTS)
     ap.add_argument('--result-json', type=Path)
+    ap.add_argument('--min-listing-days', type=int)
+    ap.add_argument('--atr-max', type=float)
+    ap.add_argument('--server-baseline-cut', type=float)
+    ap.add_argument('--entry-rule', default='True')
     a = ap.parse_args()
     t0 = time.time()
     with open(os.path.join(b2.BIN_DIR, '_symbols.json'), encoding='utf-8') as f:
@@ -76,7 +80,8 @@ def main():
     runs = []
     for c in a.cuts:
         b3.EXP4_MAX = c
-        ev = b14.events(P, 'short')
+        ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
+                        entry_rule=a.entry_rule if a.entry_rule != 'True' else None)
         tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT)
         s = b2.stats(tr, split)
         hs = b12.half_stats(tr, split)
@@ -86,15 +91,21 @@ def main():
     b3.EXP4_MAX = orig
     if a.result_json:
         candidates = []
-        for cut, signals, stats, _, drawdown, _ in runs:
+        for cut, signals, stats, half_stats, drawdown, _ in runs:
             metrics = {key: float(value) if pd.notna(value) else None
                        for key, value in stats.items()}
-            candidates.append({'cut': cut, 'signals': signals, 'metrics': metrics,
+            halves = {half: {key: float(value) if pd.notna(value) else None
+                             for key, value in stats.items()}
+                      for half, stats in half_stats.items()}
+            candidates.append({'cut': cut, 'signals': signals, 'metrics': metrics, 'halves': halves,
                                'max_drawdown_usd': float(drawdown)})
         write_json(a.result_json, {
             'date': a.result_json.stem, 'engine': 'binance_backtest16',
             'data_start': test_start.isoformat(), 'data_end': end.isoformat(),
             'prediction_end': P['ts'].max().isoformat() if not P.empty else None,
+            'server_profile': {'min_listing_days': a.min_listing_days, 'atr_max': a.atr_max,
+                               'baseline_cut': a.server_baseline_cut},
+            'entry_rule': a.entry_rule,
             'split': split.isoformat(), 'months': a.months, 'candidates': candidates,
         })
         return 0

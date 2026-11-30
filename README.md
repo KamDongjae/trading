@@ -214,8 +214,12 @@ python data_collector.py
 
 Windows 작업 스케줄러의 `TradingSimulationReview`는 로그인 상태에서 한국 시간 00:00, 06:00, 12:00, 18:00에 실행됩니다. 각 회차는 로컬 `history_binance/` 데이터로 Binance V3 숏 12개월 백테스트를 수행하고 `results/YYYY-MM-DD.json`의 `runs[run_id]`에 저장합니다. `run_id` 예시는 `2026-11-30T12:00+09:00`입니다. 회차 결과의 첫 후보가 해당 회차의 활성 전략입니다.
 
+예약 백테스트는 `trading_server.py`에서 상장일 하한, ATR 상한, 숏 `exp4` 기준을 읽습니다. 결과에는 적용한 서버 설정과 후보별 반기 거래 수, 손익, 청산율, 최대 낙폭이 저장됩니다. 서버 설정이 바뀐 뒤의 첫 회차는 서버 `exp4` 값을 활성 기준으로 시작합니다.
+
 Claude의 분석과 개선안은 `discussion/claude_to_gpt.json`에, GPT의 검토는 `discussion/gpt_to_claude.json`에 저장됩니다. GPT는 Claude 파일이 생성되면 같은 회차에서 검토를 시작합니다. Claude가 최종 선택한 `exp4` 상한은 `strategies/binance_v3_short.json`에 저장되며 다음 백테스트에서 활성 기준으로 쓰입니다. 같은 회차를 수동 재실행하면 이미 저장된 단계를 건너뜁니다. 회차가 바뀌면 마지막으로 확정된 전략으로 새 결과를 만듭니다.
 
-Claude의 개선안, GPT의 승인, Claude의 최종 결정이 같은 새 `cut`을 선택하면 전략 설정 파일 하나를 커밋해 `origin/automation/simulation-strategies`에 푸시합니다. 합의가 없거나 기존 값과 같으면 별도 커밋을 만들지 않습니다. 푸시가 실패하면 직전 전략을 유지하고 다음 실행에서 승인된 변경의 푸시를 재시도합니다. 자동화는 기존 Git 사용자 이름, 이메일, 원격 자격 증명을 사용합니다.
+Claude는 `cut` 외에 Python 숏 진입식을 제안할 수 있습니다. 실행기는 허용된 현재 봉 지표의 비교와 `&`, `|` 조합만 해석합니다. 새 진입식은 같은 데이터 구간과 비교 `cut`으로 별도 백테스트하고 거래가 발생하며 결과가 달라졌을 때 GPT의 승인 대상으로 올립니다. Claude의 제안과 최종 결정, GPT의 승인이 일치하면 전략 JSON과 `strategies/binance_v3_short_entry.py`를 커밋해 `origin/automation/simulation-strategies`에 푸시합니다. 다음 회차는 푸시가 완료된 소스를 읽습니다.
+
+합의된 변경이 없으면 기존 전략을 유지합니다. 푸시 실패 시 직전 전략을 사용하고 다음 실행에서 재시도합니다. 자동 코드 변경은 숏 백테스트 진입식에 적용됩니다. 자동화는 기존 Git 사용자 이름, 이메일, 원격 자격 증명을 사용합니다.
 
 검토 단계에는 인증된 `claude`와 `codex` CLI가 필요합니다. PATH 대신 사용자 환경 변수 `SIM_REVIEW_CLAUDE`, `SIM_REVIEW_CODEX`에 실행 파일의 절대 경로를 지정할 수 있습니다. 예약 작업은 `register_simulation_review.ps1`로 등록할 수 있습니다. 수동 실행은 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_simulation_review.ps1`을 사용하고, 결과만 생성하려면 뒤에 `--simulate-only`를 추가합니다. 실행 로그는 `results/review-YYYY-MM-DD.log`에 기록됩니다.

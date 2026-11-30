@@ -1,6 +1,7 @@
 """Daily Binance V3 short simulation and Claude/Codex review (Windows)."""
 
 import argparse
+import ast
 import json
 import math
 import os
@@ -11,14 +12,37 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
+from strategy_rules import DEFAULT_RULE, FEATURES, RULE_PATH, normalize_rule, read_rule, rule_source
 
 ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
-DEFAULT_CUT = -0.5
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 6
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 PUBLISH_REF = "refs/heads/automation/simulation-strategies"
+
+
+def server_profile(root):
+    names = {
+        "BINANCE_V3_MIN_LISTING_D": "min_listing_days",
+        "BINANCE_V3_ATR_MAX": "atr_max",
+        "BINANCE_V3_SHORT_EXP4_MAX": "baseline_cut",
+    }
+    profile = {}
+    source = ast.parse((root / "trading_server.py").read_text(encoding="utf-8-sig"))
+    for node in source.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in names:
+                    profile[names[target.id]] = ast.literal_eval(node.value)
+    if profile.keys() != set(names.values()):
+        raise ValueError("Missing server settings for the Binance V3 short backtest")
+    days, atr, cut = (profile[key] for key in ("min_listing_days", "atr_max", "baseline_cut"))
+    if type(days) is not int or days <= 0 or type(atr) not in (int, float) or not 0 < atr < math.inf:
+        raise ValueError("Invalid Binance V3 server guard settings")
+    if type(cut) not in (int, float) or not -math.inf < cut < 0:
+        raise ValueError("Invalid Binance V3 server short threshold")
+    return profile
 
 
 def read_json(path):
@@ -26,14 +50,17 @@ def read_json(path):
 
 
 def write_json(path, value):
+    write_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+
+
+def write_text(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as stream:
         temporary = Path(stream.name)
         try:
-            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.write("\n")
+            stream.write(content)
         except BaseException:
             stream.close()
             temporary.unlink()
@@ -126,10 +153,13 @@ def publish_strategy(root, strategy):
     base_ref = PUBLISH_REF if published else "refs/heads/main"
     git(repository, "fetch", "--depth", "1", "--no-tags", remote, base_ref)
     base = git(repository, "rev-parse", "FETCH_HEAD")
-    content = json.dumps({"cut": strategy["cut"]}, indent=2) + "\n"
-    blob = git(repository, "hash-object", "-w", "--stdin", input_text=content)
+    rule = strategy.get("entry_rule", DEFAULT_RULE)
+    config = {"cut": strategy["cut"], "server_profile": strategy.get("server_profile"), "entry_rule": rule}
+    content = json.dumps(config, indent=2) + "\n"
     git(repository, "read-tree", base)
-    git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{STRATEGY_FILE}")
+    for path, data in ((STRATEGY_FILE, content), (RULE_PATH, rule_source(rule))):
+        blob = git(repository, "hash-object", "-w", "--stdin", input_text=data)
+        git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
     tree = git(repository, "write-tree")
     if published and tree == git(repository, "rev-parse", f"{base}^{{tree}}"):
         return base
@@ -147,9 +177,36 @@ def publish_strategy(root, strategy):
 def apply_pending(root, strategy_path, pending_path):
     strategy = read_json(pending_path)
     commit = publish_strategy(root, strategy)
+    write_text(root / RULE_PATH, rule_source(strategy.get("entry_rule", DEFAULT_RULE)))
     write_json(strategy_path, {**strategy, "git_commit": commit})
     pending_path.unlink()
     print(f"Published {STRATEGY_FILE} to {PUBLISH_REF} at {commit}", flush=True)
+
+
+def simulate(root, output, profile, cuts, entry_rule, timeout):
+    subprocess.run(
+        [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
+         "--result-json", str(output), "--min-listing-days", str(profile["min_listing_days"]),
+         "--atr-max", str(profile["atr_max"]), "--server-baseline-cut", str(profile["baseline_cut"]),
+         "--entry-rule", entry_rule, "--cuts", *map(str, cuts)],
+        cwd=root, check=True, timeout=timeout,
+    )
+    return read_json(output)
+
+
+def compare_rule(root, result, cut, rule):
+    output = root / "results" / ".entry-rule-trial.json"
+    try:
+        trial = simulate(root, output, result["server_profile"], [cut], rule, timeout=1800)
+    finally:
+        output.unlink(missing_ok=True)
+    if any(trial.get(key) != result.get(key) for key in
+           ("data_start", "data_end", "prediction_end", "split", "server_profile")):
+        return {"eligible": False, "reason": "Backtest input window changed during the review"}
+    candidate = trial["candidates"][0]
+    baseline = next(item for item in result["candidates"] if item["cut"] == cut)
+    return {"eligible": candidate["metrics"]["n"] > 0 and candidate != baseline,
+            "candidate": candidate}
 
 
 def review(root, result, strategy_path, pending_path):
@@ -161,49 +218,88 @@ def review(root, result, strategy_path, pending_path):
     previous = read_json(strategy_path) if strategy_path.exists() else {}
     candidates = [candidate["cut"] for candidate in result["candidates"]]
     active_cut = candidates[0]
-    if previous.get("source_run", "") >= run_id or previous.get("cut", active_cut) != active_cut:
+    active_rule = result.get("entry_rule", DEFAULT_RULE)
+    profile = result.get("server_profile")
+    if previous.get("source_run", "") >= run_id:
+        return
+    if previous.get("server_profile") == profile and (
+        previous.get("cut", active_cut) != active_cut
+        or previous.get("entry_rule", DEFAULT_RULE) != active_rule
+    ):
         return
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
-    if proposal.get("run_id") != run_id or proposal.get("cut") not in candidates:
+    if proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal:
         proposal = ask("claude",
                        "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
                        "metrics의 pnl, h1, h2, worst는 달러 손익(총합, 전반기, 후반기, 최악월), "
                        "n은 거래 수, roi와 liqp는 각각 건당 수익률과 청산율(%)입니다. "
-                       "변경안 또는 유지할 cut을 실험 후보에서 하나 고르세요.",
-                       result, {"analysis": "string", "proposal": "string", "cut": "number"})
+                       "halves에 반기별 거래 수, 손익, 청산율, 최대 낙폭이 있습니다. "
+                       "server_profile의 baseline_cut은 서버의 비교 기준입니다. "
+                       "변경안 또는 유지할 cut을 실험 후보에서 하나 고르세요. "
+                       f"entry_rule에는 현재 규칙 {active_rule!r} 또는 근거가 있는 새 Python 진입식을 제출하세요. "
+                       f"변수는 {', '.join(FEATURES)}입니다. 각 비교식을 괄호로 감싸고 & 또는 |로 결합하세요. "
+                       "함수 호출과 산술식은 사용할 수 없습니다.",
+                       result, {"analysis": "string", "proposal": "string", "cut": "number",
+                                "entry_rule": "string"})
         if proposal["cut"] not in candidates:
             raise ValueError("Claude proposed a cut outside the simulation candidates")
         proposal = {"date": date, "run_id": run_id, **proposal}
+        try:
+            proposal["entry_rule"] = normalize_rule(proposal["entry_rule"])
+        except ValueError as error:
+            proposal["rule_trial"] = {"eligible": False, "reason": str(error)}
+            proposal["entry_rule"] = active_rule
+        if proposal["entry_rule"] != active_rule:
+            if profile is None:
+                proposal["rule_trial"] = {"eligible": False, "reason": "Missing server profile"}
+            else:
+                proposal["rule_trial"] = compare_rule(root, result, proposal["cut"], proposal["entry_rule"])
         write_json(proposal_path, proposal)
     reply = read_json(reply_path) if reply_path.exists() else {}
-    if reply.get("run_id") != run_id or reply.get("cut") not in candidates:
+    if reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply:
         reply = ask("codex",
                     "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
                     "승인할 cut을 실험 후보에서 하나 고르세요. 변경을 승인하지 않으면 "
-                    "첫 후보의 cut을 반환하세요.",
+                    "첫 후보의 cut을 반환하세요. 새 entry_rule은 rule_trial의 eligible이 true이고, "
+                    "같은 cut의 기존 후보와 비교해 변경 근거가 충분할 때만 Claude 제안 식을 그대로 "
+                    "승인하세요. 그 외에는 현재 식을 반환하세요.",
                     {"result": result, "claude": proposal},
-                    {"assessment": "string", "improvements": "string", "cut": "number"})
+                    {"assessment": "string", "improvements": "string", "cut": "number",
+                     "entry_rule": "string"})
         if reply["cut"] not in candidates:
             raise ValueError("Codex selected a cut outside the simulation candidates")
         reply = {"date": date, "run_id": run_id, **reply}
+        reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         write_json(reply_path, reply)
     final = ask("claude",
                 "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
-                "실험된 후보 중 하나를 그대로 고르세요. 변경 근거가 약하면 첫 후보를 유지하세요.",
+                "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
+                "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
+                "그 외에는 현재 entry_rule을 반환하세요.",
                 {"result": result, "claude": proposal, "gpt": reply},
-                {"cut": "number", "rationale": "string"})
+                {"cut": "number", "rationale": "string", "entry_rule": "string"})
     if final["cut"] not in candidates:
         raise ValueError("Claude selected a cut outside the simulation candidates")
-    strategy = {"source_date": date, "source_run": run_id, **final}
-    if final["cut"] == proposal["cut"] == reply["cut"] and final["cut"] != active_cut:
+    final["entry_rule"] = normalize_rule(final["entry_rule"])
+    cut_agreed = final["cut"] == proposal["cut"] == reply["cut"]
+    rule_agreed = (cut_agreed and final["entry_rule"] == proposal["entry_rule"] == reply["entry_rule"]
+                   and proposal.get("rule_trial", {}).get("eligible") is True)
+    cut = final["cut"] if cut_agreed else active_cut
+    rule = final["entry_rule"] if rule_agreed else active_rule
+    strategy = {"source_date": date, "source_run": run_id, "server_profile": profile,
+                "cut": cut, "entry_rule": rule, "rationale": final["rationale"]}
+    if (cut, rule) != (final["cut"], final["entry_rule"]):
+        strategy["rationale"] = "요청된 변경 일부가 합의 또는 시험 조건을 충족하지 못했습니다. " + strategy["rationale"]
+    if (cut, rule) != (active_cut, active_rule):
         write_json(pending_path, strategy)
         apply_pending(root, strategy_path, pending_path)
     else:
-        if final["cut"] != active_cut:
-            strategy["rationale"] = "두 모델의 변경 합의 미확정. " + strategy["rationale"]
-        write_json(strategy_path, {**previous, **strategy, "cut": active_cut})
+        if (previous.get("cut") == active_cut and previous.get("entry_rule", DEFAULT_RULE) == active_rule
+                and previous.get("git_commit")):
+            strategy["git_commit"] = previous["git_commit"]
+        write_json(strategy_path, strategy)
 
 
 def run(root, now, simulate_only):
@@ -230,18 +326,21 @@ def run(root, now, simulate_only):
         daily = {"date": day, "runs": {prior_id: {**daily, "run_id": prior_id}}}
         write_json(result_path, daily)
     if run_id not in daily["runs"]:
-        cut = read_json(strategy_path)["cut"] if strategy_path.exists() else DEFAULT_CUT
-        if cut not in COMPARISON_CUTS:
+        profile = server_profile(root)
+        strategy = read_json(strategy_path) if strategy_path.exists() else {}
+        baseline = profile["baseline_cut"]
+        allowed_cuts = (*COMPARISON_CUTS, baseline)
+        cut = strategy["cut"] if strategy.get("server_profile") == profile else baseline
+        rule = strategy.get("entry_rule", DEFAULT_RULE)
+        if rule != DEFAULT_RULE:
+            rule = read_rule(root / RULE_PATH, rule)
+        if cut not in allowed_cuts:
             raise ValueError("Active strategy cut is outside the simulation candidates")
-        cuts = dict.fromkeys((cut, *COMPARISON_CUTS))
+        cuts = dict.fromkeys((cut, baseline, *COMPARISON_CUTS))
         pending = results / f".{day}-pending.json"
         try:
-            subprocess.run(
-                [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
-                 "--result-json", str(pending), "--cuts", *map(str, cuts)],
-                cwd=root, check=True, timeout=5400,
-            )
-            result = {**read_json(pending), "date": day, "run_id": run_id}
+            measured = simulate(root, pending, profile, cuts, rule, timeout=5400)
+            result = {**measured, "date": day, "run_id": run_id}
             daily["runs"][run_id] = result
             write_json(result_path, daily)
         finally:
