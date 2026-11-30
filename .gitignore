@@ -1,4 +1,8 @@
 __pycache__/
 *.csv
 *.pdf0
+/results/
+/discussion/
+/strategies/binance_v3_short.json
+/strategies/binance_v3_short_entry.py
 

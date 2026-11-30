@@ -1,9 +1,9 @@
 {
- "ts": "2026-11-30 17:51:19",
+ "ts": "2026-11-30 17:55:21",
  "pid": 25148,
  "data_dir": "/storage/emulated/0/Documents",
- "balance": 238.45,
- "n_positions": 24,
+ "balance": 304.23,
+ "n_positions": 22,
  "positions": [
   {
    "ticker": "PENDLE",
@@ -54,14 +54,6 @@
    "entry_time": "2026-11-27 01:00:35"
   },
   {
-   "ticker": "SEI",
-   "type": "short",
-   "amount": 30.0,
-   "leverage": 3,
-   "entry_price": 0.038528400000000004,
-   "entry_time": "2026-11-27 01:02:35"
-  },
-  {
    "ticker": "META",
    "type": "short",
    "amount": 30.0,
@@ -83,14 +75,6 @@
    "amount": 30.0,
    "leverage": 3,
    "entry_price": 0.0021680709999999997,
-   "entry_time": "2026-11-28 00:02:13"
-  },
-  {
-   "ticker": "ATH",
-   "type": "long",
-   "amount": 30.0,
-   "leverage": 3,
-   "entry_price": 0.0036272139999999997,
    "entry_time": "2026-11-28 00:02:13"
   },
   {
