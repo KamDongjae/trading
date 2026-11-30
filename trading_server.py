@@ -4089,7 +4089,7 @@ def apply_prob_filter(results, exchange='bithumb'):
             r['verdict_raw'], r['verdict_reason_raw'] = '', ''  # [2026-11-22 복구]
         e4 = r.get('exp4')
         if VERDICT_V2 and e4 is not None:
-            _s_cut = BINANCE_V3_SHORT_EXP4_MAX if (exchange == 'binance' and BINANCE_UNIVERSE == 'v3') else V2_SHORT_EXP4_MAX  # [2026-11-26 수동, 사용자 요청]
+            _s_cut = _v3_strategy()[0] if (exchange == 'binance' and BINANCE_UNIVERSE == 'v3') else V2_SHORT_EXP4_MAX  # [2026-11-26 수동, 사용자 요청] / [2026-11-30] 합의 전략 cut
             reg = r.get('regime') or _regime_of(exchange)  # [2026-11-23] 거래소별 자기 레짐(업비트도 빗썸 레짐 말고 업비트 레짐)
             if v == 'LONG':
                 _mtag = ''
@@ -4271,10 +4271,12 @@ def _binance_v3_guard(results, feats):
 def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범위 가드를 덧붙이는 래퍼
     v3 = exchange == 'binance' and BINANCE_UNIVERSE == 'v3'
     feats = {}
+    pmf = {}
     if v3:  # _pmf는 아래에서 지워지므로 미리 ATR·7일 등락(모델 피처와 같은 값)을 챙겨 둠
         for r in results:
             f = r.get('_pmf') or {}
             feats[r.get('ticker')] = (f.get('atr_pct'), f.get('r168'))
+            pmf[r.get('ticker')] = dict(f)  # [2026-11-30] 합의 진입식용
     out = _apply_prob_filter_unguarded(results, exchange)
     try:
         _model_guard_apply(results, exchange)
@@ -4285,6 +4287,10 @@ def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범
             _binance_v3_guard(results, feats)
         except Exception as e:
             print(f"바이낸스 V3 판정 가드 실패: {e}")
+        try:
+            _v3_entry_rule_apply(results, pmf)  # [2026-11-30] 합의 진입식
+        except Exception as e:
+            print(f"합의 진입식 적용 실패: {e}")
     _long_apply(results, exchange)
     return out
 
@@ -4813,6 +4819,94 @@ BINANCE_V3_MIN_LISTING_D = 600    # 판정 가드: 상장 600일↑ — [2026-11
 BINANCE_V3_ATR_MAX = 3.0          # 판정 가드: 1h ATR < 3 — [2026-11-26 수동, 사용자 요청] 2.5→3.0 (1년 백테스트 2년↑·ATR<3·exp4<-0.3: 832건 청산 6.1% +$1,076 / 현행 327건 5.5% +$837)
 BINANCE_V3_SHORT_EXP4_MAX = -0.3  # [2026-11-26 수동, 사용자 요청] 바이낸스 V3 탭 모델 숏 4h예상 컷(다른 탭은 V2_SHORT_EXP4_MAX -0.5 그대로)
 BINANCE_V3_R7_MAX = 50.0          # 판정 가드: 7일 < +50%
+# [2026-11-30 17시 수동, 사용자 요청] Claude·GPT 6시간 합의 전략(simulation_review.py → strategies/binance_v3_short.json)을
+#   바이낸스 V3 숏 판정에 적용 — 18:00 회차 합의부터. cut = 모델 숏 exp4 상한(위 BINANCE_V3_SHORT_EXP4_MAX는 시뮬 기준값·폴백으로 그대로 둠),
+#   entry_rule = 숏 진입식(strategy_rules.py, 'True'면 조건 없음). 파일의 server_profile이 이 서버 가드(상장일·ATR·기준 cut)와 다르거나,
+#   회차가 BINANCE_V3_STRATEGY_FROM_RUN 이전이거나, 값이 이상하면 BINANCE_V3_SHORT_EXP4_MAX 사용. 파일이 바뀌면 재시작 없이 다음 채점부터 반영.
+#   되돌리기: BINANCE_V3_STRATEGY_ON = False 또는 backups\20261130_v3_strategy\trading_server.py
+BINANCE_V3_STRATEGY_ON = True
+BINANCE_V3_STRATEGY_FILE = os.path.join(SCRIPT_DIR, "strategies", "binance_v3_short.json")
+BINANCE_V3_STRATEGY_FROM_RUN = "2026-11-30T18:00+09:00"
+BINANCE_V3_STRATEGY_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)   # simulation_review.py COMPARISON_CUTS와 같게
+_v3_strat_cache = {'mt': None, 'val': None}
+
+
+def _v3_strategy():
+    """[2026-11-30] 바이낸스 V3 숏에 쓸 (cut, 진입식, 출처). 합의 파일이 유효하지 않으면 서버 기본값."""
+    base = (BINANCE_V3_SHORT_EXP4_MAX, 'True', '서버 기본')
+    if not BINANCE_V3_STRATEGY_ON:
+        return base
+    try:
+        mt = os.path.getmtime(BINANCE_V3_STRATEGY_FILE)
+    except OSError:
+        return base
+    if _v3_strat_cache['mt'] == mt and _v3_strat_cache['val'] is not None:
+        return _v3_strat_cache['val']
+    val, why = base, None
+    try:
+        with open(BINANCE_V3_STRATEGY_FILE, 'r', encoding='utf-8') as f:
+            st = json.load(f)
+        run = str(st.get('source_run') or '')
+        prof = st.get('server_profile') or {}
+        want = {'min_listing_days': BINANCE_V3_MIN_LISTING_D, 'atr_max': BINANCE_V3_ATR_MAX,
+                'baseline_cut': BINANCE_V3_SHORT_EXP4_MAX}
+        cut = st.get('cut')
+        rule = st.get('entry_rule') or 'True'
+        if run < BINANCE_V3_STRATEGY_FROM_RUN:
+            why = f"회차 {run or '없음'} < 적용 시작 {BINANCE_V3_STRATEGY_FROM_RUN}"
+        elif prof != want:
+            why = f"server_profile {prof} ≠ 서버 {want}"
+        elif type(cut) not in (int, float) or not any(abs(cut - c) < 1e-9 for c in BINANCE_V3_STRATEGY_CUTS + (BINANCE_V3_SHORT_EXP4_MAX,)):
+            why = f"cut {cut!r} 후보 밖"
+        else:
+            if rule != 'True':
+                import strategy_rules
+                from pathlib import Path
+                rule = strategy_rules.read_rule(Path(SCRIPT_DIR, strategy_rules.RULE_PATH), rule)
+            val = (float(cut), rule, f"합의 {run}")
+    except Exception as e:
+        why = f"읽기 실패: {e}"
+    if why:
+        print(f"[합의 전략] 미적용({why}) → 서버 기본 cut {BINANCE_V3_SHORT_EXP4_MAX:+.2f}")
+    elif val != _v3_strat_cache['val']:
+        print(f"[합의 전략] 바이낸스 V3 숏 적용: cut {val[0]:+.2f} · 진입식 {val[1]} ({val[2]})")
+    _v3_strat_cache.update(mt=mt, val=val)
+    return val
+
+
+def _v3_entry_rule_apply(results, pmf):
+    """[2026-11-30] 합의 진입식(entry_rule)이 'True'가 아니면 바이낸스 V3 숏 판정에 적용 — 백테스트(binance_backtest14 events)와 같은 변수.
+    값이 하나라도 없으면 보수적으로 대기."""
+    rule = _v3_strategy()[1]
+    if rule == 'True':
+        return
+    import strategy_rules
+    ref = _binance_v3.get('ref') or set()
+    fs = [f for t, f in pmf.items() if f and t in ref] or [f for f in pmf.values() if f]
+
+    def _mean(k):
+        v = [f[k] for f in fs if f.get(k) is not None and f.get(k) == f.get(k)]
+        return sum(v) / len(v) if v else None
+    mkt_r4, mkt_r24 = _mean('r4'), _mean('r24')
+    for r in results:
+        if 'SHORT' not in (r.get('verdict'), r.get('verdict_raw')):
+            continue
+        f = pmf.get(r.get('ticker')) or {}
+        x = {'rsi': r.get('rsi'), 'atr_pct': f.get('atr_pct'), 'r24': f.get('r24'), 'r168': f.get('r168'),
+             'mkt_r4': mkt_r4, 'mkt_r24': mkt_r24, 'p_up': r.get('p_up'), 'exp4': r.get('exp4'),
+             'age_d': r.get('listing_days')}
+        try:
+            x = {k: float(v) for k, v in x.items()}
+            if any(v != v for v in x.values()):
+                raise ValueError('NaN')
+            ok = bool(strategy_rules.evaluate_rule(rule, x))
+            why = f"합의 진입식 미충족({rule})"
+        except Exception:
+            ok, why = False, "합의 진입식 값 없음"
+        if not ok:
+            r['verdict'], r['verdict_raw'] = '', ''
+            r['verdict_reason'] = f"{why} 대기(SHORT) · {r.get('verdict_reason', '')}"
+            r['verdict_reason_raw'] = ''
 # [2026-11-26 사용자 요청] 숏은 백테스트와 같게 — 확률모델 피처를 '닫힌 1h봉'으로(백테스트는 봉 마감값), 숏 손절 차단 기준가도 닫힌 봉 종가,
 #   RSI≥50 규칙(V2_SHORT_RSI_MIN)은 바이낸스 V3 탭엔 안 씀(백테스트에 없음 — 1년 V3 숏 판정의 99.5%가 이미 RSI≥50이라 결과 같음)
 BINANCE_V3_CLOSED_BAR = True

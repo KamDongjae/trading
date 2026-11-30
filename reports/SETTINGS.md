@@ -1,6 +1,6 @@
 # Pyramide 설정값 정리
 
-마지막 갱신: 2026-11-27 · 새 설정이 생기거나 값이 바뀌면 이 문서(reports/SETTINGS.md)와 PDF(reports/SETTINGS.pdf)를 같이 갱신한다.
+마지막 갱신: 2026-11-30 · 새 설정이 생기거나 값이 바뀌면 이 문서(reports/SETTINGS.md)와 PDF(reports/SETTINGS.pdf)를 같이 갱신한다.
 
 ## 바꾸는 법
 
@@ -70,6 +70,7 @@
 | `BINANCE_PROB_PROFILE` | 'binance_v3' | 판정 확률모델. 'binance_v3' = `models\prob_model_binance_v3.pkl`/`_lite.json`(아래 4장). 모델이 없으면 원화 모델로 대신하지 않고 판정 대기. 'krw' = 원화 학습 모델 | 'krw' |
 | 판정 가드 `BINANCE_V3_MIN_LISTING_D` / `BINANCE_V3_ATR_MAX` / `BINANCE_V3_R7_MAX` | **600**(11/26 730→600) / **3.0**(11/26 2.5→3.0) / 50 | 바이낸스 탭 판정(롱·숏)은 상장 600일↑ · 1h ATR < 3% · 7일 < +50%만. 아니면 "상장 N일(730일 미만) 대기" 등. 확률 없으면 "V3 모델 확률 없음 대기". 수동·자동진입·수집기 기록(→ live_trader) 모두 이 판정 기준 | 0/큰 값이면 사실상 끔 |
 | `BINANCE_V3_SHORT_EXP4_MAX` | -0.3 | 바이낸스 V3 탭 모델 숏의 4h 예상수익(%) 상한(다른 탭은 `V2_SHORT_EXP4_MAX` -0.5). V3 모델은 exp4 폭이 원화 모델의 1/4이라 따로 둠. 1년 백테스트(2년↑·ATR<3·-0.3): 832건(하루 2.1) 청산 51(6.1%) +$1,076 vs 이전(ATR<2.5·-0.5) 327건 18(5.5%) +$837 | -0.5로 하면 이전과 같음 |
+| `BINANCE_V3_STRATEGY_ON` / `_FILE` / `_FROM_RUN` | True / strategies\binance_v3_short.json / 2026-11-30T18:00+09:00 | (11/30) Claude·GPT 6시간 합의 전략(simulation_review.py, 00·06·12·18시)을 바이낸스 V3 숏에 적용: 파일의 `cut`이 위 `BINANCE_V3_SHORT_EXP4_MAX` 대신 숏 exp4 상한, `entry_rule`(strategy_rules.py 진입식, 'True'=조건 없음)이 숏 판정 추가 조건(값 없으면 대기). 파일의 server_profile(상장일·ATR·기준 cut)이 서버와 같고, 18:00 회차 이후이고, cut이 후보(-0.5/-0.45/-0.4/-0.35/-0.3/-0.2) 안일 때만. 파일이 바뀌면 재시작 없이 다음 채점부터 반영(서버·수집기→live_trader 모두). `BINANCE_V3_SHORT_EXP4_MAX`는 시뮬 기준값·폴백으로 유지 | False 또는 backups\20261130_v3_strategy |
 | `BINANCE_V3_CLOSED_BAR` | True | (11/26) 바이낸스 V3 확률모델 피처를 닫힌 1h봉까지만으로 계산(진행 중인 봉 제외), 숏 손절 차단 기준가도 닫힌 봉 종가 — 백테스트(봉 마감값)와 같게. 바이낸스 V3 탭은 `V2_SHORT_RSI_MIN`(RSI≥50) 규칙 안 씀(백테스트에 없음, 1년 V3 숏 판정의 99.5%가 이미 RSI≥50이라 결과 같음) | False면 진행 중인 봉 포함(예전) |
 | `BINANCE_V3_LONG` | **False** | (11/26 17시 다시 끔 — 모델 롱 240조합·캔들 눌림목 롱 40조합 1년 백테스트 통과 0) 끄면 바이낸스 V3 롱 판정 대기("바이낸스 V3 롱 끔 대기"). 1년 검증 상한 근사(점수 롱 후보 조건 뺌): 67건 -$68(앞 -$168 / 뒤 +$100), 가드 없으면 188건 -$118 | True면 롱 판정 냄(가드 같이) |
 | `BINANCE_SCORE_MIN_CYCLE_SEC` | 180 | 바이낸스 탭 채점 사이클 최소 간격(초). 300코인 캔들 요청 — API 한도 보호 | |
@@ -193,3 +194,4 @@
 | 11/26 17시 | `BINANCE_V3_LONG`=False (다시 끔). 1년 백테스트(바이낸스 300개·가드 같음·$30·3배·비용 4.2%): 모델 롱 상승확률 0.55~0.65 × 4h예상 +0.1~+0.4 × 보유 4~48h·수익컷 × 시장/BTC 필터 240조합, 캔들 눌림목(매집 v7) 롱 40조합 모두 앞뒤 6개월 동시 + 없음. 비용 전 가격수익 건당 -0.8~+0.5% (사용자 요청, reports/binance_long_grid_20261126.csv · binance_pullback_long_20261126.csv) | backups\20261126_v3_long_off |
 | 11/26 22시 | 바이낸스 V3 판정 가드 `BINANCE_V3_MIN_LISTING_D` 730→600. 1년 백테스트(ATR<3·exp4<-0.3 숏, $30·3배·48h·비용 4.2%·청산 -90%): 1,014건 청산 64(6.3%) +$1,392(앞/뒤 +$602/+$790, 낙폭 -$302) vs 730일 832건 51(6.1%) +$1,076. 540일은 1,128건 6.7% +$1,178 (사용자 요청) | backups\20261126_v3_age600 |
 | 11/27 | 새 설정 `REGIME_RESTART_GUARD`=True·`REGIME_RESTORE_MAX_AGE_S`=1800·`REGIME_MIN_RESULT_RATIO`=0.8 — 재시작 직후 레짐 이어받기·워밍업 15분·부분 사이클 무시(사용자 요청, 11/27 00:07 재시작 뒤 바이낸스 레짐 28분 하락장 오판 → ATOM·REZ·ARB 롱 건너뜀) | backups\20261127_regime_restart |
+| 11/30 17시 | 새 설정 `BINANCE_V3_STRATEGY_ON`=True — Claude·GPT 6시간 합의 전략(strategies\binance_v3_short.json의 cut·entry_rule)을 바이낸스 V3 숏 판정에 적용, 18:00 회차부터(사용자 요청). 12:00 회차 합의는 cut -0.3·진입식 True(현행과 같음) | backups\20261130_v3_strategy |

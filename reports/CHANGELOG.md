@@ -1,5 +1,18 @@
 # Pyramide 자동 적용 변경 기록 (최신이 위)
 
+## 2026-11-30 (수동, 17시 KST, 사용자 요청) — Claude·GPT 합의 전략을 서버에 반영(18:00 회차부터)
+
+- 요청: "너희들이 합의한걸로 서버 반영해 6시때 부터"
+- **trading_server.py**: 새 설정 `BINANCE_V3_STRATEGY_ON`=True, `BINANCE_V3_STRATEGY_FILE`=strategies\binance_v3_short.json, `BINANCE_V3_STRATEGY_FROM_RUN`="2026-11-30T18:00+09:00", `BINANCE_V3_STRATEGY_CUTS`. 새 함수 `_v3_strategy()`(파일 mtime 바뀌면 다시 읽음 — 재시작 불필요), `_v3_entry_rule_apply()`.
+  - 바이낸스 V3 모델 숏의 exp4 상한 = 합의 `cut`(`_apply_prob_filter_unguarded`의 `_s_cut`). `BINANCE_V3_SHORT_EXP4_MAX`(-0.3)는 시뮬레이션 기준값(simulation_review.py가 읽음)·폴백으로 그대로.
+  - 합의 `entry_rule`이 'True'가 아니면 바이낸스 V3 숏 판정에 추가 조건(rsi·atr_pct·r24·r168·mkt_r4·mkt_r24·p_up·exp4·age_d — binance_backtest14와 같은 변수, strategy_rules.evaluate_rule). strategies\binance_v3_short_entry.py가 JSON과 다르면(read_rule) 미적용. 값이 없으면 대기.
+  - 적용 조건: source_run ≥ 18:00 회차, server_profile(상장 600일·ATR 3.0·기준 cut -0.3)이 서버와 같음, cut이 후보 안. 아니면 서버 기본 cut. 로그 "[합의 전략] …"
+  - 수집기도 trading_server를 import하므로 수집기 바이낸스 판정 기록(→ live_trader)도 같은 합의 기준을 따름.
+- 12:00 회차 합의: cut -0.3·진입식 True → 지금 서버와 같음(변화 없음)
+- 테스트: py_compile, 함수 스텁 — 파일 없음/12:00 회차 → 기본 -0.3, 18:00 회차 -0.4 → -0.4, ATR 2.5 프로필 → 기본, cut -0.33 → 기본, 진입식 (rsi > 60) & (atr_pct < 2.5) → RSI 70 통과·50 대기·RSI 없음 대기
+- 반영: server_cmds restart 명령(17:5x). 수집기는 restart_if_changed가 코드 변경 감지로 재시작
+- 되돌리기: `BINANCE_V3_STRATEGY_ON = False` 또는 backups\20261130_v3_strategy\trading_server.py
+
 ## 2026-11-30 (수동, 06시 KST, 사용자 요청) — 자동진입 목록 통째 삭제 버그 방지
 
 - 증상: 11/28 01:42~05:35 사이 클라 auto_entry_positions.json에서 자동진입 22개가 지워져 '수동'으로 보이고 48h 자동정리 안 됨(11/26 ZIL도 같은 증상). 11/29 GPT 수정(수동 진입 경고·기본 레버리지 3배 등)에는 이 부분 없었음
