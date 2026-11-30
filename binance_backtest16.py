@@ -14,6 +14,7 @@ import json
 import time
 import argparse
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 
@@ -37,13 +38,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--months', type=int, default=12)
     ap.add_argument('--cuts', type=float, nargs='+', default=CUTS)
+    ap.add_argument('--result-json', type=Path)
+    ap.add_argument('--min-listing-days', type=int)
+    ap.add_argument('--atr-max', type=float)
+    ap.add_argument('--server-baseline-cut', type=float)
     a = ap.parse_args()
     t0 = time.time()
     with open(os.path.join(b2.BIN_DIR, '_symbols.json'), encoding='utf-8') as f:
         sym = json.load(f)
     onboard = {m['coin']: pd.Timestamp(int(m['onboard']), unit='ms') + pd.Timedelta(hours=9)
                for m in sym.values() if m.get('onboard')}
-    sub = b3.fetch_subtypes()
+    if a.result_json:
+        with open(os.path.join(b2.BIN_DIR, '_subtypes.json'), encoding='utf-8') as f:
+            sub = json.load(f)
+    else:
+        sub = b3.fetch_subtypes()
     meme_set = {c for c, v in sub.items() if any('meme' in str(x).lower() for x in v)}
     bf = b2.load_dir(b2.BIN_DIR, 'binance_*_1h.csv')
     end = max(d.index[-1] for d in bf.values())
@@ -51,14 +60,26 @@ def main():
     split = test_start + pd.DateOffset(months=a.months // 2)
     log(f"바이낸스 {len(bf)}종목 · 시험 {test_start:%Y-%m-%d}~{end:%Y-%m-%d}")
     M = b4.daily_metrics(bf)
-    P = b14.get_preds(bf, onboard, meme_set, M, test_start, end)
+    reuse_cache = True
+    if a.result_json:
+        from simulation_review import write_json
+
+        b14.CACHE_DIR = str(a.result_json.parent / ".cache")
+        b14.PRED_PKL = os.path.join(b14.CACHE_DIR, os.path.basename(b14.PRED_PKL))
+        window_path = Path(b14.CACHE_DIR) / "prediction-window.json"
+        window = [test_start.isoformat(), end.isoformat()]
+        reuse_cache = window_path.exists() and json.loads(window_path.read_text(encoding="utf-8")) == window
+        window_path.unlink(missing_ok=True)
+    P = b14.get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=reuse_cache)
+    if a.result_json:
+        write_json(window_path, window)
     uni = b8.band_universe(M, onboard, meme_set, *b14.FULL)
     P = P[b3.membership_mask(P['ts'], P['ticker'].values, uni)]
     orig = b3.EXP4_MAX
     runs = []
     for c in a.cuts:
         b3.EXP4_MAX = c
-        ev = b14.events(P, 'short')
+        ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max)
         tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT)
         s = b2.stats(tr, split)
         hs = b12.half_stats(tr, split)
@@ -66,6 +87,25 @@ def main():
         runs.append((c, len(ev), s, hs, dd, tr))
         log(f"cut {c:+.2f}: 판정 {len(ev)} · {s['n']}건 ${s['pnl']:+,.0f} (앞 {s['h1']:+,.0f} / 뒤 {s['h2']:+,.0f}) 건당 {s['roi']:+.1f}% 청산 {s['liq']} 낙폭 ${dd:+,.0f}")
     b3.EXP4_MAX = orig
+    if a.result_json:
+        candidates = []
+        for cut, signals, stats, half_stats, drawdown, _ in runs:
+            metrics = {key: float(value) if pd.notna(value) else None
+                       for key, value in stats.items()}
+            halves = {half: {key: float(value) if pd.notna(value) else None
+                             for key, value in stats.items()}
+                      for half, stats in half_stats.items()}
+            candidates.append({'cut': cut, 'signals': signals, 'metrics': metrics, 'halves': halves,
+                               'max_drawdown_usd': float(drawdown)})
+        write_json(a.result_json, {
+            'date': a.result_json.stem, 'engine': 'binance_backtest16',
+            'data_start': test_start.isoformat(), 'data_end': end.isoformat(),
+            'prediction_end': P['ts'].max().isoformat() if not P.empty else None,
+            'server_profile': {'min_listing_days': a.min_listing_days, 'atr_max': a.atr_max,
+                               'baseline_cut': a.server_baseline_cut},
+            'split': split.isoformat(), 'months': a.months, 'candidates': candidates,
+        })
+        return 0
     os.makedirs(b2.REPORT_DIR, exist_ok=True)
     pd.concat([r[5].assign(cut=r[0]) for r in runs if not r[5].empty]).to_csv(
         os.path.join(b2.REPORT_DIR, 'binance_backtest16_trades.csv'), index=False, encoding='utf-8-sig')

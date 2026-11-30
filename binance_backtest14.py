@@ -46,8 +46,8 @@ RSI_MIN = 50
 RESIGNAL_H = 6
 
 
-def get_preds(bf, onboard, meme_set, M, test_start, end):
-    if os.path.exists(PRED_PKL):
+def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True):
+    if reuse_cache and os.path.exists(PRED_PKL):
         P = pd.read_pickle(PRED_PKL)
         if P['ts'].min() >= test_start - pd.Timedelta(days=1) and P['ts'].max() >= end - pd.Timedelta(days=2):
             log(f"V3 예측 불러옴: {PRED_PKL} ({len(P):,}행)")
@@ -67,7 +67,8 @@ def get_preds(bf, onboard, meme_set, M, test_start, end):
     return P
 
 
-def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True):
+def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True,
+           *, age_min=None, atr_max=None):
     """판정 상태머신(코인별 시간순). 반환: 새로 뜬 판정 목록 (ts, tk, side, exp4, pup, atr, r168, age).
     guard_mode='start': 판정이 뜬 순간 가드에 걸리면 그 판정이 끝날 때까지 진입 없음(백테스트 기준 정의)
     guard_mode='any'  : 판정이 이어지는 동안 가드가 풀리는 첫 시각에 새 신호(가드 대기 → 판정으로 바뀌는 서버 표시 방식)"""
@@ -80,7 +81,9 @@ def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True)
         raw = (P['p_up'] >= LONG_PUP) & (P['exp4'] > LONG_EXP4)
         if bear_proxy:
             raw &= P['mkt_r24'] > 0
-    gd = (P['age_d'] >= AGE_MIN) & (P['atr_pct'] < ATR_MAX) & (P['r168'] < R7_MAX) if guard else pd.Series(True, index=P.index)
+    age_min = AGE_MIN if age_min is None else age_min
+    atr_max = ATR_MAX if atr_max is None else atr_max
+    gd = (P['age_d'] >= age_min) & (P['atr_pct'] < atr_max) & (P['r168'] < R7_MAX) if guard else pd.Series(True, index=P.index)
     P = P.assign(raw=raw.values, gd=gd.values)
     ev = []
     prev, prev_raw, track, stop_until, blocked = {}, {}, {}, {}, {}
