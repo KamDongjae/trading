@@ -3917,6 +3917,11 @@ def _long_reject(r, reason):
             rk = "verdict_reason" if k == "verdict" else "verdict_reason_raw"
             r[rk] = "롱 대기: " + reason + " · " + str(r.get(rk) or "")
 
+def _long_model_values(row, exchange):
+    suffix = '_krw' if exchange == 'binance' and BINANCE_LONG_MODEL == 'krw' else ''
+    return row.get('p_up' + suffix), row.get('exp4' + suffix)
+
+
 def _long_apply(results, exchange):
     end = _long_hour()
     btc = next((r.get("_long_meta") for r in results if r.get("ticker") == "BTC"), None)
@@ -3936,8 +3941,7 @@ def _long_apply(results, exchange):
             if _long_block.get(key, 0) <= now:
                 _long_block.pop(key, None)
             if "LONG" in (r.get("verdict"), r.get("verdict_raw")):
-                p = r.get("p_up_krw") if exchange == "binance" and BINANCE_LONG_MODEL == "krw" else r.get("p_up")
-                e = r.get("exp4_krw") if exchange == "binance" and BINANCE_LONG_MODEL == "krw" else r.get("exp4")
+                p, e = _long_model_values(r, exchange)
                 why = None
                 if p is None or e is None or not math.isfinite(p) or not math.isfinite(e) or p < PROB_LONG_MIN or e <= V2_LONG_EXP4_MIN:
                     why = "선택 모델 확률/기대수익 미달 또는 없음"
@@ -5532,7 +5536,7 @@ MARKET_COLS = ['ticker', 'price', 'price_usd', 'chg_24h', 'long_score', 'short_s
                'p_up',  # [2026-10-13 추가] 24h 상승확률(apply_prob_filter 참고, 없으면 빈칸)
                'verdict_raw', 'verdict_reason_raw',  # [2026-10-13 추가] 확률필터 적용 전 판정(클라 토글용)
                'exp4',  # [2026-10-15 추가] 4h 시장대비 기대수익%(prob_model 회귀, 순위 탭 정렬 기준)
-               'listing_days']  # [2026-11-22 추가] 상장 후 일수(거래소 일봉 개수, 업비트는 최대 200). 클라 자동진입 6개월 컷용
+               'listing_days', 'rank_p_up', 'rank_exp4']
 
 _last_score_time = [""]
 _last_score_time_upbit = [""]
@@ -5572,6 +5576,12 @@ def write_market_snapshot(exchange='bithumb'):
     for t, r in snap.items():
         price_val = prices.get(t, r.get('price', 0))
         chg24_val = chg24_map.get(t, 0)
+        verdict = r.get('verdict')
+        rank_p, rank_exp4 = None, None
+        if verdict == 'LONG':
+            rank_p, rank_exp4 = _long_model_values(r, exchange)
+        elif verdict == 'SHORT':
+            rank_p, rank_exp4 = r.get('p_up'), r.get('exp4')
         rows.append([
             t, price_val,
             r.get('price_usd', '') if r.get('price_usd') is not None else '',
@@ -5594,6 +5604,7 @@ def write_market_snapshot(exchange='bithumb'):
             r.get('verdict_raw', r.get('verdict', '')), r.get('verdict_reason_raw', r.get('verdict_reason', '')),
             r.get('exp4', '') if r.get('exp4') is not None else '',
             r.get('listing_days', '') if r.get('listing_days') is not None else '',  # [2026-11-22 추가]
+            rank_p, rank_exp4,
         ])
         # [2026-07-21 추가] 커스텀 조건식 — CSV에 쓰는 것과 동일한 값으로 평가
         try:

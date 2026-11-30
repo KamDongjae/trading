@@ -3,6 +3,7 @@
 주문용 클라이언트 (trading_client.py)
 - 포지션 개수 많아도 짤리지 않도록 높이 크게 조정
 """
+from math import isfinite
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, colorchooser, filedialog
 import os
@@ -402,6 +403,8 @@ def read_market_snapshot(path=None):
                     'p_up': _f(r.get('p_up')) if r.get('p_up') not in (None, '',) else None,
                     # [2026-10-15 추가] 4h 시장대비 기대수익%(순위 탭 정렬 기준, 구버전 서버면 None)
                     'exp4': _f(r.get('exp4')) if r.get('exp4') not in (None, '',) else None,
+                    'rank_p_up': _f(r.get('rank_p_up'), None),
+                    'rank_exp4': _f(r.get('rank_exp4'), None),
                     # [2026-11-22 추가] 상장 후 일수(서버 거래소 일봉 개수). 컬럼 없음(구버전 서버)=None, 빈칸(조회 실패)=-1
                     'listing_days': (None if 'listing_days' not in r else (int(_f(r.get('listing_days'))) if r.get('listing_days') not in (None, '') else -1)),
                     # [2026-10-13 추가] 확률필터 적용 전 판정(구버전 서버면 None → 필터 판정 그대로 표시)
@@ -1470,7 +1473,7 @@ class TradingClient:
     # 2년 워크포워드(reports/longterm_20261013.md): 매일 롱 상위5+숏 하위5 동시 운용 승률 62%,
     # 샤프 4.1, MDD -26%. 롱만 단독으로는 약함(일 +0.24%, 최근 구간 +0.10%).
     RANK_N = 10
-    RANK_COLS = ("#", "코인", "기대4h", "확률", "24h", "3일", "RSI", "ATR", "권장", "판정")
+    RANK_COLS = ("#", "코인", "기대4h", "24h 상승확률", "24h", "3일", "RSI", "ATR", "권장", "판정")
 
     def _build_rank_panel(self):
         fs = self.ui_font_base
@@ -1555,44 +1558,35 @@ class TradingClient:
     def _render_rank_panel(self, data_list):
         if self.view_mode != 'rank' or not hasattr(self, 'rank_panel'):
             return
-        rows = [r for r in (data_list or []) if r.get('p_up') is not None]
-        ex_label = EXCHANGE_LABELS.get(self.current_exchange, self.current_exchange)  # [2026-11-23] 바이낸스 탭
-        if not rows:
-            self._cfg(self._rank_info, text=f"[{ex_label}] 상승확률(p_up) 정보 없음 — 서버를 최신 코드로 재시작했는지, "
-                                            f"models\\prob_model.pkl이 있는지 확인")
-        else:
-            # [2026-10-15] 정렬 기준을 24h 상승확률 → 4h 시장대비 기대수익(exp4)으로 변경(서버가 exp4를 주면).
-            # 2년 워크포워드(매시 상위5): 롱 4h 승률 55→61%, 숏 57→62%, 순위상관 1h 0.09→0.20.
-            use_e = any(r.get('exp4') is not None for r in rows)
-            key = (lambda r: r['exp4'] if r.get('exp4') is not None else -99) if use_e else (lambda r: r['p_up'])
-            basis = "4h 시장대비 예상수익" if use_e else "24h 상승확률(서버가 구버전이라 기대수익 없음)"
-            # [2026-10-15] 하락장이면 경고 — 순위는 시장 대비라 하락장엔 롱 상위도 절대수익은 마이너스가 많음
-            bear_txt = ("⚠ 지금 하락장: 롱 상위도 시장 따라 빠지는 경우가 많음, 숏 쪽이 유리(2년: 하락장 숏 판정 24h 승률 70%). "
-                        if current_regime == '하락장' else "")
-            self._cfg(self._rank_info, text=(f"{bear_txt}[{ex_label}] 기준: 확률모델의 {basis} 순위({len(rows)}종목) — 지금 지표로 앞으로를 예측한 값. "
-                                             f"점수 누적식과 별개. 2년 검증(매시 상위5): 4h 승률 롱 61%·숏 62%. "
-                                             f"시장 대비 상대순위라 시장이 크게 빠지면 롱 상위도 빠질 수 있음. 24h·3일 칸은 지난 등락(참고). 줄 누르면 티커 입력"))
-        if rows:
-            ranked = {"long": sorted(rows, key=key, reverse=True)[:self.RANK_N],
-                      "short": sorted([r for r in rows if not use_e or r.get('exp4') is not None], key=key)[:self.RANK_N]}
-        else:
-            ranked = {"long": [], "short": []}
+        ranked = {"long": [], "short": []}
+        for row in data_list or []:
+            side = row.get('verdict', '').lower()
+            exp4 = row.get('rank_exp4')
+            if side in ranked and exp4 is not None and isfinite(exp4):
+                ranked[side].append(row)
+        for side, rows in ranked.items():
+            sign = -1 if side == 'long' else 1
+            ranked[side] = sorted(rows, key=lambda row: (sign * row['rank_exp4'], row['ticker']))[:self.RANK_N]
+
+        ex_label = EXCHANGE_LABELS.get(self.current_exchange, self.current_exchange)
+        counts = ' · '.join(
+            f"{label} {len(ranked[side])}종" if ranked[side] else f"{label} 대기"
+            for side, label in (('long', '롱'), ('short', '숏'))
+        )
+        self._cfg(self._rank_info, text=f"[{ex_label}] {counts} · 서버 최종 판정 기준. 기대4h는 시장 대비 예상 등락률.")
         for side, lst in ranked.items():
             for i, labs in enumerate(self._rank_rows[side]):
                 if i < len(lst):
                     r = lst[i]
-                    v = r.get('verdict') or ''
-                    if not getattr(self, 'prob_filter_on', True) and r.get('verdict_raw') is not None:
-                        v = r.get('verdict_raw') or ''
-                    vtxt = "✅롱" if v == "LONG" else ("✅숏" if v == "SHORT" else "")
+                    vtxt = "✅롱" if side == 'long' else "✅숏"
                     rp = r.get('recent_pct')
-                    e4 = r.get('exp4')
-                    vals = (str(i + 1), r['ticker'], f"{e4:+.2f}%" if e4 is not None else "-", f"{r['p_up']:.2f}",
+                    p_up = r.get('rank_p_up')
+                    p_txt = f"{p_up:.2f}" if p_up is not None and isfinite(p_up) else "-"
+                    vals = (str(i + 1), r['ticker'], f"{r['rank_exp4']:+.2f}%", p_txt,
                             f"{r.get('chg_24h', 0):+.1f}%",
                             f"{rp:+.1f}%" if rp is not None else "-", f"{r.get('rsi', 0):.0f}",
                             f"{r.get('atr_pct', 0):.1f}%", f"≤{r['max_lev']}x" if r.get('max_lev') else "-", vtxt)
-                    match = (side == "long" and v == "LONG") or (side == "short" and v == "SHORT")
-                    bg = ("#dff3e4" if side == "long" else "#f8e0e0") if match else self._rank_default_bg
+                    bg = "#dff3e4" if side == "long" else "#f8e0e0"
                     self._rank_tickers[side][i] = r['ticker']
                 else:
                     vals = ("",) * len(self.RANK_COLS)
@@ -4388,10 +4382,9 @@ class TradingClient:
                     "시간 전이라도 가격 기준 이익이 15% 이상 났다가 최대 이익에서 3%p 되돌리면 먼저 정리합니다(수익 유지 컷, 기록엔 '수익유지'로 남음). "
                     "자동진입으로 산 포지션만 정리하며, 클라이언트가 꺼져 있다가 켜지면 시간이 지난 것부터 바로 정리합니다. "
                     "기기마다 따로 기억됩니다."),
-            ("순위 탭", "상단 '코인 | 순위 | 포지션' 중 순위. 점수와 별개로 전 종목을 4h 예상수익 순으로 줄 세워 "
-                    "롱 상위 10(높은 순)·숏 상위 10(낮은 순)을 보여줍니다. 판정과 방향이 같은 줄은 색으로 강조. "
-                    "줄을 누르면 티커가 입력되고, 위아래로 드래그해 스크롤합니다. "
-                    "시장 대비 상대 순위라 시장 전체가 빠질 땐 롱 상위도 같이 빠질 수 있어서, 하락장이면 위에 경고가 뜹니다."),
+            ("순위 탭", "서버 최종 롱·숏 판정이 있고 4h 시장 대비 예상 등락률이 계산된 코인을 방향별 최대 10개 표시합니다. "
+                    "롱은 높은 순, 숏은 낮은 순입니다. 해당 방향에 후보가 없으면 대기로 표시됩니다. "
+                    "줄을 누르면 티커가 입력됩니다."),
             ("카드 테두리·뱃지", "🟢 초록 테두리=판정 롱 | 🔴 빨강 테두리=판정 숏 | 🟡 노랑=점수는 넘었지만 판정 대기 | "
                     "🔵 파랑/🟣 보라=매집/분산 점수만 높음(단독으로는 진입 근거 아님). "
                     "첫 줄 오른쪽 '롱 mm-dd hh:mm~'은 그 판정이 처음 켜진 시각. "
