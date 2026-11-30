@@ -9,6 +9,7 @@ import os
 import csv
 from datetime import datetime
 import json
+import tempfile
 import re
 import time
 import random
@@ -476,17 +477,22 @@ def read_account_snapshot():
                         'price_currency': row[11] if len(row) >= 12 and row[11] else 'usd',
                         'pnl_krw': _f(row[12]) if len(row) >= 13 and row[12] not in ('', None) else None,
                     })
+        if parse_mode != 'positions' or not ts:
+            return None
         return balance, ts, pos_list
     except Exception:
         return None
 
-def send_command(action, ticker='', amount=0, leverage=0, position_type='', exchange='bithumb', entry_price=0):
+def send_command(action, ticker='', amount=0, leverage=0, position_type='', exchange='bithumb', entry_price=0, expected_entry_time=''):
     cmd_id = f"{int(time.time()*1000)}_{random.randint(1000, 9999)}"
     fname = f"cmd_{cmd_id}.csv"
     tmp = os.path.join(CMD_DIR, "." + fname)
     final = os.path.join(CMD_DIR, fname)
     with open(tmp, 'w', newline='', encoding='utf-8') as f:
-        csv.writer(f).writerow([cmd_id, action, ticker, amount, leverage, position_type, exchange, entry_price])
+        row = [cmd_id, action, ticker, amount, leverage, position_type, exchange, entry_price]
+        if expected_entry_time:
+            row.append(expected_entry_time)
+        csv.writer(f).writerow(row)
     os.replace(tmp, final)
     return cmd_id
 
@@ -1140,8 +1146,38 @@ class TradingClient:
             self._cfg(b, text=self._pos_src_label(key, counts.get(key)),
                       bg="#1a7abf" if on else "#eeeeee", fg="white" if on else "black")
 
-    def _is_auto_pos(self, ticker):
-        return ticker in (getattr(self, '_auto_pos', None) or {})
+    @staticmethod
+    def _entry_epoch(value):
+        try:
+            return datetime.strptime(value, '%Y-%m-%d %H:%M:%S').timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    def _auto_pos_matches(self, pos, info):
+        if not info or pos.get('position_type') != info.get('side'):
+            return False
+        entry_time = pos.get('entry_time')
+        snapshot_entry = self._entry_epoch(entry_time)
+        if snapshot_entry is None:
+            return False
+        if info.get('entry_time'):
+            return entry_time == info['entry_time']
+        # Legacy entries recorded the local acknowledgement, not the server fill time.
+        # Older requests waited about eight seconds. Permit truncation to whole seconds.
+        try:
+            ack = float(info['t'])
+            start = float(info['request_t']) if 'request_t' in info else ack - 10
+            return int(start) <= snapshot_entry <= int(ack)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
+    def _is_auto_pos(self, ticker, pos=None):
+        if pos is None:
+            pos = next((p for p in self._account[2] if p['ticker'] == ticker), None)
+        return pos is not None and self._auto_pos_matches(pos, self._auto_pos.get(ticker))
+
+    def _is_manual_pos(self, pos):
+        return not self._auto_pos_read_error and not self._is_auto_pos(pos['ticker'], pos)
 
     def set_pos_src(self, key):
         """[2026-11-23] 포지션 탭: 전체 / 자동진입 / 사용자 진입."""
@@ -1158,10 +1194,10 @@ class TradingClient:
         현금·총자산·외부통장은 계좌 전체 그대로."""
         mode = getattr(self, 'pos_src_mode', 'all')
         if mode == 'auto':
-            sel = [p for p in pos_list if self._is_auto_pos(p['ticker'])]
+            sel = [p for p in pos_list if self._is_auto_pos(p['ticker'], p)]
             tag = "(자동)"
         elif mode == 'manual':
-            sel = [p for p in pos_list if not self._is_auto_pos(p['ticker'])]
+            sel = [p for p in pos_list if self._is_manual_pos(p)]
             tag = "(사용자)"
         else:
             sel, tag = pos_list, ""
@@ -1310,7 +1346,8 @@ class TradingClient:
         """판정이 떠 있는 코인 — 자동진입 검사(_auto_entry_check)와 같은 조건을 부작용 없이 확인. (상태, 사유)"""
         t = row['ticker']
         if held.get(t):
-            mine = "자동진입" if self._is_auto_pos(t) else "사용자"
+            mine = ("자동진입" if self._is_auto_pos(t) else
+                    "확인 불가" if self._auto_pos_read_error else "사용자")
             same = held.get(t) == ptype
             return ("held", f"{'같은' if same else '반대'} 방향 보유 중({mine})")
         if not self.auto_cfg.get('on'):
@@ -1734,13 +1771,14 @@ class TradingClient:
 
     def _render_pos_panel(self, pos_list):
         self._cfg(self.btn_view_positions, text=f"포지션 ({len(pos_list)})")
-        n_auto = sum(1 for p in pos_list if self._is_auto_pos(p['ticker']))
-        self._pos_src_counts = {'all': len(pos_list), 'auto': n_auto, 'manual': len(pos_list) - n_auto}
+        n_auto = sum(1 for p in pos_list if self._is_auto_pos(p['ticker'], p))
+        self._pos_src_counts = {'all': len(pos_list), 'auto': n_auto,
+                                'manual': 0 if self._auto_pos_read_error else len(pos_list) - n_auto}
         self._highlight_pos_src_buttons()
         if self.pos_src_mode == 'auto':
-            pos_list = [p for p in pos_list if self._is_auto_pos(p['ticker'])]
+            pos_list = [p for p in pos_list if self._is_auto_pos(p['ticker'], p)]
         elif self.pos_src_mode == 'manual':
-            pos_list = [p for p in pos_list if not self._is_auto_pos(p['ticker'])]
+            pos_list = [p for p in pos_list if self._is_manual_pos(p)]
         pos_list = self._apply_pos_sort(pos_list)
         if not pos_list:
             for t in list(self.pos_cards.keys()):
@@ -1905,8 +1943,10 @@ class TradingClient:
             self._cfg(card._badge, text=side_txt, bg=side_color)
             self._cfg(card._title, text=t)
             self._cfg(card._tag_cross, text=f"Cross {lev}x")
-            if self._is_auto_pos(t):
+            if self._is_auto_pos(t, p):
                 self._cfg(card._tag_src, text="자동", bg="#1f3b57", fg="#7fb8ff")
+            elif self._auto_pos_read_error:
+                self._cfg(card._tag_src, text="확인 불가", bg="#353535", fg="#eeeeee")
             else:
                 self._cfg(card._tag_src, text="수동", bg="#3b2f1f", fg="#f0b90b")
             pred = self.predict_score(t, ptype, p.get('entry_score', 0))  # Predict Score(0~100)
@@ -3615,6 +3655,7 @@ class TradingClient:
             self._auto_log(ex, t, ptype, "ok" if ok else "fail", msg, usd, lev, action)
             if ok:
                 self._auto_pos[t] = {'t': time.time(), 'side': ptype, 'ex': ex,
+                                     'request_t': int(cmd_id.split('_', 1)[0]) / 1000,
                                      'hold_h': float(self.auto_cfg.get('hold_h', 0) or 0)}
                 self._save_auto_pos()
             self._cfg(self.auto_entry_status,
@@ -3715,54 +3756,72 @@ class TradingClient:
         return until if until > time.time() else 0
 
     def _load_auto_pos(self):
+        self._auto_pos_read_error = False
+        self._auto_pos_dirty = False
         try:
             with open(AUTO_POS_FILE, 'r', encoding='utf-8') as f:
                 d = json.load(f)
-            return d if isinstance(d, dict) else {}
-        except Exception:
+            if not isinstance(d, dict) or any(not isinstance(info, dict) for info in d.values()):
+                raise ValueError('자동진입 파일 형식 오류')
+            return d
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            self._auto_pos_read_error = True
+            print(f"자동진입 포지션 읽기 실패: {e}")
             return {}
 
     def _save_auto_pos(self):
+        self._auto_pos_dirty = True
+        tmp = None
         try:
-            with open(AUTO_POS_FILE, 'w', encoding='utf-8') as f:
+            # Preserve a malformed source for recovery before the first replacement.
+            if self._auto_pos_read_error and not getattr(self, '_auto_pos_corrupt_saved', False) and os.path.exists(AUTO_POS_FILE):
+                import shutil
+                bak = f"{AUTO_POS_FILE}.corrupt-{time.time_ns()}.bak"
+                shutil.copyfile(AUTO_POS_FILE, bak)
+                self._auto_pos_corrupt_saved = True
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                             dir=os.path.dirname(os.path.abspath(AUTO_POS_FILE)),
+                                             prefix='.auto_entry_positions.', delete=False) as f:
+                tmp = f.name
                 json.dump(self._auto_pos, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, AUTO_POS_FILE)
+            self._auto_pos_dirty = False
+            # Keep 'unknown' badges this session if historical metadata was unreadable.
+            return True
         except Exception as e:
             print(f"자동진입 포지션 저장 실패: {e}")
+            return False
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _auto_close_check(self):
-        """자동진입으로 산 포지션이 정한 시간(hold_h)을 넘기면 정리(close) 명령을 보낸다.
-        클라이언트가 꺼져 있던 동안 시간이 지났으면, 켜진 직후 바로 정리한다.
-        포지션이 이미 없어졌으면(수동 정리·청산) 목록에서만 지운다."""
-        if not self._auto_pos:
+        # Keep timers on missing snapshots; only close the matching entry, not a replacement.
+        if self._auto_pos_dirty:
+            self._save_auto_pos()
+        if not self._auto_pos or not self._account:
             return
-        pos_map = {p['ticker']: p for p in (self._account[2] if self._account else [])}
-        held = set(pos_map)
-        changed = False
         now = time.time()
-        # [2026-11-30 수동, 사용자 요청] 자동진입 목록 통째 삭제 버그 방지 — 서버가 계좌 파일을 쓰는 도중 읽으면
-        # 포지션이 0개로 읽혀 자동진입 포지션이 전부 '수동'이 되고 48h 자동정리가 안 됐음(11/26 ZIL, 11/28 22개).
-        # 이제 계좌에서 AUTO_POS_MISS_SEC초 넘게·AUTO_POS_MISS_N번 연속 안 보일 때만 목록에서 지운다.
-        # 되돌리기: backups\20261130_auto_pos_guard\trading_client.py
-        miss = getattr(self, '_auto_miss', None)
-        if miss is None:
-            miss = self._auto_miss = {}
-        for t in list(miss):
-            if t in held or t not in self._auto_pos:
-                miss.pop(t, None)
+        snap_time = self._entry_epoch(self._account[1])
+        if snap_time is None or not -2 <= now - snap_time <= 30:
+            return
+        pos_map = {p['ticker']: p for p in self._account[2]}
+        changed = False
         for t, info in list(self._auto_pos.items()):
-            if t not in held:
-                if t not in self._auto_closing and now - info.get('t', now) > 120:
-                    first, cnt = miss.get(t, (now, 0))
-                    cnt += 1
-                    miss[t] = (first, cnt)
-                    if cnt >= AUTO_POS_MISS_N and now - first >= AUTO_POS_MISS_SEC:
-                        del self._auto_pos[t]   # 진입 직후 스냅샷 반영 전(2분)엔 지우지 않음
-                        miss.pop(t, None)
-                        changed = True
+            p = pos_map.get(t)
+            if t in self._auto_closing or not p or not self._auto_pos_matches(p, info):
                 continue
+            if not info.get('entry_time'):
+                info['entry_time'] = p['entry_time']
+                changed = True
             h = float(info.get('hold_h', 0) or 0)
-            if t in self._auto_closing:
-                continue
             # [2026-11-26 수동, 사용자 요청] 수익 유지 컷 — 최대 이익(best, 가격 %)을 기억했다가 GIVE%p 되돌리면 정리
             trail_hit = False
             if AUTO_TRAIL_ON:
@@ -3782,7 +3841,9 @@ class TradingClient:
             if not trail_hit and (h <= 0 or now - info.get('t', now) < h * 3600):
                 continue
             try:
-                cmd_id = send_command('close', t, exchange=info.get('ex', self.current_exchange))
+                cmd_id = send_command('close_tracked', t, position_type=info['side'],
+                                      exchange=info.get('ex', self.current_exchange),
+                                      expected_entry_time=info['entry_time'])
             except Exception as e:
                 self._auto_log(info.get('ex', ''), t, info.get('side', ''), "fail", f"정리 명령 실패: {e}", action='close')
                 continue
@@ -3803,10 +3864,10 @@ class TradingClient:
                       text=f"{time.strftime('%H:%M')} {t} {'자동정리' if ok else '정리 실패'}",
                       fg="#2f7fbf" if ok else "#e04040")
             self._auto_closing.discard(t)
-            if ok:
+            if ok and self._auto_pos.get(t) is info:
                 self._auto_pos.pop(t, None)
                 self._save_auto_pos()
-            else:
+            elif not ok:
                 info.pop('close_reason', None)
             return
         self.root.after(500, lambda: self._auto_close_wait(cmd_id, t, info, tries - 1))
@@ -4462,4 +4523,4 @@ if __name__ == "__main__":
     if not os.path.exists(MARKET_SNAPSHOT):
         print("서버 스냅샷이 아직 없습니다. trading_server.py 를 먼저 실행하세요.")
     app = TradingClient()
-    app.run()
+    app.run()

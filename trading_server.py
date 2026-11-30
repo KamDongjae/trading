@@ -6400,7 +6400,7 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
     return True, (f"{ticker} {direction} 진입(수동) @ ${pfmt} "
                   f"(증거금 ${amount_won:,.2f}, 수수료 ${entry_fee:,.2f}, 청산가(격리기준) ${liq:,.4f})")
 
-def srv_close(ticker):
+def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_price_drop=True):
     """[2026-07-26 변경] price_currency=='krw'인 포지션(바이낸스 미상장 코인)은 원화 손익을
     청산 시점 환율(get_usd_krw_rate, 전날 종가 기준)로 달러 환산해서 계좌에 반영한다.
     [2026-08-02 추가] 가격 캐시가 순간적으로 비어있는 경우(백그라운드 시세갱신 스레드와의
@@ -6411,6 +6411,12 @@ def srv_close(ticker):
     if ticker not in positions:
         return False, "보유 포지션이 없습니다"
     pos = positions[ticker]
+    if expected_entry_time is not None:
+        entry_time = pos.get('entry_time')
+        if isinstance(entry_time, datetime):
+            entry_time = entry_time.strftime('%Y-%m-%d %H:%M:%S')
+        if not expected_entry_time or entry_time != expected_entry_time or pos.get('position_type') != expected_side:
+            return False, "자동정리 대상의 진입 시각 또는 방향이 다릅니다"
     price, auto_fixed = _pos_current_price_with_fallback(ticker, pos)
     for _ in range(2):
         if price and price > 0:
@@ -6421,7 +6427,7 @@ def srv_close(ticker):
     if not price or price <= 0:
         # [2026-11-22 수동, 사용자 요청] 가격을 끝내 못 구하면(코인이 시세 목록에서 빠짐 등) 청산이 영구히 막히므로
         # 포지션을 그냥 지운다 — 증거금은 잔고로 돌려주고(손익 0), 이 포지션의 진입 기록은 지우고, 청산 기록도 안 남김.
-        if DROP_NO_PRICE_ON_CLOSE:
+        if allow_no_price_drop and DROP_NO_PRICE_ON_CLOSE:
             return _drop_position_no_price(ticker, pos)
         return False, "가격 없음 (잠시 후 다시 시도)"
     # [2026-11-26 수동, 사용자 요청] 정리 슬리피지 — 롱은 더 낮게, 숏은 더 높게 체결된 것으로 계산(진입 SLIPPAGE_RATE와 같은 방식)
@@ -6815,6 +6821,11 @@ def process_commands():
                 ok, msg = srv_open_manual(ticker, ptype, entry_price, amount, lev, exchange=exchange)
             elif action == 'close':
                 ok, msg = srv_close(ticker)
+            elif action in ('close_tracked', 'close_tracked_keep_history'):
+                # Old servers reject this command rather than closing an unrelated position.
+                expected_time = row[8] if len(row) > 8 else ''
+                ok, msg = srv_close(ticker, expected_entry_time=expected_time, expected_side=ptype,
+                                    allow_no_price_drop=(action != 'close_tracked_keep_history'))
             elif action == 'close_all':
                 ok, msg = srv_close_all()
             elif action == 'reset':

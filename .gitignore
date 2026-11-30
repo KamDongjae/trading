@@ -6,3 +6,7 @@ __pycache__/
 /strategies/binance_v3_short.json
 /strategies/binance_v3_short_entry.py
 
+
+/claude_view/server_status.json
+/regime_state.json
+/claude_view/client_status.json
