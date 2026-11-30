@@ -46,8 +46,8 @@ RSI_MIN = 50
 RESIGNAL_H = 6
 
 
-def get_preds(bf, onboard, meme_set, M, test_start, end):
-    if os.path.exists(PRED_PKL):
+def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True):
+    if reuse_cache and os.path.exists(PRED_PKL):
         P = pd.read_pickle(PRED_PKL)
         if P['ts'].min() >= test_start - pd.Timedelta(days=1) and P['ts'].max() >= end - pd.Timedelta(days=2):
             log(f"V3 예측 불러옴: {PRED_PKL} ({len(P):,}행)")

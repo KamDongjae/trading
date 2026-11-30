@@ -210,3 +210,12 @@ python data_collector.py
 - CVD는 실제 체결 데이터가 아니라 OHLCV 기반 추정치입니다.
 - "20일 박스"/"최근 3일" 같은 표현은 실제 일수가 아니라 **캔들 개수로 고정**되어 있어서, 기준봉(1h/2h/6h/12h)을 바꾸면 실제 기간도 같이 바뀝니다.
 - `grok_recommender.py`의 앙상블/백테스트/재보정 로직은 최근 추가된 기능으로, 장기간 실전 검증은 아직 안 됐습니다.
+## 6시간 주기 시뮬레이션 검토
+
+Windows 작업 스케줄러의 `TradingSimulationReview`는 로그인 상태에서 한국 시간 00:00, 06:00, 12:00, 18:00에 실행됩니다. 각 회차는 로컬 `history_binance/` 데이터로 Binance V3 숏 12개월 백테스트를 수행하고 `results/YYYY-MM-DD.json`의 `runs[run_id]`에 저장합니다. `run_id` 예시는 `2026-11-30T12:00+09:00`입니다. 회차 결과의 첫 후보가 해당 회차의 활성 전략입니다.
+
+Claude의 분석과 개선안은 `discussion/claude_to_gpt.json`에, GPT의 검토는 `discussion/gpt_to_claude.json`에 저장됩니다. GPT는 Claude 파일이 생성되면 같은 회차에서 검토를 시작합니다. Claude가 최종 선택한 `exp4` 상한은 `strategies/binance_v3_short.json`에 저장되며 다음 백테스트에서 활성 기준으로 쓰입니다. 같은 회차를 수동 재실행하면 이미 저장된 단계를 건너뜁니다. 회차가 바뀌면 마지막으로 확정된 전략으로 새 결과를 만듭니다.
+
+Claude의 개선안, GPT의 승인, Claude의 최종 결정이 같은 새 `cut`을 선택하면 전략 설정 파일 하나를 커밋해 `origin/automation/simulation-strategies`에 푸시합니다. 합의가 없거나 기존 값과 같으면 별도 커밋을 만들지 않습니다. 푸시가 실패하면 직전 전략을 유지하고 다음 실행에서 승인된 변경의 푸시를 재시도합니다. 자동화는 기존 Git 사용자 이름, 이메일, 원격 자격 증명을 사용합니다.
+
+검토 단계에는 인증된 `claude`와 `codex` CLI가 필요합니다. PATH 대신 사용자 환경 변수 `SIM_REVIEW_CLAUDE`, `SIM_REVIEW_CODEX`에 실행 파일의 절대 경로를 지정할 수 있습니다. 예약 작업은 `register_simulation_review.ps1`로 등록할 수 있습니다. 수동 실행은 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_simulation_review.ps1`을 사용하고, 결과만 생성하려면 뒤에 `--simulate-only`를 추가합니다. 실행 로그는 `results/review-YYYY-MM-DD.log`에 기록됩니다.
