@@ -3723,7 +3723,12 @@ VERDICT_LONG_COND = "(rsi < 35) || (recent_pct < -5 && chg_30m < -1) || (bb_perc
 VERDICT_SHORT_COND = "(rsi > 75 && oi_change_pct > 1) || (rsi > 75 && ls_ratio > 1.1) || (rsi > 75 && bb_percent > 70) || (rsi > 75 && atr_pct > 0.3) || (rsi > 70 && ls_ratio > 1.5 && recent_pct > 5) || (rsi > 70 && ls_ratio > 1.3 && recent_pct > 5) || (rsi > 70 && atr_pct > 1 && ls_ratio > 1.5) || (rsi > 70 && atr_pct > 1 && ls_ratio > 1.3) || (rsi > 70 && atr_pct > 1 && ls_ratio > 1.1) || (rsi > 70 && atr_pct > 0.5 && funding < 0) || (rsi > 70 && atr_pct > 0.3 && funding < 0) || (recent_pct > 10 && chg_30m > 1) || (bb_percent > 90 && recent_pct > 10) || (rsi > 60 && recent_pct > 10) || (recent_pct > 10 && rsi_delta > 2)"  # v3(10/17): 숏 v1+v2에서 저조 9절 제거
 VERDICT_STATS = {"LONG": "3h 62%·12h 61%·24h 65%", "SHORT": "3h 64%·12h 64%·24h 71%"}
 
-def calc_verdict(r):
+import return_score
+
+_bithumb_return_model = return_score.load_model()
+
+
+def calc_verdict(r, use_return_score=False):
     """process_ticker 결과 dict로 ('LONG'|'SHORT'|'', 근거 문자열)을 돌려준다."""
     try:
         ls = r.get('long_score', 0) or 0
@@ -3734,6 +3739,15 @@ def calc_verdict(r):
         sc = _evaluate_condition_server(VERDICT_SHORT_COND, r)
         l50, s50 = ls >= VERDICT_CUT, ss >= VERDICT_CUT
         ppok, psok = pp >= VERDICT_PP_CUT, ps >= VERDICT_PP_CUT
+        if use_return_score:
+            long_net, short_net = r.get('long_net4'), r.get('short_net4')
+            long_ok = long_net is not None and long_net > 0
+            short_ok = short_net is not None and short_net > 0
+            if long_ok:
+                return 'LONG', f'4h 예상 순수익 {long_net:+.2f}%'
+            if short_ok and sc:
+                return 'SHORT', f'4h 예상 순수익 {short_net:+.2f}% · 숏조건'
+            return '', '4h 예상 순수익 또는 방향 조건 미충족'
         short_confirm = (s50 or psok) and sc
         if (l50 or (ppok and lc)) and not short_confirm:
             why = f"롱점수 {ls}" if l50 else f"매집 {pp}+롱조건"
@@ -3751,7 +3765,10 @@ _process_ticker_upbit_raw = process_ticker_upbit
 def process_ticker(ticker):  # noqa: F811 — 판정 필드를 덧붙이는 래퍼
     r = _process_ticker_raw(ticker)
     if r:
-        r['verdict'], r['verdict_reason'] = calc_verdict(r)
+        use_return_score = CANDLE_INTERVAL == '1h'
+        if use_return_score:
+            r['long_net4'], r['short_net4'] = return_score.predict(r, _bithumb_return_model)
+        r['verdict'], r['verdict_reason'] = calc_verdict(r, use_return_score=use_return_score)
     return r
 
 def process_ticker_upbit(ticker):  # noqa: F811
@@ -4295,6 +4312,15 @@ def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범
             _v3_entry_rule_apply(results, pmf)  # [2026-11-30] 합의 진입식
         except Exception as e:
             print(f"합의 진입식 적용 실패: {e}")
+    if exchange == 'bithumb' and CANDLE_INTERVAL == '1h':
+        for row in results:
+            for verdict_key, reason_key in (('verdict', 'verdict_reason'), ('verdict_raw', 'verdict_reason_raw')):
+                side = row.get(verdict_key)
+                if side in ('LONG', 'SHORT'):
+                    expected = row.get(f'{side.lower()}_net4')
+                    if expected is None or not expected > 0:
+                        row[verdict_key] = ''
+                        row[reason_key] = '4h 예상 순수익 기준 대기'
     _long_apply(results, exchange)
     return out
 
@@ -5536,7 +5562,7 @@ MARKET_COLS = ['ticker', 'price', 'price_usd', 'chg_24h', 'long_score', 'short_s
                'p_up',  # [2026-10-13 추가] 24h 상승확률(apply_prob_filter 참고, 없으면 빈칸)
                'verdict_raw', 'verdict_reason_raw',  # [2026-10-13 추가] 확률필터 적용 전 판정(클라 토글용)
                'exp4',  # [2026-10-15 추가] 4h 시장대비 기대수익%(prob_model 회귀, 순위 탭 정렬 기준)
-               'listing_days', 'rank_p_up', 'rank_exp4']
+               'listing_days', 'rank_p_up', 'rank_exp4', 'long_net4', 'short_net4']
 
 _last_score_time = [""]
 _last_score_time_upbit = [""]
@@ -5604,7 +5630,7 @@ def write_market_snapshot(exchange='bithumb'):
             r.get('verdict_raw', r.get('verdict', '')), r.get('verdict_reason_raw', r.get('verdict_reason', '')),
             r.get('exp4', '') if r.get('exp4') is not None else '',
             r.get('listing_days', '') if r.get('listing_days') is not None else '',  # [2026-11-22 추가]
-            rank_p, rank_exp4,
+            rank_p, rank_exp4, r.get('long_net4'), r.get('short_net4'),
         ])
         # [2026-07-21 추가] 커스텀 조건식 — CSV에 쓰는 것과 동일한 값으로 평가
         try:

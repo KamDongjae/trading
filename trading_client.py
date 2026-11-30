@@ -335,6 +335,10 @@ def _f(v, default=0.0):
     except Exception:
         return default
 
+def _net4_text(value):
+    return f"{value:+.2f}%" if value is not None and isfinite(value) else "—"
+
+
 def format_price_adaptive(value, unit=""):
     """[2026-07-26 추가] 가격 크기에 맞춰 소수점 자릿수를 자동으로 늘리는 포맷터
     (업비트/빗썸이 실제로 쓰는 호가단위 방식과 같은 취지). 예전엔 1000원 미만이면
@@ -405,6 +409,8 @@ def read_market_snapshot(path=None):
                     'exp4': _f(r.get('exp4')) if r.get('exp4') not in (None, '',) else None,
                     'rank_p_up': _f(r.get('rank_p_up'), None),
                     'rank_exp4': _f(r.get('rank_exp4'), None),
+                    'long_net4': _f(r.get('long_net4'), None),
+                    'short_net4': _f(r.get('short_net4'), None),
                     # [2026-11-22 추가] 상장 후 일수(서버 거래소 일봉 개수). 컬럼 없음(구버전 서버)=None, 빈칸(조회 실패)=-1
                     'listing_days': (None if 'listing_days' not in r else (int(_f(r.get('listing_days'))) if r.get('listing_days') not in (None, '') else -1)),
                     # [2026-10-13 추가] 확률필터 적용 전 판정(구버전 서버면 None → 필터 판정 그대로 표시)
@@ -1496,8 +1502,8 @@ class TradingClient:
         self._rank_info.pack(fill="x", padx=4, pady=(2, 2))
         self._rank_rows = {}
         self._rank_tickers = {}
-        for side, title, color in (("long", "롱 상위 10 — 4h 예상 수익(시장대비) 높은 순", "#2fa84f"),
-                                   ("short", "숏 상위 10 — 4h 예상 수익(시장대비) 낮은 순", "#e04040")):
+        for side, title, color in (("long", "롱 상위 10", "#2fa84f"),
+                                   ("short", "숏 상위 10", "#e04040")):
             box = tk.Frame(inner, highlightbackground=color, highlightcolor=color, highlightthickness=3)
             box.pack(fill="x", padx=2, pady=4)
             tk.Label(box, text=title, font=("Arial", fs, "bold"), fg=color, anchor="w").grid(
@@ -1558,31 +1564,33 @@ class TradingClient:
     def _render_rank_panel(self, data_list):
         if self.view_mode != 'rank' or not hasattr(self, 'rank_panel'):
             return
+        use_net = self.current_exchange == 'bithumb' and current_interval == '1h'
         ranked = {"long": [], "short": []}
         for row in data_list or []:
             side = row.get('verdict', '').lower()
-            exp4 = row.get('rank_exp4')
-            if side in ranked and exp4 is not None and isfinite(exp4):
-                ranked[side].append(row)
+            value = row.get(f'{side}_net4' if use_net else 'rank_exp4')
+            if side in ranked and value is not None and isfinite(value) and (not use_net or value > 0):
+                ranked[side].append((value, row))
         for side, rows in ranked.items():
-            sign = -1 if side == 'long' else 1
-            ranked[side] = sorted(rows, key=lambda row: (sign * row['rank_exp4'], row['ticker']))[:self.RANK_N]
+            sign = -1 if use_net or side == 'long' else 1
+            ranked[side] = sorted(rows, key=lambda item: (sign * item[0], item[1]['ticker']))[:self.RANK_N]
 
         ex_label = EXCHANGE_LABELS.get(self.current_exchange, self.current_exchange)
         counts = ' · '.join(
             f"{label} {len(ranked[side])}종" if ranked[side] else f"{label} 대기"
             for side, label in (('long', '롱'), ('short', '숏'))
         )
-        self._cfg(self._rank_info, text=f"[{ex_label}] {counts} · 서버 최종 판정 기준. 기대4h는 시장 대비 예상 등락률.")
+        basis = "4h 예상 순수익(왕복 비용 0.20% 가정)" if use_net else "4h 시장 대비 예상 등락률"
+        self._cfg(self._rank_info, text=f"[{ex_label}] {counts} · 서버 최종 판정 · {basis}")
         for side, lst in ranked.items():
             for i, labs in enumerate(self._rank_rows[side]):
                 if i < len(lst):
-                    r = lst[i]
+                    value, r = lst[i]
                     vtxt = "✅롱" if side == 'long' else "✅숏"
                     rp = r.get('recent_pct')
                     p_up = r.get('rank_p_up')
                     p_txt = f"{p_up:.2f}" if p_up is not None and isfinite(p_up) else "-"
-                    vals = (str(i + 1), r['ticker'], f"{r['rank_exp4']:+.2f}%", p_txt,
+                    vals = (str(i + 1), r['ticker'], _net4_text(value), p_txt,
                             f"{r.get('chg_24h', 0):+.1f}%",
                             f"{rp:+.1f}%" if rp is not None else "-", f"{r.get('rsi', 0):.0f}",
                             f"{r.get('atr_pct', 0):.1f}%", f"≤{r['max_lev']}x" if r.get('max_lev') else "-", vtxt)
@@ -2077,6 +2085,16 @@ class TradingClient:
         self._render_pos_panel(pos_list)
 
     def _sort_key_fn(self):
+        if self.current_exchange == 'bithumb' and current_interval == '1h':
+            def net(row, side):
+                value = row.get(f'{side}_net4')
+                return value if value is not None and isfinite(value) else float('-inf')
+
+            if self._sort_col is None:
+                return lambda row: max(net(row, 'long'), net(row, 'short'))
+            if self._sort_col in ('롱Score', '숏Score'):
+                side = 'long' if self._sort_col == '롱Score' else 'short'
+                return lambda row: net(row, side)
         if self._sort_col is None:
             return lambda x: x.get('long_score', 0) + x.get('short_score', 0)
         key_map = {
@@ -2145,6 +2163,9 @@ class TradingClient:
         pp_cut = pp_current_min_score
         colored = [r for r in non_pinned if r['long_score'] >= cut or r['short_score'] >= cut
                    or r.get('prepump_score', 0) >= pp_cut or r.get('preshort_score', 0) >= pp_cut]
+        if self.current_exchange == 'bithumb' and current_interval == '1h':
+            colored = [r for r in non_pinned if r.get('verdict') in ('LONG', 'SHORT')
+                       or max(r.get('prepump_score', 0), r.get('preshort_score', 0)) >= pp_cut]
         colored_tickers = {r['ticker'] for r in colored}
         plain = [r for r in non_pinned if r['ticker'] not in colored_tickers]
         keyfn = self._sort_key_fn()
@@ -2283,7 +2304,12 @@ class TradingClient:
                 # 동시에 표시하도록 분리했다 — 예전엔 점수신호 있으면 배경을 그걸로 덮어써서
                 # 조건식 매칭이 안 보였는데, 이제 점수신호는 굵은 색 테두리로, 조건식은
                 # 배경색으로 각각 따로 표시되니 둘 다 한눈에 보인다.
-                if ls >= cut and ls >= ss:
+                use_net = self.current_exchange == 'bithumb' and current_interval == '1h'
+                if use_net:
+                    border_color = {'LONG': '#2fa84f', 'SHORT': '#e04040'}.get(row.get('verdict'))
+                    if border_color is None and max(pp, ps) >= pp_cut:
+                        border_color = '#3a7fd0' if pp >= ps else '#9a4fd0'
+                elif ls >= cut and ls >= ss:
                     border_color = "#2fa84f"   # 초록(진하게) — 롱 진입
                 elif ss >= cut:
                     border_color = "#e04040"   # 빨강 — 숏 진입
@@ -2386,7 +2412,7 @@ class TradingClient:
                 # 신호는 '관심'(노랑)으로 낮추고, 매집/분산 단독(판정 없음)은 기존 색을 유지하되
                 # 진입 근거가 아니라는 뜻으로 '대기' 문구를 붙인다. 서버가 구버전이라 verdict 칸이
                 # 없으면(None) 예전 표시를 그대로 쓴다.
-                if not getattr(self, 'prob_filter_on', True) and row.get('verdict_raw') is not None:
+                if not use_net and not getattr(self, 'prob_filter_on', True) and row.get('verdict_raw') is not None:
                     row = dict(row, verdict=row['verdict_raw'], verdict_reason=row.get('verdict_reason_raw', ''))
                 verdict = row.get('verdict')
                 if 'verdict' in row and row.get('verdict') is not None and verdict_supported_flag[0]:
@@ -2418,7 +2444,11 @@ class TradingClient:
                     border_color = "#c9a800"
                     bg = "#fff0c2"
                 display_ticker = f"[{ticker}]" if ticker in self.pinned_tickers else ticker
-                line1 = f"{display_ticker}  {chg24h_str} ({krw_str})  {usd_str}  후보 점수 롱{ls} 숏{ss} 매집{pp} 분산{ps}"
+                if self.current_exchange == 'bithumb' and current_interval == '1h':
+                    scores = f"예상 순수익 4h 롱 {_net4_text(row.get('long_net4'))} 숏 {_net4_text(row.get('short_net4'))}"
+                else:
+                    scores = f"후보 점수 롱{ls} 숏{ss}"
+                line1 = f"{display_ticker}  {chg24h_str} ({krw_str})  {usd_str}  {scores} 매집{pp} 분산{ps}"
                 since_txt = self._signal_since_text(ticker, border_color)
                 if since_txt:
                     line1 += f"   {'롱' if border_color == '#2fa84f' else '숏'} {since_txt}~"
@@ -2642,9 +2672,13 @@ class TradingClient:
         cvd_str = f"{cvd_val:+,.0f}" if abs(cvd_val) >= 100 else f"{cvd_val:+.2f}"
         lsr = row.get('ls_ratio')
         ls_str = f"{lsr:.2f}" if lsr is not None else "N/A"
+        scores = f"[점수]  롱 {ls}   숏 {ss}   매집 {pp}   분산 {ps}"
+        if self.current_exchange == 'bithumb' and row.get('interval') == '1h':
+            scores = (f"[4h 예상 순수익] 롱 {_net4_text(row.get('long_net4'))}  "
+                      f"숏 {_net4_text(row.get('short_net4'))}  매집 {pp}  분산 {ps}")
         lines = [
             f"[가격]  {krw_str}  ({usd_str})   24h {row.get('chg_24h', 0):+.2f}%   30m {row.get('chg_30m', 0):+.2f}%",
-            f"[점수]  롱 {ls}   숏 {ss}   매집 {pp}   분산 {ps}",
+            scores,
             f"[가격위치] RSI {row.get('rsi')}({row.get('rsi_delta', 0):+})   BB% {row.get('bb_percent', 0):.0f}%",
             f"[수급]  VolZ {row.get('vol_z', 0):+.1f}   CVD {cvd_str}   OI {row.get('oi_change_pct', 0):+.2f}%   "
             f"L/S {ls_str}   Fund {row.get('funding', 0):+.3f}%",
@@ -3522,7 +3556,12 @@ class TradingClient:
         rows_by_t = {}  # [2026-11-22 수동] 바이낸스 선물 여부(liq_risk NOFUT) 확인용
         for row in data_list:
             rows_by_t[row['ticker']] = row
-            if not getattr(self, 'prob_filter_on', True) and row.get('verdict_raw') is not None:
+            if ex == 'bithumb':
+                v = row.get('verdict')
+                expected = row.get(f'{v.lower()}_net4') if v in ('LONG', 'SHORT') else None
+                if expected is None or not isfinite(expected) or expected <= 0:
+                    v = ''
+            elif not getattr(self, 'prob_filter_on', True) and row.get('verdict_raw') is not None:
                 v = row.get('verdict_raw')
             else:
                 v = row.get('verdict')
@@ -3558,10 +3597,13 @@ class TradingClient:
         # [2026-11-22 사용자 요청] 사용자 정의의 current_seed = 총자산(현금 + 포지션 증거금 + 평가손익)
         equity = cash + sum(float(p.get('amount') or 0) + float(p.get('pnl') or 0)
                             for p in (self._account[2] if self._account else []))
-        new_signals.sort(key=lambda item: (
-            -rows_by_t[item[0]].get('prepump_score' if item[1] == 'LONG' else 'preshort_score', 0),
-            item[0],
-        ))
+        if ex == 'bithumb':
+            new_signals.sort(key=lambda item: (-rows_by_t[item[0]][f'{item[1].lower()}_net4'], item[0]))
+        else:
+            new_signals.sort(key=lambda item: (
+                -rows_by_t[item[0]].get('prepump_score' if item[1] == 'LONG' else 'preshort_score', 0),
+                item[0],
+            ))
         for t, v in new_signals:
             ptype = 'long' if v == "LONG" else 'short'
             # [2026-11-22 수동, 사용자 요청] 바이낸스 선물 없는 코인(NOFUT)은 롱·숏 모두 자동진입 안 함
