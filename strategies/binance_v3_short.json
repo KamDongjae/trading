@@ -1,0 +1,9 @@
+{
+  "cut": -0.5,
+  "server_profile": {
+    "min_listing_days": 600,
+    "atr_max": 3.0,
+    "baseline_cut": -0.3
+  },
+  "entry_rule": "True"
+}
