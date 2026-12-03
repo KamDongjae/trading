@@ -63,6 +63,7 @@ AUTO_ENTRY_LOG = os.path.join(SCRIPT_DIR, "auto_entry_log.csv")  # 자동진입 
 AUTO_ENTRY_USD = 30         # 자동진입 증거금($) 기본값 — 설정 창에서 바꿀 수 있음  [2026-11-22 수동] 200→30 (1년 백테스트 3배·48h·$30 추천값)
 AUTO_ENTRY_LEVERAGE = 3     # 자동진입 레버리지 기본값  [2026-11-22 수동] 10→3
 AUTO_ENTRY_HOLD_H = 48      # 자동진입 포지션 자동 정리(시간) 기본값, 0이면 안 함  [2026-11-22 수동] 12→48
+AUTO_ENTRY_BINANCE_LONG_HOLD_H = 12   # [2026-12-03 17시 수동, 사용자 요청] 바이낸스 롱 자동진입만 12h 뒤 정리(가상 백테스트 48h -$81.9 → 12h +$47.5). 숏·빗썸은 hold_h 그대로. 0이면 끔(전부 hold_h). 되돌리기: 0 또는 backups\20261203\trading_client.py
 # [2026-11-26 수동, 사용자 요청] 수익 유지 컷: 자동진입 포지션이 가격 기준 이익 ACT% 이상 났다가, 최대 이익에서 GIVE%p 되돌리면 48h 전이라도 정리.
 #   1년 백테스트(reports/exit_study_20261126.md, V3 숏 327건·비용 -4.2%): 48h 고정 +$837 → 15%후 3%p +$848(월 중앙 +$30→+$54, 앞뒤 모두 +). 끄려면 False
 AUTO_TRAIL_ON = True
@@ -3683,6 +3684,14 @@ class TradingClient:
             self._cfg(self.auto_entry_status, text=f"{t} {ptype.upper()} 진입 요청…{tag}", fg="#c9a800")
             self._auto_wait(cmd_id, ex, t, ptype, tries=16, usd=amt, lev=lev, action=action)
 
+    def _auto_hold_for(self, ex, ptype):
+        # [2026-12-03 수동, 사용자 요청] 바이낸스 롱은 AUTO_ENTRY_BINANCE_LONG_HOLD_H(12h)와 설정값 중 짧은 쪽(설정 0=끔이면 그대로)
+        h = float(self.auto_cfg.get('hold_h', 0) or 0)
+        if ex == 'binance' and ptype == 'long' and AUTO_ENTRY_BINANCE_LONG_HOLD_H > 0:
+            if h > 0:   # 0(자동정리 끔)이면 그대로 둠
+                h = min(h, AUTO_ENTRY_BINANCE_LONG_HOLD_H)
+        return h
+
     def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open'):
         res = find_result(cmd_id)
         if res:
@@ -3692,7 +3701,7 @@ class TradingClient:
             if ok:
                 self._auto_pos[t] = {'t': time.time(), 'side': ptype, 'ex': ex,
                                      'request_t': int(cmd_id.split('_', 1)[0]) / 1000,
-                                     'hold_h': float(self.auto_cfg.get('hold_h', 0) or 0)}
+                                     'hold_h': self._auto_hold_for(ex, ptype)}
                 self._save_auto_pos()
             self._cfg(self.auto_entry_status,
                       text=f"{time.strftime('%H:%M')} {t} {ptype.upper()} {'진입' if ok else '실패'}",
