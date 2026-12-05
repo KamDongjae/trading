@@ -52,6 +52,27 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def archive_discussion(discussion, stage, record):
+    slot = datetime.fromisoformat(record["run_id"]).astimezone(KST)
+    path = discussion / "archive" / f"{slot:%Y-%m-%dT%H%M}-{stage}.json"
+    write_json(path, record)
+
+
+def maintain_discussion_archive(root, now):
+    discussion = root / "discussion"
+    cutoff = (now.astimezone(KST).date() - timedelta(days=2)).isoformat()
+    for stage in ("claude_to_gpt", "gpt_to_claude"):
+        latest = discussion / f"{stage}.json"
+        if latest.exists():
+            record = read_json(latest)
+            if record.get("run_id", "")[:10] >= cutoff:
+                archive_discussion(discussion, stage, record)
+    for stage in ("claude_to_gpt", "gpt_to_claude", "claude_final"):
+        for path in (discussion / "archive").glob(f"????-??-??T????-{stage}.json"):
+            if path.name[:10] < cutoff:
+                path.unlink(missing_ok=True)
+
+
 def write_json(path, value):
     write_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
@@ -261,6 +282,7 @@ def review(root, result, strategy_path, pending_path):
                 proposal["rule_trial"] = {"eligible": False, "reason": "Missing server profile"}
             else:
                 proposal["rule_trial"] = compare_rule(root, result, proposal["cut"], proposal["entry_rule"])
+        archive_discussion(discussion, "claude_to_gpt", proposal)
         write_json(proposal_path, proposal)
     reply = read_json(reply_path) if reply_path.exists() else {}
     if reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply:
@@ -278,6 +300,7 @@ def review(root, result, strategy_path, pending_path):
             raise ValueError("Codex selected a cut outside the simulation candidates")
         reply = {"date": date, "run_id": run_id, **reply}
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
+        archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
     final = ask("claude",
                 "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
@@ -289,6 +312,7 @@ def review(root, result, strategy_path, pending_path):
     if final["cut"] not in candidates:
         raise ValueError("Claude selected a cut outside the simulation candidates")
     final["entry_rule"] = normalize_rule(final["entry_rule"])
+    archive_discussion(discussion, "claude_final", {**final, "run_id": run_id})
     cut_agreed = final["cut"] == proposal["cut"] == reply["cut"]
     rule_agreed = (cut_agreed and final["entry_rule"] == proposal["entry_rule"] == reply["entry_rule"]
                    and proposal.get("rule_trial", {}).get("eligible") is True)
@@ -309,6 +333,8 @@ def review(root, result, strategy_path, pending_path):
 
 
 def run(root, now, simulate_only):
+    if not simulate_only:
+        maintain_discussion_archive(root, now)
     results = root / "results"
     strategy_path = root / STRATEGY_FILE
     pending_path = results / ".pending-strategy.json"
