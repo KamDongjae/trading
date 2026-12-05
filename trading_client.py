@@ -61,7 +61,9 @@ HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")  # 서버가 �
 AUTO_ENTRY_FILE = os.path.join(SCRIPT_DIR, "auto_entry.json")  # [2026-11-21 추가] 자동진입 체크박스 상태(기기별)
 AUTO_ENTRY_LOG = os.path.join(SCRIPT_DIR, "auto_entry_log.csv")  # 자동진입 기록
 AUTO_ENTRY_USD = 30         # 자동진입 증거금($) 기본값 — 설정 창에서 바꿀 수 있음  [2026-11-22 수동] 200→30 (1년 백테스트 3배·48h·$30 추천값)
-AUTO_ENTRY_LEVERAGE = 3     # 자동진입 레버리지 기본값  [2026-11-22 수동] 10→3
+AUTO_ENTRY_LEVERAGE = 3     # 자동진입 레버리지 기본값  [2026-11-22 수동] 10→3  [2026-12-05 사용자 요청] 3→5
+AUTO_ENTRY_LEVERAGE = 5
+AUTO_ENTRY_LEV_MIGRATE_20261205 = True  # [2026-12-05] 저장된 설정(auto_entry.json)의 lev를 한 번만 5로 바꿈. 이후 설정 창에서 바꾼 값은 유지
 AUTO_ENTRY_HOLD_H = 48      # 자동진입 포지션 자동 정리(시간) 기본값, 0이면 안 함  [2026-11-22 수동] 12→48
 AUTO_ENTRY_BINANCE_LONG_HOLD_H = 12   # [2026-12-03 17시 수동, 사용자 요청] 바이낸스 롱 자동진입만 12h 뒤 정리(가상 백테스트 48h -$81.9 → 12h +$47.5). 숏·빗썸은 hold_h 그대로. 0이면 끔(전부 hold_h). 되돌리기: 0 또는 backups\20261203\trading_client.py
 # [2026-11-26 수동, 사용자 요청] 수익 유지 컷: 자동진입 포지션이 가격 기준 이익 ACT% 이상 났다가, 최대 이익에서 GIVE%p 되돌리면 48h 전이라도 정리.
@@ -3318,6 +3320,15 @@ class TradingClient:
                 cfg.update(json.load(f))
         except Exception:
             pass
+        # [2026-12-05 사용자 요청] 자동진입 레버리지 3→5 (한 번만 적용, 되돌리기: backups\20261205\trading_client.py)
+        if AUTO_ENTRY_LEV_MIGRATE_20261205 and not cfg.get('lev_migrated_20261205'):
+            cfg['lev'] = AUTO_ENTRY_LEVERAGE
+            cfg['lev_migrated_20261205'] = True
+            try:
+                with open(AUTO_ENTRY_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(cfg, f)
+            except Exception as e:
+                print(f"자동진입 레버리지 변경 저장 실패: {e}")
         return cfg
 
     def _save_auto_entry(self):
@@ -3434,7 +3445,7 @@ class TradingClient:
 
         tk.Button(rule_box, text="문법 검사", font=("Arial", fs), command=check_rule).pack(anchor="w", pady=(4, 0))
         chk_lbl.pack(fill="x", pady=(2, 0))
-        tk.Label(body, text=f"추천: ${AUTO_ENTRY_USD:g} × {AUTO_ENTRY_LEVERAGE}배 · {AUTO_ENTRY_HOLD_H:g}시간 정리 · 위 두 칸 켬 (1년 백테스트 기준)",
+        tk.Label(body, text=f"추천: ${AUTO_ENTRY_USD:g} × 3배 · {AUTO_ENTRY_HOLD_H:g}시간 정리 · 위 두 칸 켬 (1년 백테스트 기준)",
                  font=("Arial", fs - 1), fg="gray").pack(anchor="w", pady=(4, 0))
 
         def save():
@@ -3458,6 +3469,7 @@ class TradingClient:
             self.auto_cfg = {'on': bool(on_var.get()), 'force': force_var.get() == "force", 'usd': usd, 'lev': lev,
                              'amt_mode': amt_mode_var.get(), 'pct': pct, 'rule': rule_src, 'start_seed': start_seed,
                              'hold_h': hold_h, 'skip_bear_long': bool(bear_var.get()), 'strong_x2': bool(strong_var.get())}
+            self.auto_cfg['lev_migrated_20261205'] = True  # [2026-12-05] 설정 창에서 저장한 레버리지는 재시작 때 덮어쓰지 않음
             self._save_auto_entry()
             if self.auto_cfg['on'] and not was_on:
                 self._auto_primed = set()   # 켤 때 이미 떠 있던 신호는 사지 않음
