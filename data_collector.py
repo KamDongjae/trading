@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import csv
+import math
 import time
 import threading
 from datetime import datetime, date, timedelta
@@ -412,6 +413,64 @@ def collect_once(tickers):
 # 서버가 구버전(바이낸스 탭 없음)이면 조용히 건너뜀.
 # ============================================================
 BINANCE_SIGNAL_LOG_CSV = os.path.join(SCRIPT_DIR, "signal_outcomes_verdict_binance.csv")
+BINANCE_SCORE_DIAGNOSTIC_HEADER = [
+    "timestamp", "ticker", "long_score", "short_score",
+    "model_profile", "model_version", "model_trained_at", "p_up", "exp4",
+    "long_model_profile", "long_model_version", "long_model_trained_at",
+    "p_up_krw", "exp4_krw", "ema20_gap_atr", "listing_days", "model_atr_pct", "r168",
+    "verdict_before_filter", "long_pass", "short_pass", "verdict", "verdict_reason",
+    "long_score_rank", "long_exp4_rank", "long_ema_rank", "short_exp4_rank",
+]
+
+
+def _append_binance_score_diagnostics(ts, results, before_filter):
+    profile = srv._pm_profile("binance")
+    long_profile = "krw" if srv.BINANCE_LONG_MODEL == "krw" else profile
+    models = {
+        name: (srv.prob_model.load_model(name) or {}) if srv.prob_model is not None else {}
+        for name in {profile, long_profile}
+    }
+    rows = []
+    for r in results:
+        ticker = r["ticker"]
+        original, atr, r168 = before_filter[ticker]
+        price, ema, atr_pct = (r.get(k) for k in ("price_usd", "ema20", "atr_pct"))
+        gap = None
+        if all(v is not None and math.isfinite(v) and v > 0 for v in (price, ema, atr_pct)):
+            gap = 100 * (price / ema - 1) / atr_pct
+        verdict = r.get("verdict", "")
+        rows.append({
+            **{k: r.get(k) for k in ("ticker", "long_score", "short_score", "p_up", "exp4",
+                                    "p_up_krw", "exp4_krw", "listing_days", "verdict_reason")},
+            "timestamp": ts, "verdict": verdict, "verdict_before_filter": original,
+            "long_pass": int(verdict == "LONG"), "short_pass": int(verdict == "SHORT"),
+            "model_atr_pct": atr, "r168": r168, "ema20_gap_atr": gap,
+            "model_profile": profile, "model_version": models[profile].get("version"),
+            "model_trained_at": models[profile].get("trained_at"),
+            "long_model_profile": long_profile, "long_model_version": models[long_profile].get("version"),
+            "long_model_trained_at": models[long_profile].get("trained_at"),
+        })
+    longs = [r for r in rows if (r["long_score"] or 0) >= 50]
+    shorts = [r for r in rows if r["short_pass"]]
+    long_exp4 = "exp4_krw" if long_profile != profile else "exp4"
+    for candidates, field, rank, direction in (
+        (longs, "long_score", "long_score_rank", -1),
+        (longs, long_exp4, "long_exp4_rank", -1),
+        (longs, "ema20_gap_atr", "long_ema_rank", 1),
+        (shorts, "exp4", "short_exp4_rank", 1),
+    ):
+        eligible = [r for r in candidates if r[field] is not None and math.isfinite(r[field])]
+        for i, row in enumerate(sorted(eligible, key=lambda r: (direction * r[field], r["ticker"])), 1):
+            row[rank] = i
+    month = ts[:7].replace("-", "")
+    path = os.path.join(SCRIPT_DIR, f"binance_score_diagnostics_{month}.csv")
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=BINANCE_SCORE_DIAGNOSTIC_HEADER)
+        if f.tell() == 0:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
 BINANCE_MODEL_JOBS = False   # 바이낸스 1시간봉 이어받기 + 바이낸스 전용 모델 재학습(아래 _maybe_background_jobs)
 # [2026-11-25 사용자 요청] 바이낸스 V3 모델(서버 BINANCE_PROB_PROFILE='binance_v3'): 1시간봉 이어받기(20시간마다) + V3 재학습(1주마다)
 BINANCE_V3_MODEL_JOBS = True
@@ -461,10 +520,19 @@ def collect_binance_once():
                 _bn_state["regime"], srv.current_market_regime_binance, raw)
     except Exception as e:
         print(f"⚠️ 바이낸스 레짐 판정 실패: {e}")
+    before_filter = {}
+    for r in results:
+        features = r.get("_pmf") or {}
+        before_filter[r["ticker"]] = (r.get("verdict", ""), features.get("atr_pct"), features.get("r168"))
     try:
         srv.apply_prob_filter(results, 'binance')
     except Exception as e:
         print(f"⚠️ 바이낸스 상승확률 계산 실패: {e}")
+    else:
+        try:
+            _append_binance_score_diagnostics(ts, results, before_filter)
+        except Exception as e:
+            print(f"⚠️ 바이낸스 점수 진단 로그 저장 실패: {e}")
     path = os.path.join(SCRIPT_DIR, f"market_data_log_binance_{datetime.now():%Y%m}.csv")
     new = not os.path.exists(path)
     try:
