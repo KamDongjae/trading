@@ -488,6 +488,7 @@ def read_account_snapshot():
                         'entry_score': _f(row[10], 0) if len(row) >= 11 else 0,
                         'price_currency': row[11] if len(row) >= 12 and row[11] else 'usd',
                         'pnl_krw': _f(row[12]) if len(row) >= 13 and row[12] not in ('', None) else None,
+                        'entry_source': row[13] if len(row) >= 14 else '',
                     })
         if parse_mode != 'positions' or not ts:
             return None
@@ -537,6 +538,7 @@ def read_history_csv():
                     'pnl_rate_pct': _f(row.get('pnl_rate_pct')),
                     'entry_time': row.get('entry_time', ''),
                     'exit_time': row.get('exit_time', ''),
+                    'entry_source': row.get('entry_source', ''),
                 })
     except Exception:
         pass
@@ -698,10 +700,12 @@ class TradingClient:
         self.pos_sort_mode = None   # None=서버가 준 순서 그대로, 'name'|'pnl'
         self.pos_sort_reverse = False
         self.pos_sort_bar = tk.Frame(self.root)
+        pos_filters = tk.Frame(self.pos_sort_bar)
+        pos_filters.pack(fill="x")
         pos_sort_buttons = [("기본", None), ("이름순", "name"), ("수익률순", "pnl")]
         self._pos_sort_btn_widgets = {}
         for label, key in pos_sort_buttons:
-            b = tk.Label(self.pos_sort_bar, text=label, font=("Arial", self.FONT_SMALL), bg="#eeeeee",
+            b = tk.Label(pos_filters, text=label, font=("Arial", self.FONT_SMALL), bg="#eeeeee",
                          fg="black", relief="raised", bd=1, cursor="hand2", padx=8, pady=2)
             b.pack(side="left", padx=2)
             b.bind("<ButtonRelease-1>", lambda e, k=key: self.set_pos_sort(k))
@@ -710,16 +714,26 @@ class TradingClient:
         # [2026-11-23 수동, 사용자 요청] 포지션 탭 안에서 자동진입 / 사용자 진입 구분 탭
         # 자동 = auto_entry_positions.json(self._auto_pos)에 있는 티커, 나머지는 사용자(수동) 진입
         self.pos_src_mode = 'all'
-        tk.Label(self.pos_sort_bar, text=" | ", font=("Arial", self.FONT_SMALL)).pack(side="left")
+        tk.Label(pos_filters, text=" | ", font=("Arial", self.FONT_SMALL)).pack(side="left")
         self._pos_src_btn_widgets = {}
         for key in ('all', 'auto', 'manual'):
-            b = tk.Label(self.pos_sort_bar, text=self._pos_src_label(key), font=("Arial", self.FONT_SMALL, "bold"),
+            b = tk.Label(pos_filters, text=self._pos_src_label(key), font=("Arial", self.FONT_SMALL, "bold"),
                          bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2", padx=8, pady=2)
             b.pack(side="left", padx=2)
             b.bind("<ButtonRelease-1>", lambda e, k=key: self.set_pos_src(k))
             self._pos_src_btn_widgets[key] = b
         self._pos_src_counts = {'all': 0, 'auto': 0, 'manual': 0}
         self._highlight_pos_src_buttons()
+        self._position_reset_pending = False
+        self._position_reset_buttons = {}
+        reset_bar = tk.Frame(self.pos_sort_bar)
+        reset_bar.pack(fill="x", pady=(3, 0))
+        for key, label in (('manual', '사용자 진입 리셋'), ('auto', '자동 진입 리셋')):
+            button = tk.Button(reset_bar, text=label, fg="#aa3333",
+                               font=("Arial", self.FONT_SMALL),
+                               command=lambda source=key: self._reset_position_source_clicked(source))
+            button.pack(side="left", padx=(4, 0))
+            self._position_reset_buttons[key] = button
 
         # 포지션 패널 (코인/포지션 뷰 전환 버튼이 pack 여부를 제어 — 여기선 만들기만 함)
         self.pos_panel = tk.Frame(self.root, bd=1, relief="groove", bg="#16181d")
@@ -815,6 +829,7 @@ class TradingClient:
         self.auto_entry_status.pack(side="left", padx=2)
         self._auto_pos = self._load_auto_pos()   # 자동진입 포지션 {티커: {t, side, ex, hold_h}}
         self._auto_closing = set()
+        self._auto_opening = set()
         self._auto_seen = {}       # (거래소, 티커) -> 직전 판정
         self._auto_primed = set()  # 첫 스냅샷을 이미 본 거래소(켤 때 떠 있던 신호는 안 삼)
         self._auto_last_seen = self._load_auto_seen()  # [2026-11-23] (거래소, 티커, 방향) -> 마지막으로 본 시각(파일 유지)
@@ -956,7 +971,7 @@ class TradingClient:
         for p in open_positions:
             values = (
                 "진행중",
-                "✔" if self._is_auto_entry(auto_idx, p['ticker'], p['position_type'], p.get('entry_time', '')) else "",
+                "✔" if self._is_auto_pos(p['ticker'], p) else "",
                 "포지션",
                 p['ticker'],
                 p['position_type'].upper(),
@@ -974,7 +989,8 @@ class TradingClient:
         for rec in reversed(history):
             values = (
                 "청산",
-                "✔" if self._is_auto_entry(auto_idx, rec['ticker'], rec['direction'], rec.get('entry_time', '')) else "",
+                "✔" if (rec['entry_source'] == 'auto' or (not rec['entry_source'] and self._is_auto_entry(
+                    auto_idx, rec['ticker'], rec['direction'], rec.get('entry_time', '')))) else "",
                 rec['type'],
                 rec['ticker'],
                 rec['direction'],
@@ -1037,6 +1053,49 @@ class TradingClient:
         except Exception:
             return False
         return any(t == ticker and s == sd and -30 <= ts - et <= 180 for t, s, ts in idx)
+
+    def _reset_position_source_clicked(self, source):
+        if self._position_reset_pending:
+            return
+        if self._auto_opening or self._auto_closing:
+            messagebox.showwarning("부분 리셋", "처리 중인 자동 주문이 끝난 뒤 다시 시도하세요.")
+            return
+        label = self._position_reset_buttons[source].cget("text")
+        self._position_reset_pending = True
+        if not messagebox.askyesno(label, "선택한 진입 구분의 보유 포지션과 거래 기록을 삭제합니다.\n"
+                                      "열린 포지션의 남은 증거금 원금을 현금으로 반환합니다.\n"
+                                      "기존 확정 손익과 이미 낸 수수료는 잔고에 반영된 상태로 유지됩니다.\n\n"
+                                      "계속할까요?"):
+            self._position_reset_pending = False
+            return
+        try:
+            cmd_id = send_command('reset_position_source', source)
+        except OSError as e:
+            self._position_reset_pending = False
+            messagebox.showerror(label, f"명령 전송 실패: {e}")
+            return
+        for button in self._position_reset_buttons.values():
+            button.configure(state="disabled")
+        self._wait_position_reset(cmd_id, source, label, 120)
+
+    def _wait_position_reset(self, cmd_id, source, label, tries):
+        result = find_result(cmd_id)
+        if result is None and tries > 0:
+            self.root.after(500, lambda: self._wait_position_reset(cmd_id, source, label, tries - 1))
+            return
+        self._position_reset_pending = False
+        for button in self._position_reset_buttons.values():
+            button.configure(state="normal")
+        if result and result[0] == 'ok':
+            if source == 'auto' and self._auto_pos:
+                self._auto_pos.clear()
+                self._save_auto_pos()
+            if self.history_win is not None and self.history_win.winfo_exists():
+                self.history_win.destroy()
+                self.history_win = None
+            messagebox.showinfo(label, result[1])
+        else:
+            messagebox.showwarning(label, result[1] if result else "서버 응답을 받지 못했습니다. 거래 상태를 확인하세요.")
 
     def _reset_history_clicked(self):
         """'끝난 것만 삭제' — 청산/진입 로그(trade_history_usd.csv)만 지운다.
@@ -1186,10 +1245,13 @@ class TradingClient:
     def _is_auto_pos(self, ticker, pos=None):
         if pos is None:
             pos = next((p for p in self._account[2] if p['ticker'] == ticker), None)
+        if pos is not None and pos.get('entry_source') in ('auto', 'manual'):
+            return pos['entry_source'] == 'auto'
         return pos is not None and self._auto_pos_matches(pos, self._auto_pos.get(ticker))
 
     def _is_manual_pos(self, pos):
-        return not self._auto_pos_read_error and not self._is_auto_pos(pos['ticker'], pos)
+        return pos.get('entry_source') == 'manual' or (
+            not self._auto_pos_read_error and not self._is_auto_pos(pos['ticker'], pos))
 
     def set_pos_src(self, key):
         """[2026-11-23] 포지션 탭: 전체 / 자동진입 / 사용자 진입."""
@@ -3561,7 +3623,7 @@ class TradingClient:
         카드에 보이는 판정(확률필터 ON/OFF 설정 반영)을 기준으로 한다.
         [2026-11-22] ex를 주면 그 거래소 기준(보고 있지 않은 거래소 백그라운드 체크용)."""
         ex = ex or self.current_exchange
-        if not data_list:
+        if self._position_reset_pending or not data_list:
             return  # [2026-11-23] 빈 스냅샷(서버 재시작 직후 "0개")으로 기준을 잡지 않음
         if any(row.get('interval') != '1h' for row in data_list):
             return  # 재시작 직후에도 이전 기준봉 스냅샷으로 주문하지 않는다.
@@ -3685,7 +3747,8 @@ class TradingClient:
             if strong and c.get('strong_x2', True):
                 amt = amt * AUTO_ENTRY_STRONG_MULT
             try:
-                cmd_id = send_command(action, t, amt, lev, ptype, exchange=ex)
+                cmd_id = send_command(f'auto_{action}', t, amt, lev, ptype, exchange=ex)
+                self._auto_opening.add(cmd_id)
                 cash -= amt
                 n_open += 1
             except Exception as e:
@@ -3707,6 +3770,7 @@ class TradingClient:
     def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open'):
         res = find_result(cmd_id)
         if res:
+            self._auto_opening.discard(cmd_id)
             status, msg = res
             ok = status == 'ok'
             self._auto_log(ex, t, ptype, "ok" if ok else "fail", msg, usd, lev, action)
@@ -3720,6 +3784,7 @@ class TradingClient:
                       fg="#2fa84f" if ok else "#e04040")
             return
         if tries <= 0:
+            self._auto_opening.discard(cmd_id)
             self._auto_log(ex, t, ptype, "fail", "서버 응답 없음", usd, lev, action)
             self._cfg(self.auto_entry_status, text=f"{t} 응답 없음(서버 확인)", fg="#e04040")
             return
@@ -3863,7 +3928,7 @@ class TradingClient:
         # Keep timers on missing snapshots; only close the matching entry, not a replacement.
         if self._auto_pos_dirty:
             self._save_auto_pos()
-        if not self._auto_pos or not self._account:
+        if self._position_reset_pending or not self._auto_pos or not self._account:
             return
         now = time.time()
         snap_time = self._entry_epoch(self._account[1])

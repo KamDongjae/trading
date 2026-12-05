@@ -744,22 +744,30 @@ def get_recent_pct_change(ticker, minutes=30, exchange='bithumb'):
 # CSV
 # ============================================================
 HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")
+HISTORY_FIELDS = ['type', 'ticker', 'direction', 'amount', 'leverage', 'entry_price',
+                  'exit_price', 'pnl', 'pnl_rate_pct', 'entry_time', 'exit_time', 'entry_source']
+POSITION_RESET_JOURNAL = DATA_FILE + '.position-reset.json'
+
+
+def _account_rows(cash, holdings):
+    yield ['balance', str(round(cash, 2))]
+    yield ['bank_balance', str(round(bank_balance, 2))]
+    yield ['bank_total_deposit', str(round(bank_total_deposit, 2))]
+    yield ['bank_total_spent', str(round(bank_total_spent, 2))]
+    yield ['positions']
+    for ticker, pos in holdings.items():
+        yield [ticker, pos.get('entry_price', 0), pos.get('amount', 0),
+               pos.get('leverage', 5), pos.get('position_type', 'long'), pos.get('entry_fee', 0),
+               pos.get('entry_time', datetime.now()).strftime('%Y-%m-%d %H:%M:%S'),
+               pos.get('entry_score', 0), pos.get('entry_source', '')]
 
 def save_to_csv():
+    if os.path.exists(POSITION_RESET_JOURNAL):
+        return
     try:
         with open(DATA_FILE, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['balance', str(round(balance, 2))])
-            writer.writerow(['bank_balance', str(round(bank_balance, 2))])
-            writer.writerow(['bank_total_deposit', str(round(bank_total_deposit, 2))])
-            writer.writerow(['bank_total_spent', str(round(bank_total_spent, 2))])
-            writer.writerow(['positions'])
-            for ticker, pos in positions.items():
-                writer.writerow([ticker, pos.get('entry_price', 0), pos.get('amount', 0),
-                                 pos.get('leverage', 5), pos.get('position_type', 'long'),
-                                 pos.get('entry_fee', 0),
-                                 pos.get('entry_time', datetime.now()).strftime('%Y-%m-%d %H:%M:%S'),
-                                 pos.get('entry_score', 0)])
+            writer.writerows(_account_rows(balance, positions))
         print(f"✅ 저장 완료: {DATA_FILE}")
     except Exception as e:
         print(f"저장 실패: {e}")
@@ -767,25 +775,21 @@ def save_to_csv():
 def append_history_csv(record):
     """거래 완료 시 history CSV에 한 줄 추가"""
     try:
-        file_exists = os.path.exists(HISTORY_FILE)
-        with open(HISTORY_FILE, 'a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow(['type','ticker','direction','amount','leverage',
-                                 'entry_price','exit_price','pnl','pnl_rate_pct','entry_time','exit_time'])
-            writer.writerow([
-                record.get('type',''),
-                record.get('ticker',''),
-                record.get('direction',''),
-                record.get('amount', 0),
-                record.get('leverage', 0),
-                record.get('entry_price', 0),
-                record.get('exit_price', 0),
-                record.get('pnl', 0),
-                record.get('pnl_rate_pct', 0),
-                record.get('entry_time', ''),
-                record.get('exit_time', ''),
-            ])
+        with open(HISTORY_FILE, 'a+', newline='', encoding='utf-8') as f:
+            f.seek(0)
+            fields = next(csv.reader(f), None)
+            if fields is not None and fields != HISTORY_FIELDS:
+                old_rows = list(csv.reader(f))
+            else:
+                f.seek(0, os.SEEK_END)
+                writer = csv.writer(f)
+                if fields is None:
+                    writer.writerow(HISTORY_FIELDS)
+                writer.writerow([record.get(key, '') for key in HISTORY_FIELDS])
+                return
+        _write_reset_file(HISTORY_FILE, [HISTORY_FIELDS, *[row[:len(HISTORY_FIELDS)] +
+                          [''] * max(0, len(HISTORY_FIELDS) - len(row)) for row in old_rows],
+                          [record.get(key, '') for key in HISTORY_FIELDS]])
     except Exception as e:
         print(f"history CSV 저장 실패: {e}")
 
@@ -811,6 +815,7 @@ def load_history_csv():
                     'pnl_rate_pct': float(row.get('pnl_rate_pct', 0)),
                     'entry_time': row.get('entry_time', ''),
                     'exit_time': row.get('exit_time', ''),
+                    'entry_source': row.get('entry_source') or (row.get(None) or [''])[0],
                 })
         print(f"✅ 거래기록 {len(trade_history)}건 로드")
     except Exception as e:
@@ -849,6 +854,7 @@ def load_from_csv():
                             "entry_fee": float(row[5]),
                             "entry_time": entry_time,
                             "entry_score": float(row[7]) if len(row) >= 8 and row[7] != '' else 0,
+                            "entry_source": row[8] if len(row) >= 9 else '',
                         }
                     except: pass
         print(f"✅ 로드 완료 | 포지션 {len(positions)}개")
@@ -5719,7 +5725,7 @@ def write_account_snapshot():
             ['fng_class', fng.get('classification', '')],
             ['positions', 'entry_price', 'amount', 'leverage', 'type',
              'entry_fee', 'entry_time', 'current_price', 'pnl', 'pnl_rate_pct', 'entry_score',
-             'price_currency', 'pnl_krw']]
+             'price_currency', 'pnl_krw', 'entry_source']]
     for t, pos in pos_snap.items():
         entry = pos.get('entry_price', 0)
         cur = _pos_current_price(t, pos) or entry
@@ -5737,7 +5743,7 @@ def write_account_snapshot():
         et_str = et.strftime('%Y-%m-%d %H:%M:%S') if isinstance(et, datetime) else str(et)
         rows.append([t, entry, amt, lev, ptype, pos.get('entry_fee', 0), et_str,
                      cur, round(pnl, 2), round(rate * lev * 100, 2), pos.get('entry_score', 0),
-                     pos.get('price_currency', 'usd'), pnl_krw])
+                     pos.get('price_currency', 'usd'), pnl_krw, pos.get('entry_source', '')])
     try:
         _atomic_write_csv(ACCOUNT_SNAPSHOT, rows)
     except Exception as e:
@@ -5933,8 +5939,7 @@ def srv_reset_history():
     같은 원인일 가능성이 높다고 보고 동일하게 재시도+검증 로직을 적용한다."""
     global trade_history
     trade_history = []
-    header = ['type', 'ticker', 'direction', 'amount', 'leverage',
-              'entry_price', 'exit_price', 'pnl', 'pnl_rate_pct', 'entry_time', 'exit_time']
+    header = HISTORY_FIELDS
     last_err = None
     for attempt in range(3):
         try:
@@ -5954,6 +5959,130 @@ def srv_reset_history():
         if attempt < 2:
             time.sleep(0.2)
     return False, f"기록 초기화 실패(3회 재시도 후에도 확인 안 됨): {last_err}"
+
+def _write_reset_file(path, rows, *, journal=False):
+    tmp = path + '.reset.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+            if journal:
+                json.dump(rows, f)
+            else:
+                csv.writer(f).writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _recover_position_reset():
+    if not os.path.exists(POSITION_RESET_JOURNAL):
+        return False
+    with open(POSITION_RESET_JOURNAL, encoding='utf-8') as f:
+        account_rows, history_rows = json.load(f)
+    _write_reset_file(DATA_FILE, account_rows)
+    _write_reset_file(HISTORY_FILE, history_rows)
+    os.unlink(POSITION_RESET_JOURNAL)
+    return True
+
+
+def _legacy_auto_sources():
+    try:
+        with open(os.path.join(SCRIPT_DIR, 'auto_entry_positions.json'), encoding='utf-8') as f:
+            active = json.load(f)
+        if not isinstance(active, dict) or any(not isinstance(v, dict) for v in active.values()):
+            raise ValueError('자동진입 포지션 파일 형식 오류')
+    except FileNotFoundError:
+        active = {}
+    history = {}
+    try:
+        with open(os.path.join(SCRIPT_DIR, 'auto_entry_log.csv'), encoding='utf-8', newline='') as f:
+            for row in csv.DictReader(f):
+                if row.get('status') == 'ok' and row.get('mode') != '자동정리':
+                    ts = datetime.strptime(row['time'], '%Y-%m-%d %H:%M:%S').timestamp()
+                    history.setdefault((row['ticker'], row['side'].lower()), []).append(ts)
+    except FileNotFoundError:
+        pass
+    return active, history
+
+
+def _legacy_auto_position(pos, tracker):
+    if not tracker or pos.get('position_type') != tracker.get('side'):
+        return False
+    entered = pos['entry_time']
+    if tracker.get('entry_time'):
+        return entered.strftime('%Y-%m-%d %H:%M:%S') == tracker['entry_time']
+    ack = float(tracker['t'])
+    return int(float(tracker.get('request_t', ack - 10))) <= int(entered.timestamp()) <= int(ack)
+
+
+def srv_reset_position_source(source):
+    """Remove one position group and refund its remaining margin at cost."""
+    global balance
+    if source not in ('auto', 'manual'):
+        return False, '알 수 없는 진입 구분'
+    try:
+        active_auto, historic_auto = _legacy_auto_sources()
+        sources = {}
+        for ticker, pos in positions.items():
+            explicit = pos.get('entry_source')
+            if explicit in ('auto', 'manual'):
+                sources[ticker] = explicit
+            else:
+                sources[ticker] = 'auto' if _legacy_auto_position(pos, active_auto.get(ticker)) else 'manual'
+
+        def remove_record(row):
+            explicit = row.get('entry_source') or (row.get(None) or [''])[0]
+            if explicit in ('auto', 'manual'):
+                return explicit == source
+            ticker = row.get('ticker')
+            side = {'롱': 'long', '숏': 'short'}.get(row.get('direction'), row.get('direction'))
+            entered = datetime.strptime(row['entry_time'], '%Y-%m-%d %H:%M:%S')
+            pos = positions.get(ticker)
+            if pos and side == pos['position_type']:
+                original = pos['entry_time'].replace(microsecond=0)
+                if entered == original or (not row.get('exit_time') and entered >= original):
+                    return sources[ticker] == source
+            if '(수동)' in row.get('type', ''):
+                return source == 'manual'
+            stamp = entered.timestamp()
+            is_auto = any(-30 <= ack - stamp <= 180 for ack in historic_auto.get((ticker, side), ()))
+            return is_auto == (source == 'auto')
+
+        kept_history = [row for row in trade_history if not remove_record(row)]
+        disk_history = []
+        try:
+            with open(HISTORY_FILE, encoding='utf-8', newline='') as f:
+                disk_history = list(csv.DictReader(f))
+        except FileNotFoundError:
+            pass
+        kept_disk = [row for row in disk_history if not remove_record(row)]
+        kept_positions = {ticker: pos for ticker, pos in positions.items() if sources[ticker] != source}
+        removed = len(positions) - len(kept_positions)
+        deleted = max(len(trade_history) - len(kept_history), len(disk_history) - len(kept_disk))
+        refund = sum(positions[ticker]['amount'] for ticker in sources if sources[ticker] == source)
+        if not removed and not deleted:
+            return True, '초기화할 포지션이나 거래 기록이 없습니다'
+        history_rows = [HISTORY_FIELDS]
+        for row in kept_disk:
+            history_rows.append([row.get(key, '') if key != 'entry_source'
+                                 else row.get(key) or (row.get(None) or [''])[0] for key in HISTORY_FIELDS])
+        next_balance = round(balance + refund, 2)
+        _write_reset_file(POSITION_RESET_JOURNAL,
+                          [list(_account_rows(next_balance, kept_positions)), history_rows], journal=True)
+        _recover_position_reset()
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        if os.path.exists(POSITION_RESET_JOURNAL):
+            return False, f'저장 중 오류가 발생했습니다. 서버가 리셋을 복구 중입니다: {e}'
+        return False, f'부분 리셋 실패: {e}'
+    with data_lock:
+        positions.clear()
+        positions.update(kept_positions)
+        trade_history[:] = kept_history
+        balance = next_balance
+    return True, f'포지션 {removed}개 및 거래 기록 {deleted}건 삭제 · 증거금 ${refund:,.2f} 현금 잔고로 반환'
+
 
 def srv_set_interval(interval):
     """이전 클라이언트의 기준봉 요청에도 고정 계산 간격을 유지한다."""
@@ -6267,7 +6396,7 @@ def srv_get_candles(ticker, interval=None, exchange='bithumb'):
         return False, f"차트 데이터 저장 실패: {e}"
     return True, f"차트 데이터 준비 완료 ({interval}): {path}"
 
-def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', force=False):
+def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', force=False, entry_source='manual'):
     """[2026-07-26 변경] 바이낸스 미상장 코인도 거래 가능하게 확장했다. 바이낸스 USD가
     없으면 그 거래소(빗썸/업비트)의 KRW 시세로 대신 체결한다 — 증거금(amount_won)은
     지금까지와 동일하게 USD로 결제되고, 포지션의 진입가/현재가/미실현손익은 KRW로
@@ -6362,12 +6491,14 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
             "entry_score": existing.get('entry_score', entry_score),  # 최초 진입 시점 점수 유지
             "exchange": exchange, "price_currency": price_currency,
             "entry_fx_rate": existing.get('entry_fx_rate', fx_rate),
+            "entry_source": existing.get('entry_source', ''),
         }
         direction = "롱" if position_type == "long" else "숏"
         trade_history.append({'type': '추가진입', 'ticker': ticker, 'direction': direction,
                               'amount': amount_won, 'leverage': leverage, 'entry_price': fill_price,
                               'exit_price': 0, 'pnl': 0, 'pnl_rate_pct': 0,
-                              'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': ''})
+                              'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': '',
+                              'entry_source': existing.get('entry_source', '')})
         save_to_csv()
         return True, (f"{ticker} {direction} 추가진입 @ {price_unit}{price_fmt(fill_price)} "
                        f"(평균단가 {price_unit}{price_fmt(weighted_entry)}, 합계 ${combined_amount:,.2f}/{combined_leverage}x)")
@@ -6377,12 +6508,14 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         "position_type": position_type, "entry_time": datetime.now(), "entry_fee": entry_fee,
         "entry_score": entry_score, "exchange": exchange, "price_currency": price_currency,
         "entry_fx_rate": fx_rate,
+        "entry_source": entry_source,
     }
     direction = "롱" if position_type == "long" else "숏"
     trade_history.append({'type': '진입', 'ticker': ticker, 'direction': direction,
                           'amount': amount_won, 'leverage': leverage, 'entry_price': fill_price,
                           'exit_price': 0, 'pnl': 0, 'pnl_rate_pct': 0,
-                          'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': ''})
+                          'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': '',
+                          'entry_source': entry_source})
     save_to_csv()
     note = "" if price_currency == 'usd' else f" (바이낸스 미상장 — {exchange} KRW시세 기준, 환율 {fx_rate:,.1f}원)"
     return True, f"{ticker} {direction} 진입 @ {price_unit}{price_fmt(fill_price)}{note}"
@@ -6457,10 +6590,12 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
             "entry_price": weighted_entry, "amount": combined_amount, "leverage": combined_leverage,
             "position_type": position_type, "entry_time": existing.get('entry_time', datetime.now()),
             "entry_fee": existing.get('entry_fee', 0) + entry_fee,
+            "entry_source": existing.get('entry_source', ''),
             "entry_score": existing.get('entry_score', entry_score),
         }
         liq = _calc_liq_price_preview(weighted_entry, combined_leverage, position_type)
         trade_history.append({'type': '추가진입(수동)', 'ticker': ticker, 'direction': direction,
+                              'entry_source': existing.get('entry_source', ''),
                               'amount': amount_won, 'leverage': leverage, 'entry_price': fill_price,
                               'exit_price': 0, 'pnl': 0, 'pnl_rate_pct': 0,
                               'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': ''})
@@ -6476,7 +6611,8 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
         "entry_score": entry_score,
     }
     liq = _calc_liq_price_preview(fill_price, leverage, position_type)
-    trade_history.append({'type': '진입(수동)', 'ticker': ticker, 'direction': direction,
+    positions[ticker]['entry_source'] = 'manual'
+    trade_history.append({'type': '진입(수동)', 'ticker': ticker, 'direction': direction, 'entry_source': 'manual',
                           'amount': amount_won, 'leverage': leverage, 'entry_price': fill_price,
                           'exit_price': 0, 'pnl': 0, 'pnl_rate_pct': 0,
                           'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': ''})
@@ -6550,6 +6686,7 @@ def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_pri
               'pnl': round(pnl, 2), 'pnl_rate_pct': pnl_rate_pct,
               'entry_time': pos['entry_time'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(pos['entry_time'], datetime) else str(pos['entry_time']),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+    record['entry_source'] = pos.get('entry_source', '')
     trade_history.append(record)
     append_history_csv(record)
     del positions[ticker]
@@ -6654,6 +6791,7 @@ def srv_close_partial(ticker, fraction):
               'pnl': round(pnl, 2), 'pnl_rate_pct': pnl_rate_pct,
               'entry_time': pos['entry_time'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(pos['entry_time'], datetime) else str(pos['entry_time']),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+    record['entry_source'] = pos.get('entry_source', '')
     trade_history.append(record)
     append_history_csv(record)
     save_to_csv()
@@ -6740,6 +6878,7 @@ def _liquidate_position(t, pos, cur_price, tag="강제청산", cap_loss_at_margi
               'pnl': round(pnl_after_fee, 2), 'pnl_rate_pct': round(pnl_after_fee / max(amt, 1) * 100, 2),
               'entry_time': et.strftime('%Y-%m-%d %H:%M:%S') if isinstance(et, datetime) else str(et),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+    record['entry_source'] = pos.get('entry_source', '')
     trade_history.append(record)
     append_history_csv(record)
     return pnl_after_fee
@@ -6898,10 +7037,10 @@ def process_commands():
                 ok, msg = srv_bank_deposit(amount)
             elif action == 'bank_withdraw':
                 ok, msg = srv_bank_withdraw(amount)
-            elif action == 'open':
-                ok, msg = srv_open(ticker, ptype, amount, lev, exchange=exchange)
-            elif action == 'open_force':
-                ok, msg = srv_open(ticker, ptype, amount, lev, exchange=exchange, force=True)
+            elif action in ('open', 'open_force', 'auto_open', 'auto_open_force'):
+                ok, msg = srv_open(ticker, ptype, amount, lev, exchange=exchange,
+                                   force=action.endswith('_force'),
+                                   entry_source='auto' if action.startswith('auto_') else 'manual')
             elif action == 'open_manual':
                 ok, msg = srv_open_manual(ticker, ptype, entry_price, amount, lev, exchange=exchange)
             elif action == 'close':
@@ -6917,6 +7056,8 @@ def process_commands():
                 ok, msg = srv_reset_balance()
             elif action == 'reset_history':
                 ok, msg = srv_reset_history()
+            elif action == 'reset_position_source':
+                ok, msg = srv_reset_position_source(raw_ticker)
             elif action == 'set_interval':
                 ok, msg = srv_set_interval(ticker)
             elif action == 'set_margin_mode':
@@ -6937,8 +7078,8 @@ def process_commands():
             if cdir == CLAUDE_CMD_DIR:
                 _claude_cmd_result(cmd_id, 'ok' if ok else 'fail', f"{action} {ticker} {amount}: {msg}")
             print(f"[명령] {action} {ticker} → {'OK' if ok else 'FAIL'}: {msg}")
-            if ok and action in ('open', 'open_force', 'open_manual'):  # [2026-11-24] 진입 순간 지표 기록(claude_view)
-                log_entry_snapshot(ticker, ptype, exchange, amount, lev, action, msg)
+            if ok and action in ('open', 'open_force', 'open_manual', 'auto_open', 'auto_open_force'):
+                log_entry_snapshot(ticker, ptype, exchange, amount, lev, action.removeprefix('auto_'), msg)
         except Exception as e:
             append_result(fname, 'fail', f"처리 오류: {e}")
             if cdir == CLAUDE_CMD_DIR:
@@ -6946,6 +7087,8 @@ def process_commands():
         finally:
             try: os.remove(path)
             except Exception: pass
+        if os.path.exists(POSITION_RESET_JOURNAL):
+            break
 
 # [2026-11-23 사용자 요청] 원격 재시작/종료 명령(server_cmds 에 action 'restart' / 'shutdown').
 #  restart = 잔고·포지션 저장 후 종료코드 SERVER_RESTART_EXIT_CODE(0이 아님) → run_server.bat가 '비정상 종료'로 보고 30초 뒤 새 코드로 다시 켬
@@ -6979,7 +7122,13 @@ def account_loop():
     last_view = 0
     while running:
         try:
+            if _recover_position_reset():
+                load_from_csv()
+                load_history_csv()
             process_commands()
+            if os.path.exists(POSITION_RESET_JOURNAL):
+                time.sleep(1)
+                continue
             _do_exit_request()
             check_forced_liquidation()
             write_account_snapshot()
@@ -7067,6 +7216,7 @@ if __name__ == "__main__":
     print("중지: Ctrl+C  (포지션은 서버가 계속 감시하므로 GUI는 꺼도 됨)")
     print("=" * 50)
 
+    _recover_position_reset()
     load_from_csv()
     load_history_csv()
     migrate_signal_log_schema()
