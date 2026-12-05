@@ -223,3 +223,9 @@ Claude는 `cut` 외에 Python 숏 진입식을 제안할 수 있습니다. 실�
 합의된 변경이 없으면 기존 전략을 유지합니다. 푸시 실패 시 직전 전략을 사용하고 다음 실행에서 재시도합니다. 자동 코드 변경은 숏 백테스트 진입식에 적용됩니다. 자동화는 기존 Git 사용자 이름, 이메일, 원격 자격 증명을 사용합니다.
 
 검토 단계에는 인증된 `claude`와 `codex` CLI가 필요합니다. PATH 대신 사용자 환경 변수 `SIM_REVIEW_CLAUDE`, `SIM_REVIEW_CODEX`에 실행 파일의 절대 경로를 지정할 수 있습니다. 예약 작업은 `register_simulation_review.ps1`로 등록할 수 있습니다. 수동 실행은 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_simulation_review.ps1`을 사용하고, 결과만 생성하려면 뒤에 `--simulate-only`를 추가합니다. 실행 로그는 `results/review-YYYY-MM-DD.log`에 기록됩니다.
+
+### 대시보드와 Gmail 알림
+
+각 회차가 끝나면 `simulation_review.py`가 최근 30일 요약을 `reports/simulation_review/`의 `runs.json`, `candidates.json`, `decisions.json`에 씁니다. 이 파일은 `auto_git_push.bat`이 GitHub에 올립니다. Claude 클라우드 예약 작업이 한국시간 02:40부터 3시간마다 이 파일을 읽어 claude.ai 대시보드를 갱신합니다. 새 회차가 있으면 `simulation_mail_summary.py`가 만든 요약을 Gmail로 보냅니다. 대시보드 페이지 원본은 `reports/simulation_review/dashboard_index.html`입니다.
+
+주기를 바꾼 뒤에는 PC에서 `register_simulation_review.ps1`을 다시 실행해야 작업 스케줄러에 반영됩니다.
