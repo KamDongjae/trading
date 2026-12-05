@@ -4902,7 +4902,7 @@ BINANCE_V3_R7_MAX = 50.0          # 판정 가드: 7일 < +50%
 #   회차가 BINANCE_V3_STRATEGY_FROM_RUN 이전이거나, 값이 이상하면 BINANCE_V3_SHORT_EXP4_MAX 사용. 파일이 바뀌면 재시작 없이 다음 채점부터 반영.
 #   되돌리기: BINANCE_V3_STRATEGY_ON = False 또는 backups\20261130_v3_strategy\trading_server.py
 BINANCE_V3_STRATEGY_ON = True
-BINANCE_V3_STRATEGY_FILE = os.path.join(SCRIPT_DIR, "strategies", "binance_v3_short.json")
+BINANCE_V3_STRATEGY_FILE = os.path.join(_fallback_dir, "strategies", "binance_v3_short.json")
 BINANCE_V3_STRATEGY_FROM_RUN = "2026-11-30T18:00+09:00"
 BINANCE_V3_STRATEGY_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)   # simulation_review.py COMPARISON_CUTS와 같게
 _v3_strat_cache = {'mt': None, 'val': None}
@@ -4939,7 +4939,7 @@ def _v3_strategy():
             if rule != 'True':
                 import strategy_rules
                 from pathlib import Path
-                rule = strategy_rules.read_rule(Path(SCRIPT_DIR, strategy_rules.RULE_PATH), rule)
+                rule = strategy_rules.read_rule(Path(_fallback_dir, strategy_rules.RULE_PATH), rule)
             val = (float(cut), rule, f"합의 {run}")
     except Exception as e:
         why = f"읽기 실패: {e}"

@@ -14,17 +14,22 @@ FEATURES = "long_score short_score atr_pct vol_z cvd_1h rsi rsi_delta bb_percent
 COSTS = (0.30, 0.45, 0.50)
 
 
-def load_data():
+def load_data(as_of):
     columns = set(FEATURES) - {"ema_gap", "trend"}
     columns.update("timestamp ticker interval price_usd ema20 ema60 verdict exp4".split())
     paths = sorted(ROOT.glob("market_data_log_binance_??????.csv"))
     market = pd.concat([pd.read_csv(p, usecols=list(columns), low_memory=False) for p in paths])
     market = market[market.interval.eq("1h") & market.price_usd.gt(0)].copy()
     market.timestamp = pd.to_datetime(market.timestamp)
+    if as_of is not None:
+        market = market[market.timestamp.le(as_of)]
+    if market.empty:
+        raise ValueError("No market snapshots before --as-of")
     market = market.sort_values("timestamp").drop_duplicates(["timestamp", "ticker"], keep="last")
     stamps = market.timestamp.drop_duplicates()
     stamps = stamps[~stamps.dt.floor("h").duplicated()]
-    data = market[market.timestamp.isin(stamps)].copy()
+    mature = market.timestamp.le(market.timestamp.max() - pd.Timedelta(hours=4, minutes=7))
+    data = market[mature & market.timestamp.isin(stamps)].copy()
     quotes = market[["timestamp", "ticker", "price_usd"]].rename(
         columns={"timestamp": "quote_time", "price_usd": "quote_price"}
     )
@@ -60,18 +65,23 @@ def load_data():
 
 def compare(label, data, scores, side):
     data = data.dropna(subset=scores).copy()
+    if data.empty:
+        print(f"  {label}: no common candidates")
+        return
     data["return"] = side * data.r240
     groups = data.groupby("timestamp")["return"]
     observations = groups.agg(["size", "count"])
     print(f"  {label}: candidates={len(data)}, sessions={len(observations)}, "
-          f"unmatched={data['return'].isna().mean():.1%}")
+          f"multi={(observations['size'] >= 2).sum()}, unmatched={data['return'].isna().mean():.1%}")
     for score in scores:
         paired = data.dropna(subset=["return"])
         ranks = paired.groupby("timestamp")[[score, "return"]].rank()
-        ic = ranks[score].groupby(paired.timestamp).corr(ranks["return"]).mean()
+        correlations = [g[score].corr(g["return"]) for _, g in ranks.groupby(paired.timestamp)
+                        if g[score].nunique() > 1 and g["return"].nunique() > 1]
+        ic = np.mean(correlations) if correlations else np.nan
         selected = data.sort_values([score, "ticker"], ascending=[False, True])
         values = []
-        mae = np.nan
+        mae_top1 = mae_top5 = np.nan
         for k in (1, 3, 5):
             eligible = observations.index[(observations["size"] >= k)
                                           & observations["size"].eq(observations["count"])]
@@ -79,20 +89,27 @@ def compare(label, data, scores, side):
             basket = top.groupby("timestamp")["return"].mean()
             net = "/".join(f"{basket.mean() - cost:+.2f}" for cost in COSTS)
             values.append(f"T{k}={net} (n={len(basket)})")
+            if k == 1 and side == -1:
+                mae_top1 = top.short_mae.mean()
             if k == 5:
                 tail = basket.quantile(.1) - COSTS[0]
-                mae = top.short_mae.mean() if side == -1 else np.nan
-        print(f"    {score:>12} IC={ic:+.3f} {' '.join(values)} P10={tail:+.2f} MAE30m={mae:.2f}")
+                if side == -1:
+                    mae_top5 = top.short_mae.mean()
+        risk = f" MAE30m T1/T5={mae_top1:.2f}/{mae_top5:.2f}" if side == -1 else ""
+        print(f"    {score:>12} IC={ic:+.3f} {' '.join(values)} P10={tail:+.2f}{risk}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", default="2026-11-27")
     parser.add_argument("--days", type=int, default=3)
+    parser.add_argument("--as-of", type=pd.Timestamp, help="Latest allowed KST quote timestamp")
     args = parser.parse_args()
     if args.days <= 0:
         parser.error("--days must be positive")
-    data = load_data()
+    data = load_data(args.as_of)
+    if data.empty:
+        parser.error("No mature four-hour observations")
     print(f"{data.timestamp.min()} to {data.timestamp.max()} | {len(data)} observations")
     print("Net return costs: 0.30 / 0.45 / 0.50 percentage points. MAE uses 30-minute marks.")
     for start in pd.date_range(args.start, data.timestamp.max(), freq=f"{args.days}D"):
