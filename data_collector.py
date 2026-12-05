@@ -420,10 +420,14 @@ BINANCE_SCORE_DIAGNOSTIC_HEADER = [
     "p_up_krw", "exp4_krw", "ema20_gap_atr", "listing_days", "model_atr_pct", "r168",
     "verdict_before_filter", "long_pass", "short_pass", "verdict", "verdict_reason",
     "long_score_rank", "long_exp4_rank", "long_ema_rank", "short_exp4_rank",
+    "short_cut_applied", "short_entry_rule", "short_cfg_version",
+    "regime_4h_ret", "regime_24h_ret", "reject_reason",
+    "ema20_gap_atr_floor_020", "ema20_gap_atr_floor_050",
+    "long_ema_rank_floor_020", "long_ema_rank_floor_050",
 ]
 
 
-def _append_binance_score_diagnostics(ts, results, before_filter):
+def _append_binance_score_diagnostics(ts, results, before_filter, diagnostics):
     profile = srv._pm_profile("binance")
     long_profile = "krw" if srv.BINANCE_LONG_MODEL == "krw" else profile
     models = {
@@ -435,16 +439,24 @@ def _append_binance_score_diagnostics(ts, results, before_filter):
         ticker = r["ticker"]
         original, atr, r168 = before_filter[ticker]
         price, ema, atr_pct = (r.get(k) for k in ("price_usd", "ema20", "atr_pct"))
-        gap = None
+        gap = gap_020 = gap_050 = None
         if all(v is not None and math.isfinite(v) and v > 0 for v in (price, ema, atr_pct)):
-            gap = 100 * (price / ema - 1) / atr_pct
+            distance = 100 * (price / ema - 1)
+            gap = distance / atr_pct
+            gap_020 = distance / max(atr_pct, 0.20)
+            gap_050 = distance / max(atr_pct, 0.50)
         verdict = r.get("verdict", "")
+        status = f"PASS_{verdict}" if verdict in ("LONG", "SHORT") else diagnostics["rejects"].get(ticker, "NO_CANDIDATE")
         rows.append({
             **{k: r.get(k) for k in ("ticker", "long_score", "short_score", "p_up", "exp4",
                                     "p_up_krw", "exp4_krw", "listing_days", "verdict_reason")},
             "timestamp": ts, "verdict": verdict, "verdict_before_filter": original,
             "long_pass": int(verdict == "LONG"), "short_pass": int(verdict == "SHORT"),
             "model_atr_pct": atr, "r168": r168, "ema20_gap_atr": gap,
+            "ema20_gap_atr_floor_020": gap_020, "ema20_gap_atr_floor_050": gap_050,
+            "reject_reason": status,
+            **{k: diagnostics.get(k) for k in ("short_cut_applied", "short_entry_rule", "short_cfg_version",
+                                                "regime_4h_ret", "regime_24h_ret")},
             "model_profile": profile, "model_version": models[profile].get("version"),
             "model_trained_at": models[profile].get("trained_at"),
             "long_model_profile": long_profile, "long_model_version": models[long_profile].get("version"),
@@ -457,13 +469,15 @@ def _append_binance_score_diagnostics(ts, results, before_filter):
         (longs, "long_score", "long_score_rank", -1),
         (longs, long_exp4, "long_exp4_rank", -1),
         (longs, "ema20_gap_atr", "long_ema_rank", 1),
+        (longs, "ema20_gap_atr_floor_020", "long_ema_rank_floor_020", 1),
+        (longs, "ema20_gap_atr_floor_050", "long_ema_rank_floor_050", 1),
         (shorts, "exp4", "short_exp4_rank", 1),
     ):
         eligible = [r for r in candidates if r[field] is not None and math.isfinite(r[field])]
         for i, row in enumerate(sorted(eligible, key=lambda r: (direction * r[field], r["ticker"])), 1):
             row[rank] = i
     month = ts[:7].replace("-", "")
-    path = os.path.join(SCRIPT_DIR, f"binance_score_diagnostics_{month}.csv")
+    path = os.path.join(SCRIPT_DIR, f"binance_score_diagnostics_v2_{month}.csv")
     with open(path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=BINANCE_SCORE_DIAGNOSTIC_HEADER)
         if f.tell() == 0:
@@ -525,12 +539,13 @@ def collect_binance_once():
         features = r.get("_pmf") or {}
         before_filter[r["ticker"]] = (r.get("verdict", ""), features.get("atr_pct"), features.get("r168"))
     try:
-        srv.apply_prob_filter(results, 'binance')
+        diagnostics = {}
+        srv.apply_prob_filter(results, 'binance', diagnostics=diagnostics)
     except Exception as e:
         print(f"⚠️ 바이낸스 상승확률 계산 실패: {e}")
     else:
         try:
-            _append_binance_score_diagnostics(ts, results, before_filter)
+            _append_binance_score_diagnostics(ts, results, before_filter, diagnostics)
         except Exception as e:
             print(f"⚠️ 바이낸스 점수 진단 로그 저장 실패: {e}")
     path = os.path.join(SCRIPT_DIR, f"market_data_log_binance_{datetime.now():%Y%m}.csv")

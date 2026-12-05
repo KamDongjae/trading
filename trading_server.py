@@ -4057,7 +4057,7 @@ def _regime_of(exchange):
     return current_market_regime
 
 
-def apply_prob_filter(results, exchange='bithumb'):
+def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy=None):
     """results 전체에 p_up을 채우고, 확률이 판정 방향과 안 맞으면 판정을 대기로 내린다."""
     skipped = {r['ticker'] for r in results if r.get('_entry_age_blocked')}
     prediction_args = {'eligible_tickers': {r['ticker'] for r in results} - skipped} if skipped else {}
@@ -4091,13 +4091,19 @@ def apply_prob_filter(results, exchange='bithumb'):
         mkt_r24 = sum(_r24) / len(_r24) if _r24 else None
     except Exception:
         mkt_r4 = mkt_r24 = None
+    rejects = diagnostics["rejects"] if diagnostics is not None else {}
+    if diagnostics is not None:
+        diagnostics.update(regime_4h_ret=mkt_r4, regime_24h_ret=mkt_r24)
     for r in results:
+        ticker = r['ticker']
         r.pop('_pmf', None)
         if r.pop('_entry_age_blocked', False):
+            rejects[ticker] = 'GUARD_LISTING'
             r['verdict'], r['verdict_raw'], r['verdict_reason_raw'] = '', '', ''
             continue
         p = r.get('p_up')
         if p is None:
+            rejects[ticker] = 'MISSING_DATA'
             _long_reject(r, '모델 확률 없음')
             _short_futures_apply(r)  # [2026-11-22 복구]
             continue
@@ -4110,24 +4116,29 @@ def apply_prob_filter(results, exchange='bithumb'):
             r['verdict_raw'], r['verdict_reason_raw'] = '', ''  # [2026-11-22 복구]
         e4 = r.get('exp4')
         if VERDICT_V2 and e4 is not None:
-            _s_cut = _v3_strategy()[0] if (exchange == 'binance' and BINANCE_UNIVERSE == 'v3') else V2_SHORT_EXP4_MAX  # [2026-11-26 수동, 사용자 요청] / [2026-11-30] 합의 전략 cut
+            _s_cut = v3_strategy[0] if v3_strategy is not None else V2_SHORT_EXP4_MAX
             reg = r.get('regime') or _regime_of(exchange)  # [2026-11-23] 거래소별 자기 레짐(업비트도 빗썸 레짐 말고 업비트 레짐)
             if v == 'LONG':
                 _mtag = ''
                 if exchange == 'binance' and BINANCE_LONG_MODEL == 'krw' and (r.get('p_up_krw') is None or r.get('exp4_krw') is None):
+                    rejects[ticker] = 'MISSING_DATA'
                     _long_reject(r, '원화 모델 예측 실패')
                     continue
                 if exchange == 'binance' and BINANCE_LONG_MODEL == 'krw' and r.get('p_up_krw') is not None and r.get('exp4_krw') is not None:
                     p, e4, _mtag = r['p_up_krw'], r['exp4_krw'], '원화모델 '  # [2026-11-26 수동, 사용자 요청]
                 if p < PROB_LONG_MIN:
+                    rejects[ticker] = 'THRESH_BLOCK'
                     r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) {_mtag}확률 {p:.2f} 미달"
                 elif e4 <= V2_LONG_EXP4_MIN:
+                    rejects[ticker] = 'THRESH_BLOCK'
                     r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) {_mtag}4h예상 {e4:+.2f}% 부족"
                 elif BEAR_LONG_BLOCK and reg == '하락장' and not (mkt_r24 is not None and mkt_r24 > BEAR_LONG_UNLOCK_MKT_R24):
+                    rejects[ticker] = 'REGIME_BLOCK'
                     r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) 하락장 대기 · {_mtag}4h예상 {e4:+.2f}%"
                 else:
                     r['verdict_reason'] = f"{why} · {_mtag}4h예상 {e4:+.2f}% · 확률 {p:.2f}"
             elif e4 < _s_cut and p < V2_SHORT_PUP_MAX and mkt_r4 is not None and mkt_r4 >= V2_SHORT_BLOCK_MKT_R4:
+                rejects[ticker] = 'REGIME_BLOCK'
                 r['verdict'], r['verdict_reason'] = '', f"숏후보 시장 반등 중(4h {mkt_r4:+.1f}%) 대기 · 4h예상 {e4:+.2f}%"
             elif (e4 < _s_cut and p < V2_SHORT_PUP_MAX and V2_SHORT_RSI_MIN
                   and not (exchange == 'binance' and BINANCE_UNIVERSE == 'v3')
@@ -4139,23 +4150,36 @@ def apply_prob_filter(results, exchange='bithumb'):
                 r['verdict_reason'] = f"모델 숏 · 4h예상 {e4:+.2f}% · 확률 {p:.2f}" + (f" ({why})" if v == 'SHORT' else "")
             elif v == 'SHORT':
                 r['verdict'], r['verdict_reason'] = '', f"숏후보({why}) 4h예상 {e4:+.2f}% 부족"
+            if v != 'LONG' and r.get('verdict') != 'SHORT':
+                rejects.setdefault(ticker, 'THRESH_BLOCK')
+            was_short = r.get('verdict') == 'SHORT'
             _short_futures_apply(r)  # [2026-11-22 복구] 숏은 바이낸스 선물 있는 코인만
+            if was_short and r.get('verdict') != 'SHORT':
+                rejects.setdefault(ticker, 'GUARD_FUTURES')
+            was_short = r.get('verdict') == 'SHORT'
             _short_stop_apply(r, exchange)
+            if was_short and r.get('verdict') != 'SHORT':
+                rejects.setdefault(ticker, 'SHORT_STOP_BLOCK')
             continue
         if v == 'LONG':
             reg = r.get('regime') or _regime_of(exchange)  # [2026-11-23] 거래소별 자기 레짐(업비트도 빗썸 레짐 말고 업비트 레짐)
             if USE_PROB_FILTER and p < PROB_LONG_MIN:
+                rejects[ticker] = 'THRESH_BLOCK'
                 r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) 확률 {p:.2f} 미달"
             elif BEAR_LONG_BLOCK and reg == '하락장':
+                rejects[ticker] = 'REGIME_BLOCK'
                 r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) 하락장 대기 · 확률 {p:.2f}"
             else:
                 r['verdict_reason'] = f"{why} · 확률 {p:.2f}"
         elif v == 'SHORT':
             if USE_PROB_FILTER and p > PROB_SHORT_MAX:
+                rejects[ticker] = 'THRESH_BLOCK'
                 r['verdict'], r['verdict_reason'] = '', f"숏후보({why}) 확률 {p:.2f} 높음"
             else:
                 r['verdict_reason'] = f"{why} · 확률 {p:.2f}"
             _short_futures_apply(r)  # [2026-11-22 복구]
+            if r.get('verdict') != 'SHORT':
+                rejects.setdefault(ticker, 'GUARD_FUTURES')
     return results
 
 
@@ -4225,7 +4249,7 @@ def listing_days(exchange, ticker):
     return d
 
 
-def _model_guard_apply(results, exchange='bithumb'):
+def _model_guard_apply(results, exchange='bithumb', rejects=None):
     known = _model_known_tickers() if MODEL_KNOWN_ONLY else set()
     model_on = any(r.get('p_up') is not None for r in results)
     for r in results:
@@ -4245,14 +4269,19 @@ def _model_guard_apply(results, exchange='bithumb'):
         except Exception:
             why = None
         if why:
-            pass
+            code = 'GUARD_UNIVERSE'
         elif LISTING_MIN_DAYS_VERDICT and ld is not None and ld < LISTING_MIN_DAYS_VERDICT:
             why = f"상장 {ld}일({LISTING_MIN_DAYS_VERDICT}일 미만)"
+            code = 'GUARD_LISTING'
         elif model_on and r.get('p_up') is None:
             why = f"상장 7일 미만(1h봉 {MODEL_MIN_1H_BARS}개 미만)"
+            code = 'MISSING_DATA'
         elif MODEL_KNOWN_ONLY and known and t not in known:
             why = "학습 안 한 코인"
+            code = 'GUARD_MODEL_UNIVERSE'
         if why:
+            if rejects is not None:
+                rejects.setdefault(r['ticker'], code)
             tag = v or vr
             r['verdict'], r['verdict_raw'] = '', ''
             r['verdict_reason'] = f"{why} 대기({tag}) · {r.get('verdict_reason', '')}"
@@ -4262,7 +4291,7 @@ def _model_guard_apply(results, exchange='bithumb'):
 _apply_prob_filter_unguarded = apply_prob_filter
 
 
-def _binance_v3_guard(results, feats):
+def _binance_v3_guard(results, feats, rejects=None):
     """[2026-11-25 사용자 요청] 바이낸스 V3 판정 가드(검증 조건과 같게): 상장 2년 미만 · 1h ATR ≥ BINANCE_V3_ATR_MAX(3.0) · 7일 ≥ +50% · 확률 없음 → 판정 대기."""
     for r in results:
         v, vr = r.get('verdict', ''), r.get('verdict_raw', '')
@@ -4274,23 +4303,36 @@ def _binance_v3_guard(results, feats):
         why = None
         if not BINANCE_V3_LONG and 'LONG' in (v, vr):
             why = "바이낸스 V3 롱 끔(1년 검증 통과 0)"
+            code = 'LONG_DISABLED'
         elif r.get('p_up') is None:
             why = "V3 모델 확률 없음"
+            code = 'MISSING_DATA'
         elif ld is None or ld < 0 or ld < BINANCE_V3_MIN_LISTING_D:
             why = f"상장 {ld}일({BINANCE_V3_MIN_LISTING_D}일 미만)" if (ld is not None and ld >= 0) else "상장일 확인 안 됨"
+            code = 'GUARD_LISTING'
         elif atr is None or atr != atr or atr >= BINANCE_V3_ATR_MAX:
             why = f"ATR {atr:.2f}%(≥{BINANCE_V3_ATR_MAX:g})" if (atr is not None and atr == atr) else "ATR 계산 안 됨"
+            code = 'GUARD_ATR'
         elif r7 is None or r7 != r7 or r7 >= BINANCE_V3_R7_MAX:
             why = f"7일 {r7:+.0f}%(≥+{BINANCE_V3_R7_MAX:g}%)" if (r7 is not None and r7 == r7) else "7일 등락 계산 안 됨"
+            code = 'GUARD_7D_RET'
         if why:
+            if rejects is not None:
+                rejects.setdefault(t, code)
             tag = v or vr
             r['verdict'], r['verdict_raw'] = '', ''
             r['verdict_reason'] = f"{why} 대기({tag}) · {r.get('verdict_reason', '')}"
             r['verdict_reason_raw'] = ''
 
 
-def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범위 가드를 덧붙이는 래퍼
+def apply_prob_filter(results, exchange='bithumb', diagnostics=None):  # noqa: F811 — 판정 범위 가드를 덧붙이는 래퍼
     v3 = exchange == 'binance' and BINANCE_UNIVERSE == 'v3'
+    strategy = _v3_strategy() if v3 else None
+    rejects = {} if diagnostics is not None else None
+    if diagnostics is not None:
+        diagnostics["rejects"] = rejects
+        if strategy is not None:
+            diagnostics.update(zip(("short_cut_applied", "short_entry_rule", "short_cfg_version"), strategy))
     feats = {}
     pmf = {}
     if v3:  # _pmf는 아래에서 지워지므로 미리 ATR·7일 등락(모델 피처와 같은 값)을 챙겨 둠
@@ -4298,18 +4340,18 @@ def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범
             f = r.get('_pmf') or {}
             feats[r.get('ticker')] = (f.get('atr_pct'), f.get('r168'))
             pmf[r.get('ticker')] = dict(f)  # [2026-11-30] 합의 진입식용
-    out = _apply_prob_filter_unguarded(results, exchange)
+    out = _apply_prob_filter_unguarded(results, exchange, diagnostics, strategy)
     try:
-        _model_guard_apply(results, exchange)
+        _model_guard_apply(results, exchange, rejects)
     except Exception as e:
         print(f"판정 범위 가드 실패: {e}")
     if v3:
         try:
-            _binance_v3_guard(results, feats)
+            _binance_v3_guard(results, feats, rejects)
         except Exception as e:
             print(f"바이낸스 V3 판정 가드 실패: {e}")
         try:
-            _v3_entry_rule_apply(results, pmf)  # [2026-11-30] 합의 진입식
+            _v3_entry_rule_apply(results, pmf, strategy[1], rejects)
         except Exception as e:
             print(f"합의 진입식 적용 실패: {e}")
     if exchange == 'bithumb' and CANDLE_INTERVAL == '1h':
@@ -4321,7 +4363,12 @@ def apply_prob_filter(results, exchange='bithumb'):  # noqa: F811 — 판정 범
                     if expected is None or not expected > 0:
                         row[verdict_key] = ''
                         row[reason_key] = '4h 예상 순수익 기준 대기'
+    before_long = {r['ticker'] for r in results if r.get('verdict') == 'LONG'} if diagnostics is not None else set()
     _long_apply(results, exchange)
+    if diagnostics is not None:
+        for r in results:
+            if r['ticker'] in before_long and r.get('verdict') != 'LONG':
+                rejects.setdefault(r['ticker'], 'LONG_GUARD')
     return out
 
 
@@ -4904,10 +4951,9 @@ def _v3_strategy():
     return val
 
 
-def _v3_entry_rule_apply(results, pmf):
+def _v3_entry_rule_apply(results, pmf, rule, rejects=None):
     """[2026-11-30] 합의 진입식(entry_rule)이 'True'가 아니면 바이낸스 V3 숏 판정에 적용 — 백테스트(binance_backtest14 events)와 같은 변수.
     값이 하나라도 없으면 보수적으로 대기."""
-    rule = _v3_strategy()[1]
     if rule == 'True':
         return
     import strategy_rules
@@ -4934,6 +4980,8 @@ def _v3_entry_rule_apply(results, pmf):
         except Exception:
             ok, why = False, "합의 진입식 값 없음"
         if not ok:
+            if rejects is not None:
+                rejects.setdefault(r['ticker'], 'SHORT_ENTRY_RULE')
             r['verdict'], r['verdict_raw'] = '', ''
             r['verdict_reason'] = f"{why} 대기(SHORT) · {r.get('verdict_reason', '')}"
             r['verdict_reason_raw'] = ''
