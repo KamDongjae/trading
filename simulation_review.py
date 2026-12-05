@@ -17,7 +17,7 @@ from strategy_rules import DEFAULT_RULE, FEATURES, RULE_PATH, normalize_rule, re
 ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
-INTERVAL_HOURS = 6
+INTERVAL_HOURS = 3
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 PUBLISH_REF = "refs/heads/automation/simulation-strategies"
 
@@ -79,6 +79,10 @@ def executable(name):
 
 
 def ask(name, instruction, payload, fields):
+    instruction = (
+        f"이 검토는 한국시간 기준 {INTERVAL_HOURS}시간마다 진행됩니다. "
+        + instruction
+    )
     schema = {
         "type": "object", "additionalProperties": False,
         "properties": {key: {"type": kind} for key, kind in fields.items()},
