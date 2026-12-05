@@ -1,0 +1,240 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="dashboard">
+<style>
+.svr { font-family: var(--font-anthropic-sans); color: var(--color-fg); display: flex; flex-direction: column; gap: var(--cds-gap-lg); }
+.svr h1 { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; }
+.svr h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
+.svr .svr-sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: 0 0 var(--cds-gap-sm); }
+.svr .svr-take { margin: var(--cds-gap-xs) 0 0; }
+.svr .svr-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--cds-gap-md); }
+.svr .svr-card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); min-width: 0; }
+.svr .svr-label { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.svr .svr-num { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.svr .svr-chart { position: relative; min-height: 240px; }
+.svr .svr-chart svg { display: block; width: 100%; }
+.svr .svr-chart text { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+.svr .svr-tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-xs) var(--cds-pad-sm); font-size: var(--cds-font-size-caption); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.svr .svr-empty { color: var(--color-fg-muted); font-size: var(--cds-font-size-body); padding: var(--cds-pad-md) 0; }
+.svr .svr-wrap { overflow-x: auto; }
+.svr table { border-collapse: collapse; width: 100%; font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; }
+.svr th, .svr td { text-align: right; padding: var(--cds-pad-xs) var(--cds-pad-sm); border-bottom: 1px solid var(--color-border-line); white-space: nowrap; }
+.svr th:first-child, .svr td:first-child { text-align: left; }
+.svr td.svr-text, .svr th.svr-text { text-align: left; white-space: normal; min-width: 220px; }
+.svr .svr-good { color: var(--color-ok); }
+.svr .svr-bad { color: var(--color-bad); }
+.svr details summary { cursor: pointer; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.svr details p { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+</style>
+
+<div class="svr">
+  <header id="head">
+    <h1>Binance V3 숏 시뮬레이션 검토</h1>
+    <p class="svr-sub">3시간마다(한국시간 00·03·06·09·12·15·18·21시) 12개월 백테스트 후 Claude·GPT가 exp4 상한(cut)을 검토합니다.</p>
+    <p class="svr-take dash-skeleton" data-draw="takeaway">—</p>
+  </header>
+
+  <section id="tiles" class="svr-tiles" aria-label="최근 회차 활성 전략 지표">
+    <div class="svr-card"><div class="svr-label">활성 cut (exp4 상한)</div><div class="svr-num dash-skeleton" data-draw="k-cut" data-source="latest" data-field="active_cut" data-row="0">—</div></div>
+    <div class="svr-card"><div class="svr-label">12개월 손익</div><div class="svr-num dash-skeleton" data-draw="k-pnl" data-source="latest" data-field="pnl" data-row="0">—</div></div>
+    <div class="svr-card"><div class="svr-label">전반기 / 후반기 손익</div><div class="svr-num dash-skeleton" data-draw="k-half" data-source="latest" data-field="h2" data-row="0">—</div></div>
+    <div class="svr-card"><div class="svr-label">거래 수</div><div class="svr-num dash-skeleton" data-draw="k-n" data-source="latest" data-field="n" data-row="0">—</div></div>
+    <div class="svr-card"><div class="svr-label">청산율</div><div class="svr-num dash-skeleton" data-draw="k-liq" data-source="latest" data-field="liqp" data-row="0">—</div></div>
+    <div class="svr-card"><div class="svr-label">최대 낙폭</div><div class="svr-num dash-skeleton" data-draw="k-dd" data-source="latest" data-field="max_drawdown_usd" data-row="0">—</div></div>
+  </section>
+
+  <section id="trend" class="svr-card">
+    <h2>회차별 활성 전략 12개월 손익</h2>
+    <p class="svr-sub">각 회차의 첫 후보(활성 cut) 기준, 최근 30일</p>
+    <div class="svr-chart" data-draw="trend" data-source="runs"></div>
+  </section>
+
+  <section id="cuts" class="svr-card">
+    <h2>최근 회차 cut 후보별 손익</h2>
+    <p class="svr-sub">진한 막대가 활성 cut입니다.</p>
+    <div class="svr-chart" data-draw="cuts" data-source="candidates"></div>
+    <div class="svr-wrap">
+      <table data-source="candidates" data-row-key="cut">
+        <thead><tr><th data-field="cut">cut</th><th data-field="n">거래</th><th data-field="pnl">손익</th><th data-field="h1">전반기</th><th data-field="h2">후반기</th><th data-field="roi">건당%</th><th data-field="win">승률%</th><th data-field="liqp">청산%</th><th data-field="max_drawdown_usd">최대낙폭</th></tr></thead>
+        <tbody data-draw="cut-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="decisions" class="svr-card">
+    <h2>검토 결정 기록</h2>
+    <p class="svr-sub">Claude 제안 → GPT 검토 → 최종 결정. 양측이 합의할 때만 전략이 바뀝니다.</p>
+    <div class="svr-wrap">
+      <table data-source="decisions" data-row-key="run_id">
+        <thead><tr><th data-field="run_id">회차</th><th data-field="previous_cut">이전</th><th data-field="claude_cut">Claude</th><th data-field="gpt_cut">GPT</th><th data-field="final_cut">최종</th><th data-field="changed">변경</th><th class="svr-text" data-field="rationale">근거</th></tr></thead>
+        <tbody data-draw="dec-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <details id="notes">
+    <summary>지표 설명</summary>
+    <p>손익·전반기·후반기·최대낙폭은 달러, 청산율과 건당 수익률은 %입니다. 12개월 시험 구간을 반으로 나눠 앞·뒤 손익을 봅니다. 데이터는 PC의 예약 작업이 GitHub에 올린 요약 파일이며, 클라우드 예약 작업이 3시간마다 이 페이지로 옮깁니다.</p>
+  </details>
+</div>
+
+<script>
+window.svrFmt = {
+  usd: (v) => v == null ? '–' : (v < 0 ? '-$' : '+$') + d3.format(',.0f')(Math.abs(v)),
+  pct: (v) => v == null ? '–' : d3.format('.1f')(v) + '%',
+  cut: (v) => v == null ? '–' : d3.format('+.2f')(v),
+  int: (v) => v == null ? '–' : d3.format(',')(v),
+  run: (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(s || ''); return m ? `${+m[2]}/${+m[3]} ${m[4]}시` : (s || ''); },
+};
+dash.calc('latest', {
+  title: '최근 회차',
+  description: '회차 기록 중 가장 최근 회차 한 줄',
+  inputs: ['runs'],
+  fn: (runs) => runs.length ? [runs.reduce((a, b) => (b.run_id > a.run_id ? b : a))] : [],
+});
+</script>
+
+<script>
+(function () {
+  const F = window.svrFmt;
+  function state(el) {
+    const d = dash.data('latest');
+    el.classList.toggle('dash-skeleton', d.status === 'loading');
+    return d.status === 'ok' && d.data.length ? d.data[0] : null;
+  }
+  const tile = (name, fmt, tone) => dash.draw(name, (el) => {
+    const r = state(el);
+    el.textContent = r ? fmt(r) : '—';
+    el.classList.remove('svr-good', 'svr-bad');
+    if (r && tone) { const t = tone(r); if (t) el.classList.add(t); }
+  });
+  tile('k-cut', (r) => F.cut(r.active_cut));
+  tile('k-pnl', (r) => F.usd(r.pnl), (r) => r.pnl > 0 ? 'svr-good' : r.pnl < 0 ? 'svr-bad' : '');
+  tile('k-half', (r) => `${F.usd(r.h1)} / ${F.usd(r.h2)}`);
+  tile('k-n', (r) => F.int(r.n));
+  tile('k-liq', (r) => F.pct(r.liqp), (r) => r.liqp > 6 ? 'svr-bad' : '');
+  tile('k-dd', (r) => F.usd(r.max_drawdown_usd));
+
+  dash.draw('takeaway', (el) => {
+    const d = dash.data('latest');
+    el.classList.toggle('dash-skeleton', d.status === 'loading');
+    if (d.status !== 'ok') { el.textContent = d.status === 'error' ? '데이터를 불러오지 못했습니다.' : '—'; return; }
+    if (!d.data.length) { el.textContent = '아직 올라온 회차 결과가 없습니다. PC 예약 작업의 첫 결과가 GitHub에 올라오면 채워집니다.'; return; }
+    const r = d.data[0];
+    const both = r.h1 > 0 && r.h2 > 0;
+    el.textContent = `${F.run(r.run_id)} 회차 활성 cut ${F.cut(r.active_cut)}는 12개월 ${F.usd(r.pnl)}, 거래 ${F.int(r.n)}건, 청산율 ${F.pct(r.liqp)}이며 전·후반기 ${both ? '모두 이익' : '중 손실 구간이 있습니다'}.`;
+  });
+
+  function tipBox(el) { const t = document.createElement('div'); t.className = 'svr-tip'; t.hidden = true; el.appendChild(t); return t; }
+  function empty(el, d, msg) {
+    el.classList.toggle('dash-skeleton', d.status === 'loading');
+    if (d.status === 'ok' && d.data.length) return false;
+    el.replaceChildren();
+    const p = document.createElement('div'); p.className = 'svr-empty';
+    p.textContent = d.status === 'error' ? '이 차트의 데이터를 불러오지 못했습니다.' : d.status === 'ok' ? msg : '—';
+    el.appendChild(p);
+    return true;
+  }
+
+  dash.draw('trend', (el) => {
+    const d = dash.data('runs');
+    if (empty(el, d, '회차 결과가 아직 없습니다.')) return;
+    const rows = d.data.filter((r) => r.pnl != null).map((r) => ({ ...r, t: new Date(r.run_id) })).sort((a, b) => a.t - b.t);
+    el.replaceChildren();
+    const W = el.clientWidth || 600, H = 240, m = { t: 12, r: 16, b: 28, l: 64 };
+    const x = d3.scaleTime().domain(d3.extent(rows, (r) => r.t)).range([m.l, W - m.r]);
+    if (rows.length === 1) x.domain([new Date(+rows[0].t - 3.6e6 * 3), new Date(+rows[0].t + 3.6e6 * 3)]);
+    const y = d3.scaleLinear().domain(d3.extent([0, ...rows.map((r) => r.pnl)])).nice().range([H - m.b, m.t]);
+    const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img').attr('aria-label', '회차별 활성 전략 12개월 손익 추이');
+    svg.append('g').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(W - m.l - m.r)).tickFormat(F.usd))
+      .call((g) => { g.select('.domain').remove(); g.selectAll('line').style('stroke', 'var(--cds-chart-grid)'); });
+    svg.append('g').attr('transform', `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(Math.max(2, Math.floor(W / 110))).tickFormat(d3.timeFormat('%m/%d')))
+      .call((g) => g.selectAll('line,path').style('stroke', 'var(--cds-chart-axis)'));
+    svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', y(0)).attr('y2', y(0)).style('stroke', 'var(--cds-chart-reference)');
+    svg.append('path').datum(rows).attr('fill', 'none').style('stroke', dash.colors[0]).attr('stroke-width', 2)
+      .attr('d', d3.line().x((r) => x(r.t)).y((r) => y(r.pnl)));
+    svg.selectAll('circle.svr-pt').data(rows).join('circle').attr('class', 'svr-pt').attr('r', 4).attr('cx', (r) => x(r.t)).attr('cy', (r) => y(r.pnl))
+      .style('fill', dash.colors[0]).style('stroke', 'var(--color-panel)').attr('stroke-width', 2);
+    const tip = tipBox(el);
+    const cross = svg.append('line').attr('y1', m.t).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-reference)').attr('visibility', 'hidden');
+    svg.append('rect').attr('x', m.l).attr('y', m.t).attr('width', W - m.l - m.r).attr('height', H - m.t - m.b).attr('fill', 'transparent')
+      .on('pointermove', (ev) => {
+        const [px] = d3.pointer(ev);
+        const t = x.invert(px);
+        const r = rows.reduce((a, b) => Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a);
+        cross.attr('x1', x(r.t)).attr('x2', x(r.t)).attr('visibility', 'visible');
+        tip.hidden = false;
+        tip.textContent = `${F.run(r.run_id)} · cut ${F.cut(r.active_cut)} · ${F.usd(r.pnl)} · ${F.int(r.n)}건`;
+        const bw = el.clientWidth, tw = tip.offsetWidth;
+        tip.style.left = Math.min(Math.max(0, x(r.t) * bw / W - tw / 2), bw - tw) + 'px';
+        tip.style.top = '0px';
+      })
+      .on('pointerleave', () => { tip.hidden = true; cross.attr('visibility', 'hidden'); });
+  });
+
+  dash.draw('cuts', (el) => {
+    const d = dash.data('candidates');
+    if (empty(el, d, '최근 회차 후보가 아직 없습니다.')) return;
+    const rows = d.data.slice().sort((a, b) => a.cut - b.cut);
+    el.replaceChildren();
+    const W = el.clientWidth || 600, bh = 26, m = { t: 8, r: 16, b: 24, l: 56 };
+    const H = m.t + m.b + rows.length * bh;
+    el.style.minHeight = H + 'px';
+    const x = d3.scaleLinear().domain(d3.extent([0, ...rows.map((r) => r.pnl ?? 0)])).nice().range([m.l, W - m.r]);
+    const y = d3.scaleBand().domain(rows.map((r) => r.cut)).range([m.t, H - m.b]).padding(0.25);
+    const svg = d3.select(el).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img').attr('aria-label', '최근 회차 cut 후보별 12개월 손익 막대');
+    svg.append('g').attr('transform', `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(Math.max(2, Math.floor(W / 120))).tickFormat(F.usd))
+      .call((g) => g.selectAll('line,path').style('stroke', 'var(--cds-chart-axis)'));
+    svg.append('g').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).tickFormat(F.cut).tickSize(0))
+      .call((g) => g.select('.domain').remove());
+    const tip = tipBox(el);
+    svg.selectAll('rect.svr-bar').data(rows).join('rect').attr('class', 'svr-bar')
+      .attr('x', (r) => Math.min(x(0), x(r.pnl ?? 0))).attr('width', (r) => Math.max(1, Math.abs(x(r.pnl ?? 0) - x(0))))
+      .attr('y', (r) => y(r.cut)).attr('height', y.bandwidth()).attr('rx', 4)
+      .style('fill', (r) => r.active ? dash.colors[0] : 'var(--cds-chart-muted)')
+      .on('pointermove', (ev, r) => {
+        tip.hidden = false;
+        tip.textContent = `cut ${F.cut(r.cut)}${r.active ? ' (활성)' : ''} · ${F.usd(r.pnl)} · 앞 ${F.usd(r.h1)} / 뒤 ${F.usd(r.h2)} · 청산 ${F.pct(r.liqp)}`;
+        const [px, py] = d3.pointer(ev, el);
+        tip.style.left = Math.min(px + 12, el.clientWidth - tip.offsetWidth) + 'px';
+        tip.style.top = Math.max(0, py - 32) + 'px';
+      })
+      .on('pointerleave', () => { tip.hidden = true; });
+    svg.append('line').attr('x1', x(0)).attr('x2', x(0)).attr('y1', m.t).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-reference)');
+  });
+
+  function rowsInto(tbody, d, cols) {
+    tbody.replaceChildren();
+    const n = cols.length;
+    if (d.status !== 'ok' || !d.data.length) {
+      const tr = tbody.insertRow(); const td = tr.insertCell(); td.colSpan = n; td.className = 'svr-text';
+      td.textContent = d.status === 'error' ? '데이터를 불러오지 못했습니다.' : d.status === 'ok' ? '아직 기록이 없습니다.' : '—';
+      return;
+    }
+    return true;
+  }
+
+  dash.draw('cut-rows', (tbody) => {
+    const d = dash.data('candidates');
+    if (!rowsInto(tbody, d, Array(9))) return;
+    d.data.slice().sort((a, b) => a.cut - b.cut).forEach((r) => {
+      const tr = tbody.insertRow();
+      [r.cut, r.n, r.pnl, r.h1, r.h2, r.roi, r.win, r.liqp, r.max_drawdown_usd].forEach((v, i) => {
+        const td = tr.insertCell();
+        td.textContent = i === 0 ? String(v) + (r.active ? ' ●' : '') : i === 1 ? F.int(v) : (i >= 5 && i <= 7) ? (v == null ? '–' : d3.format('.1f')(v)) : F.usd(v);
+      });
+      tr.dataset.key = encodeURIComponent(String(r.cut));
+    });
+  });
+
+  dash.draw('dec-rows', (tbody) => {
+    const d = dash.data('decisions');
+    if (!rowsInto(tbody, d, Array(7))) return;
+    d.data.slice().sort((a, b) => b.run_id < a.run_id ? -1 : 1).forEach((r) => {
+      const tr = tbody.insertRow();
+      tr.dataset.key = encodeURIComponent(r.run_id);
+      const vals = [r.run_id, F.cut(r.previous_cut), F.cut(r.claude_cut), F.cut(r.gpt_cut), F.cut(r.final_cut), r.changed ? '변경' : '유지', r.rationale || ''];
+      vals.forEach((v, i) => { const td = tr.insertCell(); td.textContent = v; if (i === 6) td.className = 'svr-text'; });
+    });
+  });
+})();
+</script>

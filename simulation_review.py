@@ -20,6 +20,9 @@ COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 3
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 PUBLISH_REF = "refs/heads/automation/simulation-strategies"
+SUMMARY_DIR = "reports/simulation_review"
+SUMMARY_DAYS = 30
+METRIC_KEYS = ("n", "pnl", "h1", "h2", "roi", "win", "liqp", "worst")
 
 
 def server_profile(root):
@@ -353,6 +356,79 @@ def run(root, now, simulate_only):
         review(root, daily["runs"][run_id], strategy_path, pending_path)
 
 
+def _clip(text, limit=600):
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _metrics(candidate):
+    metrics = candidate.get("metrics") or {}
+    row = {key: metrics.get(key) for key in METRIC_KEYS}
+    row["max_drawdown_usd"] = candidate.get("max_drawdown_usd")
+    return row
+
+
+def export_summary(root, now):
+    """Write small, git-tracked JSON files that the cloud dashboard and mail summary read."""
+    results = root / "results"
+    out = root / SUMMARY_DIR
+    first_day = (now.date() - timedelta(days=SUMMARY_DAYS - 1)).isoformat()
+    runs = []
+    for path in sorted(results.glob("????-??-??.json")):
+        if path.stem < first_day:
+            continue
+        for run_id, result in sorted(read_json(path).get("runs", {}).items()):
+            candidates = result.get("candidates") or []
+            if not candidates:
+                continue
+            runs.append((run_id, result))
+    run_rows = []
+    for run_id, result in runs:
+        active = result["candidates"][0]
+        run_rows.append({"run_id": run_id, "date": result.get("date"),
+                         "data_end": result.get("data_end"), "active_cut": active["cut"],
+                         "entry_rule": result.get("entry_rule", DEFAULT_RULE), **_metrics(active)})
+    candidate_rows = []
+    if runs:
+        run_id, result = runs[-1]
+        for index, candidate in enumerate(result["candidates"]):
+            halves = candidate.get("halves") or {}
+            candidate_rows.append({
+                "run_id": run_id, "cut": candidate["cut"], "active": index == 0,
+                "signals": candidate.get("signals"), **_metrics(candidate),
+                **{f"{half}_{key}": (halves.get(half) or {}).get(key)
+                   for half in ("h1", "h2") for key in ("n", "pnl", "liqp", "dd")},
+            })
+    decisions_path = out / "decisions.json"
+    decisions = {row["run_id"]: row for row in (read_json(decisions_path) if decisions_path.exists() else [])}
+    discussion = root / "discussion"
+    proposal_path, reply_path = discussion / "claude_to_gpt.json", discussion / "gpt_to_claude.json"
+    strategy_path = root / STRATEGY_FILE
+    proposal = read_json(proposal_path) if proposal_path.exists() else {}
+    reply = read_json(reply_path) if reply_path.exists() else {}
+    strategy = read_json(strategy_path) if strategy_path.exists() else {}
+    run_id = strategy.get("source_run")
+    if run_id and proposal.get("run_id") == run_id and reply.get("run_id") == run_id:
+        active = next((row for row in run_rows if row["run_id"] == run_id), {})
+        decisions[run_id] = {
+            "run_id": run_id, "previous_cut": active.get("active_cut"),
+            "claude_cut": proposal.get("cut"), "gpt_cut": reply.get("cut"),
+            "final_cut": strategy.get("cut"), "entry_rule": strategy.get("entry_rule", DEFAULT_RULE),
+            "changed": active.get("active_cut") is not None and (
+                strategy.get("cut") != active.get("active_cut")
+                or strategy.get("entry_rule", DEFAULT_RULE) != active.get("entry_rule")),
+            "rule_trial_eligible": (proposal.get("rule_trial") or {}).get("eligible"),
+            "git_commit": strategy.get("git_commit"),
+            "claude_proposal": _clip(proposal.get("proposal")),
+            "gpt_assessment": _clip(reply.get("assessment")),
+            "rationale": _clip(strategy.get("rationale")),
+        }
+    decision_rows = [decisions[key] for key in sorted(decisions)][-SUMMARY_DAYS * 24 // INTERVAL_HOURS:]
+    write_json(out / "runs.json", run_rows)
+    write_json(out / "candidates.json", candidate_rows)
+    write_json(decisions_path, decision_rows)
+
+
 def main():
     import msvcrt
 
@@ -367,7 +443,14 @@ def main():
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             return
-        run(ROOT, datetime.now(KST), args.simulate_only)
+        now = datetime.now(KST)
+        try:
+            run(ROOT, now, args.simulate_only)
+        finally:
+            try:
+                export_summary(ROOT, now)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"Summary export failed: {error}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

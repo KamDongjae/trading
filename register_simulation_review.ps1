@@ -5,7 +5,7 @@ $first = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
     [DateTimeOffset]::UtcNow, 'Korea Standard Time').Date
 $kst = [TimeZoneInfo]::FindSystemTimeZoneById('Korea Standard Time')
 $localStart = [TimeZoneInfo]::ConvertTime($first, $kst, [TimeZoneInfo]::Local)
-& schtasks.exe /Create /TN 'TradingSimulationReview' /SC HOURLY /MO 6 /ST $localStart.ToString('HH:mm') /TR $action /IT /F
+& schtasks.exe /Create /TN 'TradingSimulationReview' /SC HOURLY /MO 3 /ST $localStart.ToString('HH:mm') /TR $action /IT /F
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
