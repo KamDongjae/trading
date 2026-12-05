@@ -19,7 +19,7 @@ KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 3
 STRATEGY_FILE = "strategies/binance_v3_short.json"
-PUBLISH_REF = "refs/heads/automation/simulation-strategies"
+PUBLISH_REF = "refs/heads/main"
 SUMMARY_DIR = "reports/simulation_review"
 SUMMARY_DAYS = 30
 METRIC_KEYS = ("n", "pnl", "h1", "h2", "roi", "win", "liqp", "worst")
@@ -156,19 +156,18 @@ def publish_strategy(root, strategy):
         repository.mkdir(parents=True, exist_ok=True)
         git(repository, "init", "--bare")
     remote = git(root, "remote", "get-url", "--push", "origin")
-    published = git(repository, "ls-remote", "--heads", remote, PUBLISH_REF)
-    base_ref = PUBLISH_REF if published else "refs/heads/main"
-    git(repository, "fetch", "--depth", "1", "--no-tags", remote, base_ref)
+    git(repository, "fetch", "--depth", "1", "--no-tags", remote, PUBLISH_REF)
     base = git(repository, "rev-parse", "FETCH_HEAD")
     rule = strategy.get("entry_rule", DEFAULT_RULE)
-    config = {"cut": strategy["cut"], "server_profile": strategy.get("server_profile"), "entry_rule": rule}
-    content = json.dumps(config, indent=2) + "\n"
+    config = {key: value for key, value in strategy.items() if key != "git_commit"}
+    config["entry_rule"] = rule
+    content = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     git(repository, "read-tree", base)
     for path, data in ((STRATEGY_FILE, content), (RULE_PATH, rule_source(rule))):
         blob = git(repository, "hash-object", "-w", "--stdin", input_text=data)
         git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
     tree = git(repository, "write-tree")
-    if published and tree == git(repository, "rev-parse", f"{base}^{{tree}}"):
+    if tree == git(repository, "rev-parse", f"{base}^{{tree}}"):
         return base
     author = git(root, "config", "--get", "user.name")
     email = git(root, "config", "--get", "user.email")
