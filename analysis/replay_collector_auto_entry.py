@@ -82,6 +82,8 @@ def train_and_predict(market, start, end, exchange):
     events = subset[is_new & subset.timestamp.ge(start)].copy()
     events["prediction"] = np.nan
     events["short_market_percentile"] = np.nan
+    events["short_raw_percentile"] = subset.groupby("timestamp").short_score.rank(pct=True).reindex(events.index)
+    events["short_exp4_percentile"] = (-subset.exp4).groupby(subset.timestamp).rank(pct=True).reindex(events.index)
     for boundary in pd.date_range(start, end, freq="3D"):
         train = train_rows[train_rows.exit.lt(boundary) & train_rows.r240.notna()]
         batch = events.timestamp.between(boundary, boundary + pd.Timedelta(days=3), inclusive="left")
@@ -300,6 +302,11 @@ def stress_short_gate(events, timeline, config, cross, cutoff, baseline):
     scaled, _ = replay(events, timeline, config, None, None, cross, cutoff,
                        short_gate=.8, weak_short_scale=.5)
     tests["half_size_below_top20"] = {"current": baseline, "half_size": scaled}
+    for label, column in (("raw_short_score_top20", "short_raw_percentile"),
+                          ("existing_exp4_top20", "short_exp4_percentile")):
+        alternative = events.assign(short_market_percentile=events[column])
+        stats, _ = replay(alternative, timeline, config, None, None, cross, cutoff, short_gate=.8)
+        tests[label] = {"current": baseline, label: stats}
     return tests
 
 
