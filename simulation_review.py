@@ -18,6 +18,27 @@ ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 3
+# [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
+LOSS_INSTRUCTION = (
+    "result.loss_cases는 활성 cut 거래를 자동진입 레버리지 5배로 환산했을 때 손실 30%를 넘는 케이스 분석입니다"
+    "(12개월 전체 거래 대상. loss=최종 -30% 이하, touch=끝에 회복했어도 보유 중 -30%를 넘었던 거래. "
+    "all/halves 건수·비율, feature_medians 손실 vs 나머지 중앙값, feature_buckets 구간별 손실률, "
+    "filter_candidates 한 조건으로 뺐을 때 근사 효과, worst_cases, touch_recovered_worst, by_month, by_hour_kst, repeat_tickers). "
+    "loss_analysis에 손실·touch 케이스의 공통 특징(어떤 변수 구간에 몰리는지, 전·후반기 차이, 반복 종목·시간대)과 "
+    "대책을 적으세요. 진입식으로 표현할 수 있는 대책 중 가장 근거가 강한 것 하나를 entry_rule로 제출하세요"
+    "(현재 식이 True가 아니면 현재 조건을 유지하려면 &로 함께 결합). 제출한 식은 실제 재시뮬레이션(rule_trial)으로 "
+    "자동 채점되고, GPT도 같은 식에 동의하고 기준을 모두 통과하면 바로 서버에 적용됩니다. 기준: 5배 -30% 손실 "
+    "건수 10%↓(2건 이상), 3배 손익 90% 이상 유지, 전·후반기 모두 +, 최대낙폭 5% 넘게 악화 금지, 청산율 +0.5%p 이내, "
+    "거래 180건 이상. filter_candidates는 근사라서 그대로 믿지 말고 손익 감소와 표본 수를 같이 보세요. "
+    "근거가 약하면 현재 식을 그대로 내세요. "
+    "진입식으로 못 거르는 위험은 손절·레버리지·금액·재진입 차단 같은 운영 대책으로 제안하세요."
+)
+# 손실 대책 진입식 자동 적용 기준(loss_gate)
+GATE_LOSS_CUT = 0.10     # 5배 -30% 손실 건수 10% 이상 감소(최소 2건)
+GATE_PNL_KEEP = 0.90     # 3배 12개월 손익은 기존의 90% 이상 유지
+GATE_DD_SLACK = 1.05     # 최대낙폭은 기존보다 5% 넘게 나빠지면 안 됨
+GATE_LIQ_SLACK = 0.5     # 청산율(%p) 0.5 넘게 오르면 안 됨
+GATE_MIN_TRADES = 180    # 12개월 거래 180건(하루 0.5건) 이상
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 PUBLISH_REF = "refs/heads/main"
 SUMMARY_DIR = "reports/simulation_review"
@@ -221,7 +242,33 @@ def simulate(root, output, profile, cuts, entry_rule, timeout):
     return read_json(output)
 
 
-def compare_rule(root, result, cut, rule):
+def _loss_brief(loss):
+    loss = loss or {}
+    keep = ("all", "halves")
+    return {key: loss.get(key) for key in keep} if "all" in loss else {"error": loss.get("error", "missing")}
+
+
+def loss_gate(base, base_loss, cand, cand_loss):
+    """[2026-12-07 사용자 요청] 손실 대책 진입식 자동 적용 기준(전부 통과해야 eligible).
+    5배 기준 -30% 손실 건수를 줄이면서 손익·낙폭·청산·전후반기가 무너지지 않아야 함."""
+    bm, cm = base["metrics"], cand["metrics"]
+    bl, cl = (base_loss or {}).get("all") or {}, (cand_loss or {}).get("all") or {}
+    b_loss, c_loss = bl.get("loss_n"), cl.get("loss_n")
+    checks = {
+        "loss_data": b_loss is not None and c_loss is not None,
+        "loss_n_down_10pct": b_loss is not None and c_loss is not None
+        and c_loss <= b_loss * (1 - GATE_LOSS_CUT) and b_loss - c_loss >= 2,
+        "loss_rate_down": (cl.get("loss_rate_pct") or 0) < (bl.get("loss_rate_pct") or 0),
+        "pnl_kept_90pct": cm["pnl"] >= bm["pnl"] * GATE_PNL_KEEP if bm["pnl"] > 0 else cm["pnl"] >= bm["pnl"],
+        "both_halves_positive": (cm.get("h1") or 0) > 0 and (cm.get("h2") or 0) > 0,
+        "drawdown_not_worse": cand["max_drawdown_usd"] >= base["max_drawdown_usd"] * GATE_DD_SLACK,
+        "liq_rate_not_worse": (cm.get("liqp") or 0) <= (bm.get("liqp") or 0) + GATE_LIQ_SLACK,
+        "enough_trades": (cm.get("n") or 0) >= GATE_MIN_TRADES,
+    }
+    return all(checks.values()), checks
+
+
+def compare_rule(root, result, cut, rule, active_rule=DEFAULT_RULE):
     output = root / "results" / ".entry-rule-trial.json"
     try:
         trial = simulate(root, output, result["server_profile"], [cut], rule, timeout=1800)
@@ -232,8 +279,20 @@ def compare_rule(root, result, cut, rule):
         return {"eligible": False, "reason": "Backtest input window changed during the review"}
     candidate = trial["candidates"][0]
     baseline = next(item for item in result["candidates"] if item["cut"] == cut)
-    return {"eligible": candidate["metrics"]["n"] > 0 and candidate != baseline,
-            "candidate": candidate}
+    if cut == result["candidates"][0]["cut"]:
+        base_loss = result.get("loss_cases")
+    else:  # 손실 요약은 활성 cut만 있으므로 같은 cut·현재 식으로 한 번 더 돌림
+        base_output = root / "results" / ".entry-rule-base.json"
+        try:
+            base_loss = simulate(root, base_output, result["server_profile"], [cut], active_rule,
+                                 timeout=1800).get("loss_cases")
+        finally:
+            base_output.unlink(missing_ok=True)
+    if candidate["metrics"]["n"] <= 0 or candidate == baseline:
+        return {"eligible": False, "reason": "No trades or identical to the current rule", "candidate": candidate}
+    passed, checks = loss_gate(baseline, base_loss, candidate, trial.get("loss_cases"))
+    return {"eligible": passed, "gate": checks, "candidate": candidate,
+            "baseline_loss": _loss_brief(base_loss), "candidate_loss": _loss_brief(trial.get("loss_cases"))}
 
 
 def review(root, result, strategy_path, pending_path):
@@ -255,7 +314,8 @@ def review(root, result, strategy_path, pending_path):
     ):
         return
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
-    if proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal:
+    if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
+            or "loss_analysis" not in proposal):
         proposal = ask("claude",
                        "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
@@ -266,9 +326,10 @@ def review(root, result, strategy_path, pending_path):
                        "변경안 또는 유지할 cut을 실험 후보에서 하나 고르세요. "
                        f"entry_rule에는 현재 규칙 {active_rule!r} 또는 근거가 있는 새 Python 진입식을 제출하세요. "
                        f"변수는 {', '.join(FEATURES)}입니다. 각 비교식을 괄호로 감싸고 & 또는 |로 결합하세요. "
-                       "함수 호출과 산술식은 사용할 수 없습니다.",
-                       result, {"analysis": "string", "proposal": "string", "cut": "number",
-                                "entry_rule": "string"})
+                       "함수 호출과 산술식은 사용할 수 없습니다. "
+                       + LOSS_INSTRUCTION,
+                       result, {"analysis": "string", "proposal": "string", "loss_analysis": "string",
+                                "cut": "number", "entry_rule": "string"})
         if proposal["cut"] not in candidates:
             raise ValueError("Claude proposed a cut outside the simulation candidates")
         proposal = {"date": date, "run_id": run_id, **proposal}
@@ -281,21 +342,29 @@ def review(root, result, strategy_path, pending_path):
             if profile is None:
                 proposal["rule_trial"] = {"eligible": False, "reason": "Missing server profile"}
             else:
-                proposal["rule_trial"] = compare_rule(root, result, proposal["cut"], proposal["entry_rule"])
+                proposal["rule_trial"] = compare_rule(root, result, proposal["cut"], proposal["entry_rule"],
+                                                     active_rule)
         archive_discussion(discussion, "claude_to_gpt", proposal)
         write_json(proposal_path, proposal)
     reply = read_json(reply_path) if reply_path.exists() else {}
-    if reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply:
+    if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
+            or "loss_review" not in reply):
         reply = ask("codex",
                     "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
                     "승인할 cut을 실험 후보에서 하나 고르세요. 변경을 승인하지 않으면 "
-                    "첫 후보의 cut을 반환하세요. 새 entry_rule은 rule_trial의 eligible이 true이고, "
+                    "첫 후보의 cut을 반환하세요. 새 entry_rule은 rule_trial의 eligible이 true(손실 대책 자동 기준 "
+                    "gate 전부 통과)이고, "
                     "같은 cut의 기존 후보와 비교해 변경 근거가 충분할 때만 Claude 제안 식을 그대로 "
-                    "승인하세요. 그 외에는 현재 식을 반환하세요.",
+                    "승인하세요. 그 외에는 현재 식을 반환하세요. "
+                    "loss_review에는 Claude의 loss_analysis(5배 기준 손실 30% 넘는 자동진입 케이스의 "
+                    "특징·대책)를 result.loss_cases 수치로 검증해 동의/반박하고, 과최적화 위험과 "
+                    "추가 대책(진입식 외 손절·레버리지·금액·재진입 차단 등 운영 대책 포함)을 적으세요. "
+                    "rule_trial의 gate·baseline_loss·candidate_loss를 보고 손실 대책 진입식 승인 여부를 판단하세요. "
+                    "Claude 식이 기준은 통과했어도 과최적화가 의심되면 현재 식을 반환해 거부할 수 있습니다.",
                     {"result": result, "claude": proposal},
-                    {"assessment": "string", "improvements": "string", "cut": "number",
-                     "entry_rule": "string"})
+                    {"assessment": "string", "improvements": "string", "loss_review": "string",
+                     "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
             raise ValueError("Codex selected a cut outside the simulation candidates")
         reply = {"date": date, "run_id": run_id, **reply}
@@ -306,9 +375,11 @@ def review(root, result, strategy_path, pending_path):
                 "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
                 "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
-                "그 외에는 현재 entry_rule을 반환하세요.",
+                "그 외에는 현재 entry_rule을 반환하세요. "
+                "loss_plan에는 5배 기준 손실 30% 넘는 케이스에 대해 양측이 합의한 특징과 대책, "
+                "다음 회차에 시험할 진입식 후보나 확인할 지표를 짧게 정리하세요.",
                 {"result": result, "claude": proposal, "gpt": reply},
-                {"cut": "number", "rationale": "string", "entry_rule": "string"})
+                {"cut": "number", "rationale": "string", "loss_plan": "string", "entry_rule": "string"})
     if final["cut"] not in candidates:
         raise ValueError("Claude selected a cut outside the simulation candidates")
     final["entry_rule"] = normalize_rule(final["entry_rule"])
@@ -319,7 +390,8 @@ def review(root, result, strategy_path, pending_path):
     cut = final["cut"] if cut_agreed else active_cut
     rule = final["entry_rule"] if rule_agreed else active_rule
     strategy = {"source_date": date, "source_run": run_id, "server_profile": profile,
-                "cut": cut, "entry_rule": rule, "rationale": final["rationale"]}
+                "cut": cut, "entry_rule": rule, "rationale": final["rationale"],
+                "loss_plan": final["loss_plan"]}
     if (cut, rule) != (final["cut"], final["entry_rule"]):
         strategy["rationale"] = "요청된 변경 일부가 합의 또는 시험 조건을 충족하지 못했습니다. " + strategy["rationale"]
     if (cut, rule) != (active_cut, active_rule):
@@ -447,6 +519,9 @@ def export_summary(root, now):
             "claude_proposal": _clip(proposal.get("proposal")),
             "gpt_assessment": _clip(reply.get("assessment")),
             "rationale": _clip(strategy.get("rationale")),
+            "claude_loss_analysis": _clip(proposal.get("loss_analysis")),
+            "gpt_loss_review": _clip(reply.get("loss_review")),
+            "loss_plan": _clip(strategy.get("loss_plan")),
         }
     decision_rows = [decisions[key] for key in sorted(decisions)][-SUMMARY_DAYS * 24 // INTERVAL_HOURS:]
     write_json(out / "runs.json", run_rows)

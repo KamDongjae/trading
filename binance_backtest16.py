@@ -90,6 +90,12 @@ def main():
         log(f"cut {c:+.2f}: 판정 {len(ev)} · {s['n']}건 ${s['pnl']:+,.0f} (앞 {s['h1']:+,.0f} / 뒤 {s['h2']:+,.0f}) 건당 {s['roi']:+.1f}% 청산 {s['liq']} 낙폭 ${dd:+,.0f}")
     b3.EXP4_MAX = orig
     if a.result_json:
+        # [2026-12-07 사용자 요청] 활성 cut(첫 후보)의 5배 기준 손실 30%↑ 케이스 요약 → 토론 자료
+        try:
+            import loss_cases as lc
+            loss_cases = lc.summarize(runs[0][5], P, split) if runs else None
+        except Exception as error:  # 분석 실패가 시뮬레이션 결과 저장을 막지 않게
+            loss_cases = {'error': f'{type(error).__name__}: {error}'[:300]}
         candidates = []
         for cut, signals, stats, half_stats, drawdown, _ in runs:
             metrics = {key: float(value) if pd.notna(value) else None
@@ -107,6 +113,7 @@ def main():
                                'baseline_cut': a.server_baseline_cut},
             'entry_rule': a.entry_rule,
             'split': split.isoformat(), 'months': a.months, 'candidates': candidates,
+            'loss_cases': loss_cases,
         })
         return 0
     os.makedirs(b2.REPORT_DIR, exist_ok=True)
