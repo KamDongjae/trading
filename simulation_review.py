@@ -46,6 +46,26 @@ GATE_PNL_KEEP = 0.90     # 3배 12개월 손익은 기존의 90% 이상 유지
 GATE_DD_SLACK = 1.05     # 최대낙폭은 기존보다 5% 넘게 나빠지면 안 됨
 GATE_LIQ_SLACK = 0.5     # 청산율(%p) 0.5 넘게 오르면 안 됨
 GATE_MIN_TRADES = 180    # 12개월 거래 180건(하루 0.5건) 이상
+# [2026-12-07 사용자 요청] 코드 개선 대상 위치 안내 — 운영 대책을 '대상 파일 없음'으로 넘기지 않게
+CODE_MAP = (
+    "코드 위치 안내: 모의 자동진입(레버리지·금액·보유시간·재진입 차단·진입 지표 기록)은 실거래 파일이 아니라 "
+    "trading_client.py에 있고 수정 가능 대상입니다. "
+    "상수는 파일 앞부분(약 61~110줄): AUTO_ENTRY_USD, AUTO_ENTRY_LEVERAGE(현재 3, 12/07 사용자 결정으로 5→3 — 바꾸지 말 것), AUTO_ENTRY_LEV_MAX(주문 배율 상한 3, 12/07 추가), "
+    "AUTO_ENTRY_LEV_MIGRATE_20261205, AUTO_ENTRY_HOLD_H(48), AUTO_ENTRY_BINANCE_LONG_HOLD_H(12), AUTO_TRAIL_*, "
+    "AUTO_ENTRY_SKIP_BEAR_LONG, AUTO_ENTRY_STRONG_SHORT_EXP4·AUTO_ENTRY_STRONG_MULT, AUTO_ENTRY_MIN_LISTING_DAYS, "
+    "AUTO_RESIGNAL_GAP_H, AUTO_LIQ_BLOCK_H. "
+    "주의: 실제 주문 배율은 기기별 설정 파일 auto_entry.json의 'lev'가 우선이라(_load_auto_entry) 상수만 바꾸면 "
+    "반영되지 않습니다. 12/07에 _auto_entry_check 안에서 AUTO_ENTRY_LEV_MAX로 주문 배율을 3배로 제한했습니다"
+    "(PROM 4배·USUAL 5배는 이 설정값 때문이었음). "
+    "함수: _auto_entry_check(data_list, ex)=새 판정 감지·건너뜀 사유·주문(회차당 진입 건수 상한, 종목 쿨다운을 넣는 곳), "
+    "_auto_hold_for=정리 시간, _auto_close_check=시간·수익추적 정리, _load_auto_liq/_sync_auto_liq=강제청산 종목 "
+    "차단(AUTO_LIQ_BLOCK_H, 반복 손실 차단 구현 시 참고), _write_auto_diagnostics·_auto_log=진입 지표 기록"
+    "(auto_entry_log.csv 열 순서를 바꾸면 보고 작업이 깨지니 열은 뒤에 추가). "
+    "trading_server.py=판정·점수(바이낸스 V3 숏 판정은 _v3_strategy·_v3_entry_rule_apply), sizing_rule.py=진입 금액 "
+    "규칙, loss_cases.py=이 검토의 5배 손실 분석(roi5 표시·상한 수정은 여기). "
+    "live_trader.py·binance_executor.py(실거래 주문)는 대상이 아닙니다. "
+    "사용자가 직접 정한 값(예: 레버리지 5배)을 바꾸는 안은 근거 수치와 되돌리는 법을 반드시 적으세요."
+)
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 PUBLISH_REF = "refs/heads/main"
 SUMMARY_DIR = "reports/simulation_review"
@@ -410,7 +430,7 @@ def review(root, result, strategy_path, pending_path):
                        f"entry_rule에는 현재 규칙 {active_rule!r} 또는 근거가 있는 새 Python 진입식을 제출하세요. "
                        f"변수는 {', '.join(FEATURES)}입니다. 각 비교식을 괄호로 감싸고 & 또는 |로 결합하세요. "
                        "함수 호출과 산술식은 사용할 수 없습니다. "
-                       + LOSS_INSTRUCTION
+                       + LOSS_INSTRUCTION + " " + CODE_MAP
                        + " auto_entry_losses에서 진입 회차와 무관한 계좌 실현·미실현 및 과거 손실 관측도 "
                          "검토하고 백테스트와 계좌 근거를 구분하세요.",
                        {"result": result, "auto_entry_losses": loss_evidence},
@@ -448,7 +468,8 @@ def review(root, result, strategy_path, pending_path):
                     "추가 대책(진입식 외 손절·레버리지·금액·재진입 차단 등 운영 대책 포함)을 적으세요. "
                     "rule_trial의 gate·baseline_loss·candidate_loss를 보고 손실 대책 진입식 승인 여부를 판단하세요. "
                     "Claude 식이 기준은 통과했어도 과최적화가 의심되면 현재 식을 반환해 거부할 수 있습니다. "
-                    "claude.auto_entry_losses도 대조하고 코드 개선안의 동작·회귀 위험·검증 방법을 검토하세요.",
+                    "claude.auto_entry_losses도 대조하고 코드 개선안의 동작·회귀 위험·검증 방법을 검토하세요. "
+                    "코드 개선안마다 동의/반대와 대상 파일을 명확히 적으세요. " + CODE_MAP,
                     {"result": result, "claude": proposal},
                     {"assessment": "string", "improvements": "string", "loss_review": "string",
                      "cut": "number", "entry_rule": "string"})
@@ -469,7 +490,7 @@ def review(root, result, strategy_path, pending_path):
                 "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요. "
                 "code_change에는 Claude와 GPT가 둘 다 동의한 코드 수정만 구현 지시서로 적으세요"
                 "(대상 파일, 바꿀 함수·상수, 바뀔 동작, 되돌리는 법). 이 지시서는 곧바로 Claude가 구현하고 "
-                "git에 올립니다. code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
+                "git에 올립니다. " + CODE_MAP + " code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
                 "한 회차에 파일 하나, 바뀌는 줄 " + str(CODE_LINE_LIMIT) + "줄 이내만 가능합니다. "
                 "실거래 주문(live_trader·binance_executor), 이 검토 시스템, 데이터 파일은 대상이 아닙니다. "
                 "양측이 모두 동의한 코드 수정이 없거나 근거가 약하면 code_change와 code_target 모두 정확히 '없음'이라고 쓰세요.",
