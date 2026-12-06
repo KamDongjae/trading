@@ -561,6 +561,12 @@ def predict(results, key='_pmf', profile='krw', eligible_tickers=None):
     """results: process_ticker 결과 dict 리스트(각자 r[key]에 ticker_features 결과). r['p_up']를 채운다.
     [2026-11-23] profile='binance'면 바이낸스 전용 모델로 예측(모델이 아직 없으면 p_up=None)."""
     obj = load_model(profile)
+    model_id = (
+        f"{profile}:{'json' if obj.get('lite') else 'pkl'}:{obj.get('trained_at', 'unknown')}"
+        if obj else f"{profile}:unavailable"
+    )
+    for row in results:
+        row['prediction_model'] = model_id
     if not obj:
         for r in results:
             r['p_up'] = None

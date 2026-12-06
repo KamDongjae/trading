@@ -16,6 +16,10 @@ import time
 import random
 import requests
 import threading
+import hashlib
+from pathlib import Path
+
+CLIENT_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 from collections import deque
 try:
     import sizing_rule  # [2026-11-22] 진입 금액 사용자 정의 규칙(C언어 형식 if/else)
@@ -366,6 +370,15 @@ def format_price_adaptive(value, unit=""):
         return f"{value:,.8f}{unit}"
 
 
+AUTO_DIAG_SNAPSHOT_FIELDS = (
+    'score_time', 'ticker', 'interval', 'regime', 'verdict', 'verdict_raw',
+    'verdict_reason', 'p_up', 'exp4', 'long_score', 'short_score',
+    'long_net4', 'short_net4', 'listing_days', 'atr_pct', 'max_lev',
+    'server_source_id', 'prediction_model', 'long_prediction_model',
+    'long_p_up_krw', 'long_exp4_krw', 'short_cut_applied', 'short_cfg_version',
+)
+
+
 def read_market_snapshot(path=None):
     global current_min_score, pp_current_min_score, watch_current_min_score, current_interval, current_regime
     path = path or MARKET_SNAPSHOT
@@ -419,6 +432,7 @@ def read_market_snapshot(path=None):
                     # [2026-10-13 추가] 확률필터 적용 전 판정(구버전 서버면 None → 필터 판정 그대로 표시)
                     'verdict_raw': (r.get('verdict_raw') or '') if 'verdict_raw' in r else None,
                     'verdict_reason_raw': r.get('verdict_reason_raw', '') or '',
+                    '_auto_diag': tuple(r.get(field, '') for field in AUTO_DIAG_SNAPSHOT_FIELDS),
                 })
                 cut = r.get('min_cut')
                 if cut:
@@ -3624,8 +3638,10 @@ class TradingClient:
         [2026-11-22] ex를 주면 그 거래소 기준(보고 있지 않은 거래소 백그라운드 체크용)."""
         ex = ex or self.current_exchange
         if self._position_reset_pending or not data_list:
+            self._write_auto_diagnostics(ex, data_list, {}, 'position_reset' if self._position_reset_pending else 'empty_snapshot')
             return  # [2026-11-23] 빈 스냅샷(서버 재시작 직후 "0개")으로 기준을 잡지 않음
         if any(row.get('interval') != '1h' for row in data_list):
+            self._write_auto_diagnostics(ex, data_list, {}, 'wrong_interval')
             return  # 재시작 직후에도 이전 기준봉 스냅샷으로 주문하지 않는다.
         cur = {}
         rows_by_t = {}  # [2026-11-22 수동] 바이낸스 선물 여부(liq_risk NOFUT) 확인용
@@ -3644,17 +3660,26 @@ class TradingClient:
         primed = ex in self._auto_primed
         self._auto_primed.add(ex)
         new_signals = []
+        decisions = {}
+        enabled = self.auto_cfg.get('on')
         now_ts = time.time()
         for t, v in cur.items():
             prev = self._auto_seen.get((ex, t), "")
             self._auto_seen[(ex, t)] = v
             if not v:
+                verdict = rows_by_t[t].get('verdict')
+                reason = 'client_net_return' if ex == 'bithumb' and verdict in ('LONG', 'SHORT') else 'no_signal'
+                decisions[t] = (v, reason)
                 continue
             last = self._auto_last_seen.get((ex, t, v))
             self._auto_last_seen[(ex, t, v)] = now_ts
             recent = last is not None and AUTO_RESIGNAL_GAP_H and now_ts - last < AUTO_RESIGNAL_GAP_H * 3600
             if v != prev and primed and not recent:
                 new_signals.append((t, v))
+            reason = ('first_snapshot' if not primed else 'unchanged_signal' if v == prev
+                      else 'recent_signal' if recent else 'new_signal')
+            decisions[t] = (v, reason)
+        self._write_auto_diagnostics(ex, data_list, decisions, '' if enabled else 'auto_disabled')
         self._save_auto_seen()
         c = self.auto_cfg
         if not new_signals or not c.get('on'):
@@ -3749,6 +3774,7 @@ class TradingClient:
             try:
                 cmd_id = send_command(f'auto_{action}', t, amt, lev, ptype, exchange=ex)
                 self._auto_opening.add(cmd_id)
+                self._auto_log(ex, t, ptype, 'submitted', f'명령 ID {cmd_id}', amt, lev, action)
                 cash -= amt
                 n_open += 1
             except Exception as e:
@@ -3993,6 +4019,31 @@ class TradingClient:
                 info.pop('close_reason', None)
             return
         self.root.after(500, lambda: self._auto_close_wait(cmd_id, t, info, tries - 1))
+
+    def _write_auto_diagnostics(self, ex, rows, decisions, batch_reason):
+        try:
+            now = datetime.now()
+            timestamp = now.strftime('%Y-%m-%d %H:%M:%S')
+            device = re.sub(r'[^A-Za-z0-9_-]', '_', _socket.gethostname() or 'unknown')
+            path = os.path.join(SCRIPT_DIR, f'auto_entry_diagnostics_{device}_{now:%Y%m%d}.csv')
+            entries = [(row.get('_auto_diag', ('',) * len(AUTO_DIAG_SNAPSHOT_FIELDS)),
+                        *decisions.get(row['ticker'], ('', ''))) for row in (rows or ())]
+            key = (now.date(), batch_reason, tuple(entries))
+            if not hasattr(self, '_auto_diag_last'):
+                self._auto_diag_last = {}
+            if self._auto_diag_last.get(ex) == key:
+                return
+            with open(path, 'a', newline='', encoding='utf-8') as file:
+                writer = csv.writer(file)
+                if file.tell() == 0:
+                    writer.writerow(('time', 'device', 'pid', 'client_source_id', 'exchange',
+                                     'batch_reason', *AUTO_DIAG_SNAPSHOT_FIELDS, 'client_signal', 'decision'))
+                prefix = (timestamp, device, os.getpid(), CLIENT_SOURCE_ID, ex, batch_reason)
+                writer.writerows((*prefix, *snapshot, signal, decision) for snapshot, signal, decision in
+                                 (entries or [(('',) * len(AUTO_DIAG_SNAPSHOT_FIELDS), '', '')]))
+            self._auto_diag_last[ex] = key
+        except Exception as e:
+            print(f"자동진입 진단 기록 실패: {e}")
 
     def _auto_log(self, ex, t, ptype, status, msg, usd=0, lev=0, action=''):
         try:

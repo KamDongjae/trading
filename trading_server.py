@@ -17,6 +17,10 @@ import requests
 import re
 import json
 import io
+import hashlib
+from pathlib import Path
+
+SERVER_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 import matplotlib
 matplotlib.use("Agg")  # 헤드리스(서버/Termux) 환경 — GUI 백엔드 없이 이미지만 렌더링
 import matplotlib.pyplot as plt
@@ -4079,9 +4083,9 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
                 _tmp = [{'ticker': r.get('ticker'), '_pmf': r.get('_pmf')} for r in results if r.get('_pmf')]
                 if _tmp:
                     prob_model.predict(_tmp, **prediction_args)
-                    _km = {d['ticker']: (d.get('p_up'), d.get('exp4')) for d in _tmp}
+                    _km = {d['ticker']: (d.get('p_up'), d.get('exp4'), d.get('prediction_model')) for d in _tmp}
                     for r in results:
-                        r['p_up_krw'], r['exp4_krw'] = _km.get(r.get('ticker'), (None, None))
+                        r['p_up_krw'], r['exp4_krw'], r['long_prediction_model'] = _km.get(r.get('ticker'), (None, None, None))
     except Exception as e:
         print(f"상승확률 계산 실패: {e}")
     # 시장 평균(전 종목 단순평균) 4h/24h 등락 — prob_model 학습 피처(mkt_r24)와 같은 정의
@@ -4103,6 +4107,8 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
     for r in results:
         ticker = r['ticker']
         r.pop('_pmf', None)
+        if v3_strategy is not None:
+            r['short_cut_applied'], _, r['short_cfg_version'] = v3_strategy
         if r.pop('_entry_age_blocked', False):
             rejects[ticker] = 'GUARD_LISTING'
             r['verdict'], r['verdict_raw'], r['verdict_reason_raw'] = '', '', ''
@@ -5616,7 +5622,9 @@ MARKET_COLS = ['ticker', 'price', 'price_usd', 'chg_24h', 'long_score', 'short_s
                'p_up',  # [2026-10-13 추가] 24h 상승확률(apply_prob_filter 참고, 없으면 빈칸)
                'verdict_raw', 'verdict_reason_raw',  # [2026-10-13 추가] 확률필터 적용 전 판정(클라 토글용)
                'exp4',  # [2026-10-15 추가] 4h 시장대비 기대수익%(prob_model 회귀, 순위 탭 정렬 기준)
-               'listing_days', 'rank_p_up', 'rank_exp4', 'long_net4', 'short_net4']
+               'listing_days', 'rank_p_up', 'rank_exp4', 'long_net4', 'short_net4',
+               'server_source_id', 'prediction_model', 'long_prediction_model',
+               'long_p_up_krw', 'long_exp4_krw', 'short_cut_applied', 'short_cfg_version']
 
 _last_score_time = [""]
 _last_score_time_upbit = [""]
@@ -5685,6 +5693,8 @@ def write_market_snapshot(exchange='bithumb'):
             r.get('exp4', '') if r.get('exp4') is not None else '',
             r.get('listing_days', '') if r.get('listing_days') is not None else '',  # [2026-11-22 추가]
             rank_p, rank_exp4, r.get('long_net4'), r.get('short_net4'),
+            SERVER_SOURCE_ID, r.get('prediction_model'), r.get('long_prediction_model'),
+            r.get('p_up_krw'), r.get('exp4_krw'), r.get('short_cut_applied'), r.get('short_cfg_version'),
         ])
         # [2026-07-21 추가] 커스텀 조건식 — CSV에 쓰는 것과 동일한 값으로 평가
         try:
