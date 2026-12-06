@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./history/**)",
+      "Read(./history_binance/**)",
+      "Read(./backups/**)",
+      "Read(./data_archive/**)",
+      "Read(./tmp/**)",
+      "Read(./__pycache__/**)",
+      "Read(./.codex-attachments/**)",
+      "Read(./**/*.log)",
+      "Read(./git_push_log.txt)"
+    ]
+  }
+}
