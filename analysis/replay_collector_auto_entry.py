@@ -42,6 +42,17 @@ def read_market(exchange, cutoff):
     for col in ("ls_ratio", "listing_days", "long_net4", "short_net4", "max_lev", "exp4"):
         if col not in rows:
             rows[col] = np.nan
+    if exchange == "bithumb":
+        paths = sorted(ROOT.glob("bithumb_auto_entry_inputs_??????.csv"))
+        if paths:
+            fields = ["listing_days", "long_net4", "short_net4"]
+            inputs = pd.concat([pd.read_csv(path, usecols=["timestamp", "ticker", *fields],
+                                           low_memory=False) for path in paths], ignore_index=True)
+            inputs.timestamp = pd.to_datetime(inputs.timestamp)
+            inputs = inputs.drop_duplicates(["timestamp", "ticker"], keep="last")
+            rows = rows.merge(inputs, on=["timestamp", "ticker"], how="left", suffixes=("", "_logged"))
+            for field in fields:
+                rows[field] = rows.pop(f"{field}_logged").combine_first(rows[field])
     rows["price"] = rows["price_usd" if exchange == "binance" else "price_krw"]
     return (rows[rows.timestamp.le(cutoff) & rows.price.gt(0)]
             .sort_values(["timestamp", "ticker"]).drop_duplicates(["timestamp", "ticker"], keep="last"))
@@ -70,11 +81,17 @@ def train_and_predict(market, start, end, exchange):
     )
     events = subset[is_new & subset.timestamp.ge(start)].copy()
     events["prediction"] = np.nan
+    events["short_market_percentile"] = np.nan
     for boundary in pd.date_range(start, end, freq="3D"):
         train = train_rows[train_rows.exit.lt(boundary) & train_rows.r240.notna()]
         batch = events.timestamp.between(boundary, boundary + pd.Timedelta(days=3), inclusive="left")
         if len(train) and batch.any():
-            events.loc[batch, "prediction"] = fit(x_train, train).predict(x_test.loc[events.index[batch]])
+            market_batch = subset[subset.timestamp.isin(events.loc[batch, "timestamp"])]
+            prediction = pd.Series(fit(x_train, train).predict(x_test.loc[market_batch.index]),
+                                   index=market_batch.index)
+            percentile = (-prediction).groupby(market_batch.timestamp).rank(pct=True)
+            events.loc[batch, "prediction"] = prediction.reindex(events.index[batch])
+            events.loc[batch, "short_market_percentile"] = percentile.reindex(events.index[batch])
     events["exchange"] = exchange
     return events
 
@@ -99,7 +116,7 @@ class Position:
         return self.side * self.notional * (price / self.fill - 1)
 
 
-def replay(events, timeline, config, long_fraction, short_fraction, cross, cutoff):
+def replay(events, timeline, config, long_fraction, short_fraction, cross, cutoff, short_gate=None):
     leverage = int(config["lev"])
     initial = float(config["start_seed"])
     cash = initial
@@ -108,6 +125,13 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
     equity_peak, drawdown = initial, 0.0
     opened = rejected_cash = 0
     entries = []
+    if short_gate is not None:
+        # Missing forecasts preserve the existing verdict; they are counted separately.
+        block = events.verdict.eq("SHORT") & events.short_market_percentile.le(short_gate)
+        filtered = int(block.sum())
+        events = events.loc[~block]
+    else:
+        filtered = 0
     events_by_clock = dict(tuple(events.groupby("fill_time")))
 
     def equity():
@@ -127,7 +151,7 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
         fee = p.notional * FEE
         settle = p.margin + pnl - fee
         cash = max(0, cash + settle) if cross else cash + max(0, settle)
-        realized.append((ticker, reason, (settle if cross else max(0, settle)) - p.margin - fee))
+        realized.append((p.side, ts, reason, (settle if cross else max(0, settle)) - p.margin - fee))
 
     for ts, marks in timeline:
         if ts > cutoff:
@@ -206,9 +230,17 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
         value = equity()
         equity_peak = max(equity_peak, value)
         drawdown = max(drawdown, equity_peak - value)
-    return {"opened": opened, "closed": len(realized), "liquidations": sum(r[1] == "liquidation" for r in realized),
-            "trail": sum(r[1] == "trail" for r in realized), "cash_skips": rejected_cash,
-            "realized": round(sum(r[2] for r in realized), 2), "equity": round(equity(), 2),
+    by_day = {}
+    for _, ts, _, pnl in realized:
+        key = ts.strftime("%Y-%m-%d")
+        by_day[key] = by_day.get(key, 0.) + pnl
+    return {"opened": opened, "closed": len(realized), "liquidations": sum(r[2] == "liquidation" for r in realized),
+            "trail": sum(r[2] == "trail" for r in realized), "cash_skips": rejected_cash,
+            "short_candidates_filtered": filtered,
+            "long_realized": round(sum(r[3] for r in realized if r[0] == 1), 2),
+            "short_realized": round(sum(r[3] for r in realized if r[0] == -1), 2),
+            "realized_by_exit_day": {key: round(value, 2) for key, value in by_day.items()},
+            "realized": round(sum(r[3] for r in realized), 2), "equity": round(equity(), 2),
             "drawdown": round(drawdown, 2), "open_tickers": sorted(positions),
             "long_entries": sum(e[2] == 1 for e in entries),
             "short_entries": sum(e[2] == -1 for e in entries)}, set(entries)
@@ -311,6 +343,18 @@ def main():
                 scenario = f"{label}_{int(pct * 100)}"
                 scenarios[scenario] = variant
                 print(scenario, variant, flush=True)
+        for limit in (.5, .8):
+            for label, long_fraction in (("short_gate", None), ("long_order_short_gate", 1)):
+                variant, entries = replay(selected, timeline, config, long_fraction, None, args.cross,
+                                          args.as_of, short_gate=limit)
+                variant["entries_removed"] = len(baseline - entries)
+                variant["entries_added"] = len(entries - baseline)
+                scenario = f"{label}_top_{round(100 * (1 - limit))}"
+                scenarios[scenario] = variant
+                print(scenario, variant, flush=True)
+        competition["final_short"]["no_forecast"] = int(
+            selected.loc[selected.verdict.eq("SHORT"), "short_market_percentile"].isna().sum()
+        )
         results[scope] = {"competition": competition, "scenarios": scenarios}
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

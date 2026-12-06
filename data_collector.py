@@ -366,6 +366,18 @@ def _can_update_regime(ts, exchange, results, total):
     return False
 
 
+def _append_bithumb_auto_entry_inputs(ts, results):
+    fields = ("ticker", "listing_days", "long_net4", "short_net4", "max_lev",
+              "liq_risk", "regime", "verdict", "verdict_reason")
+    month = ts[:7].replace("-", "")
+    path = os.path.join(SCRIPT_DIR, f"bithumb_auto_entry_inputs_{month}.csv")
+    with open(path, "a", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        if stream.tell() == 0:
+            writer.writerow(("timestamp", *fields))
+        writer.writerows((ts, *(row.get(field) for field in fields)) for row in results)
+
+
 def collect_once(tickers):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     results = _score_all(tickers)
@@ -390,10 +402,12 @@ def collect_once(tickers):
     except Exception as e:
         print(f"⚠️ 레짐 판정 실패: {e}")
     # [2026-10-13] 24h 상승확률 + 판정 확률 필터(서버 score_updater와 동일). 구버전 서버면 건너뜀.
+    filtered = False
     try:
         apf = getattr(srv, "apply_prob_filter", None)
         if apf and results:
             apf(results)
+            filtered = True
     except Exception as e:
         print(f"⚠️ 상승확률 계산 실패: {e}")
     rows = [_row_from_result(ts, r) for r in results]
@@ -401,6 +415,11 @@ def collect_once(tickers):
     if rows:
         with open(out_path, "a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerows(rows)
+        if filtered:
+            try:
+                _append_bithumb_auto_entry_inputs(ts, results)
+            except OSError as e:
+                print(f"⚠️ 빗썸 자동진입 입력 로그 저장 실패: {e}")
     print(f"[{ts}] {len(rows)}개 티커 로그 저장 (레짐 {srv.current_market_regime}) → {out_path}")
     _track_signals(ts, results)
     return len(rows)
