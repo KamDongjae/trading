@@ -52,5 +52,41 @@
   "pnl": -27.04,
   "type": "강제청산",
   "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "BR",
+  "side": "long",
+  "entry_time": "2026-11-27 01:00:35",
+  "exit_time": "2026-12-05 09:20:44",
+  "pnl": -27.04,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "EIGEN",
+  "side": "long",
+  "entry_time": "2026-11-28 00:02:13",
+  "exit_time": "2026-12-05 09:20:45",
+  "pnl": -27.04,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "XMR",
+  "side": "long",
+  "entry_time": "2026-11-28 00:02:13",
+  "exit_time": "2026-12-05 09:21:01",
+  "pnl": -27.04,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "RVN",
+  "side": "long",
+  "entry_time": "2026-11-28 00:02:13",
+  "exit_time": "2026-12-05 09:27:09",
+  "pnl": -27.04,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
  }
 ]
