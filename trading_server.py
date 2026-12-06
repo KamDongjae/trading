@@ -1590,6 +1590,57 @@ def score_dwell_short_bonus(rsi_dwell_ob_h, bb_dwell_high_h):
     except Exception:
         return 0
 
+# [2026-12-06 전면 교체] 롱/숏 점수 = "4h 시장대비 기대수익(%) 예측값"에 비례하는 방향성 강도.
+# 기존 가산식(EMA 추세가점·RSI<20 감점·레짐별 대체판·캡·보너스 등)은 재료 지표 자체는 신호가 있는데
+# 조합 과정에서 신호가 망가져 있었다(4h IC: 빗썸 롱 +0.01, 바이낸스 롱-숏 +0.06 → "50점+ 역방향" 현상).
+# 빗썸 46종목 9/26~12/6, 바이낸스 368종목 11/23~12/6 을 5개 기간으로 나눠 4h 초과수익 IC 부호가
+# 전 기간 같은 지표만 남김(전부 평균회귀형). OI/펀딩/롱숏비/VolZ/EMA정배열은 기간마다 부호가 뒤집혀 제외.
+# 학습: 빗썸 앞 2/3 기간 릿지회귀. 검증(학습 미사용): 빗썸 뒤 1/3 4h IC 0.194(기존 0.093),
+#   바이낸스 전체 0.117(기존 0.060), 예측 구간별 4h 수익률·승률이 양쪽 모두 단조증가.
+# 점수 = 예측값/0.4%×100 (50점 = 기대 +0.2%, 각 방향 상위 10~17%). 롱>0이면 숏=0 — 한 방향에만 점수가 붙는다.
+# 재학습: 같은 방식으로 계수만 바꾸면 됨(analysis/check_reversion_score.py 로 구간표 확인).
+REVERSION_SCORE_SCALE = 0.4  # 이 예측 초과수익(%)이 100점
+_REVERSION_TERMS = (  # (지표, 하한, 상한, 학습평균, 계수 %/단위)
+    ('rsi', 24.3, 70.6, 47.09, 0.003415),
+    ('bb_percent', -15.3, 111.0, 44.23, -0.003159),
+    ('rsi_delta', -19.8, 20.9, -0.01, -0.009832),
+    ('gap_atr', -3.67, 3.06, -0.32, 0.019547),     # (가격/EMA20-1)% ÷ ATR%
+    ('ema60_gap', -7.72, 6.43, -1.01, -0.025759),  # (가격/EMA60-1)%
+    ('recent_pct', -15.58, 13.46, -2.19, -0.009067),  # 최근 3일 변화율%
+)
+_REVERSION_INTERCEPT = -0.060678
+
+
+def predict_reversion_return(rsi, bb_percent, rsi_delta, price, ema20, ema60, atr_pct, recent_pct):
+    """4h 시장대비 기대수익(%) 예측. 계산 불가(None/NaN/0나누기) 지표는 학습평균으로 둬서 영향 0."""
+    def ratio_pct(a, b):
+        try:
+            return (a / b - 1) * 100
+        except Exception:
+            return None
+    gap20 = ratio_pct(price, ema20)
+    try:
+        gap_atr = gap20 / atr_pct if gap20 is not None and atr_pct and atr_pct > 0 else None
+    except Exception:
+        gap_atr = None
+    x = {'rsi': rsi, 'bb_percent': bb_percent, 'rsi_delta': rsi_delta, 'gap_atr': gap_atr,
+         'ema60_gap': ratio_pct(price, ema60), 'recent_pct': recent_pct}
+    pred = _REVERSION_INTERCEPT
+    for k, lo, hi, mean, c in _REVERSION_TERMS:
+        try:
+            v = float(x[k])
+        except Exception:
+            v = mean
+        if not math.isfinite(v):
+            v = mean
+        pred += c * min(max(v, lo), hi)
+    return pred
+
+
+def _reversion_score(pred, sign):
+    return int(max(0, min(100, round(sign * pred / REVERSION_SCORE_SCALE * 100))))
+
+
 def calculate_long_score(rsi, bb_percent, cvd_diff, vol_window_sum, ls_ratio, oi_change_pct, chg_30m,
                           price_chg, extension_pct, vol_z=0.0, rsi_delta=0.0,
                           atr_pct=0.0, ema20=None, ema60=None, oi_notional_usd=None,
@@ -1597,105 +1648,10 @@ def calculate_long_score(rsi, bb_percent, cvd_diff, vol_window_sum, ls_ratio, oi
                           price=None, ema120=None, vol_24h_m=0, regime='normal', exchange='bithumb',
                           ema20_slope_pct=0.0, recent_pct_3d=0.0, price_cv_24h=0.0,
                           rsi_dwell_os_h=0.0, bb_dwell_low_h=0.0):
-    """
-    [2026-07-19 전면재조정] 실질 최대 79점(89점 만점 배점 중 EMA10+가격위치(RSI중심)40+
-    CVD8+VolZ8+모멘텀8+유동성5) 롱 점수. OI(oi_sc)는 일부러 뺐다 — 59시간 실측으로 OI
-    급증이 롱보다 오히려 하락과 상관관계가 있는 걸 확인해서(숏 점수엔 그대로 유지,
-    calculate_short_score 참고). 44,051행 검증으로 EMA/CVD/VolZ/모멘텀은 신호가 약하고
-    (|corr|<0.03) RSI가 압도적으로 강한 신호(corr -0.072, v3 어느 합성점수보다 강함)임을
-    확인해서 배점을 가격위치(RSI중심)로 집중시켰다(20→40, 나머지는 대폭 축소).
-    분모는 TOTAL_SCORE_WEIGHT(89)를 써서 /89×100 환산한다. 롱 점수 실질 상한은 자연히
-    ~89점(79/89)이 된다.
-    regime: detect_market_regime()이 매긴 현재 시장 상태('상승장'/'하락장'/'횡보장'/'고변동성'/'normal').
-    exchange: 'bithumb'/'upbit' — learned_component_weights는 거래소별로 따로 학습되므로
-    반드시 그 값이 계산된 원본 거래소를 넘겨야 한다(안 넘기면 기본값 'bithumb' 사용).
-    REGIME_WEIGHT_MULTIPLIERS(상식 기반)와 learned_component_weights(실측 신호 로그 기반 자동
-    학습, analyze_and_update_weights 참고)를 곱해서 각 세부항목에 적용한다.
-    """
-    raw = 0
-    mult = REGIME_WEIGHT_MULTIPLIERS.get(regime, REGIME_WEIGHT_MULTIPLIERS['normal'])
-    lw = learned_component_weights.get(exchange, learned_component_weights['bithumb'])['long']
-    try:
-        # 배수 2개(레짐 x 학습)가 곱해지면 최대 1.3*1.6=2.08배까지 커질 수 있어, 원래
-        # 배점 상한을 넘지 않게 min()으로 잘라준다(과도한 인플레이션 방지).
-        # [2026-07-19 재배점] EMA/CVD/VolZ/모멘텀은 실측 신호가 약해(|corr|<0.03) 배점을
-        # 축소(원래 함수의 배점 스케일에 비례배분: 20→10, 15→8, 15→8, 15→8). 가격위치는
-        # 함수 자체가 이미 40점 만점으로 재설계됨(score_price_position_long 참고).
-        # [2026-09-26 추가] 하락장은 가격위치 로직 자체를 교체(score_price_position_long_bear
-        # 주석 참고 — 기존 "과매도+반등" 철학이 하락장에서 상관계수 부호가 반대로 나왔음).
-        if regime == '하락장':
-            raw_pp = score_price_position_long_bear(rsi, bb_percent, rsi_delta, ls_ratio, extension_pct, funding_rate)
-        elif regime == '횡보장':
-            # [2026-10-07 추가] score_price_position_long_range 주석 참고 — 횡보장에서
-            # 과매도만으로는 신호가 약해 recent_pct_3d 확인조건을 추가한 전용판 사용.
-            raw_pp = score_price_position_long_range(rsi, bb_percent, rsi_delta, recent_pct_3d)
-        else:
-            raw_pp = score_price_position_long(rsi, bb_percent, rsi_delta)  # 조합보정 임계값은 이 원점수 기준
-        raw_cvd = score_cvd_trend(cvd_diff, vol_window_sum, 'long')
-        raw_volz = score_volz_v3(vol_z)
-        p_ema = min(score_ema_trend(price, ema20, ema60, ema120, 'long', ema20_slope_pct) * 0.5 * mult['ema'] * lw['ema'], 10)
-        p_pp = min(raw_pp * mult['pp'] * lw['pp'], 40)
-        p_cvd = min(raw_cvd * (8 / 15) * mult['cvd'] * lw['cvd'], 8)
-        p_volz = min(raw_volz * (8 / 15) * mult['volz'] * lw['volz'], 8)
-        p_m30 = min(score_chg30m_long(chg_30m) * (8 / 15) * mult['m30'] * lw['m30'], 8)
-        p_liq = min(score_liquidity_filter(atr_pct, vol_24h_m) * mult['liq'] * lw['liq'], 5)
-        penalty = score_extension_penalty(extension_pct, 'long')
-        combo = score_combo_adjustment('long', raw_pp, raw_cvd, oi_change_pct, raw_volz)
-        raw = p_ema + p_pp + p_cvd + p_volz + p_m30 + p_liq + penalty + combo
-        raw = max(raw, 0)
-    except Exception:
-        final = round(raw / TOTAL_SCORE_WEIGHT * 100)
-        return max(0, min(final, 100))
-    final = round(raw / TOTAL_SCORE_WEIGHT * 100)
-    # [2026-07-26 추가] 학습된 로지스틱 모델이 있으면 그걸 우선 쓴다 — _fit_logistic_numpy
-    # 주석 참고("가산식이 신호강도∝점수 원칙을 계속 어겨서" 도입). 컴포넌트 원점수를
-    # 그대로 입력 특징으로 쓰고(LONG_COMPONENTS와 같은 순서), 모델이 상호작용/과열 효과를
-    # 알아서 학습하므로 과열 상한 캡은 이 경로에서는 적용하지 않는다(이미 필요 없어짐).
-    # 학습 전(모델 없음)엔 기존 가산식+과열캡 그대로 유지 — 점진적 전환.
-    logi_model = logistic_score_models.get(exchange, {}).get('long') if USE_LOGISTIC_SCORE_MODEL else None
-    if logi_model:
-        logi_score = _logistic_predict_score(logi_model, [p_ema, p_pp, p_cvd, p_volz, p_m30, p_liq])
-        if logi_score is not None:
-            final = round(logi_score)
-    else:
-        # oi_sc는 롱 총점에서 뺀 것과 동일하게, 과열 캡 판정(몇 개 항목이 동시에 만점인지)에서도
-        # 제외한다 — 백테스트 때 검증한 조건과 정확히 똑같이 맞추기 위함(0을 넘겨서 항상 미달 처리).
-        final = score_overextension_penalty_cap(final, p_ema, p_pp, p_cvd, 0, p_m30, p_volz, p_liq)
-    final = max(0, min(final, 100))
-    # [2026-07-26 추가, 2026-09-25 비활성화] 조건식 매칭 보너스 — _condition_match_bonus /
-    # USE_CONDITION_MATCH_BONUS 주석 참고. 조건식 세트가 재검증되기 전엔 건너뛴다.
-    try:
-        if USE_CONDITION_MATCH_BONUS:
-            row_for_eval = {
-                "ticker": "", "rsi": rsi, "rsi_delta": rsi_delta, "vol_z": vol_z, "bb_percent": bb_percent,
-                "price": price, "price_usd": None, "chg_24h": None, "cvd": cvd_diff, "cvd_diff": cvd_diff,
-                "funding": funding_rate, "vol_24h_m": vol_24h_m, "atr_pct": atr_pct,
-                "oi_change_pct": oi_change_pct, "chg_30m": chg_30m, "ls_ratio": ls_ratio,
-                "ema20": ema20, "ema60": ema60, "recent_pct": extension_pct,
-                "long_score": final, "short_score": 0, "prepump_score": 0, "preshort_score": 0,
-            }
-            if _condition_match_bonus(row_for_eval):
-                final = round(final * 1.5)
-    except Exception:
-        pass
-    final = int(max(0, min(final, 100)))
-    # [2026-07-26 추가] 아이소토닉 보정 — "점수가 높을수록 실제 승률도 반드시 높다"를
-    # 구조적으로 보장하는 마지막 단계(pava_isotonic_calibration 참고). 학습 전엔 항등
-    # 변환이라 원점수 그대로 나간다.
-    if USE_SCORE_CALIBRATION:
-        try:
-            calib_table = score_calibration.get(exchange, score_calibration['bithumb'])['long']
-            final = int(round(calib_table[final]))
-        except Exception:
-            pass
-    # [2026-10-02 추가] 반전형 '최근 누적 변화' + price_cv 궤적보너스 — 각 함수 주석 참고.
-    # 학습가중치/로지스틱/등위보정 파이프라인 전부 거친 뒤 마지막에 얹어서 기존 체계는 안 건드림.
-    try:
-        final = (final + score_recent_reversal_bonus(recent_pct_3d) + score_cv_long_bonus(price_cv_24h)
-                 + score_dwell_long_bonus(rsi_dwell_os_h, bb_dwell_low_h))
-    except Exception:
-        pass
-    return max(0, min(final, 100))
+    """롱 방향성 강도 0~100(위 주석 참고). 시그니처는 호출부 호환용으로 유지 — 안 쓰는 인자 있음."""
+    pred = predict_reversion_return(rsi, bb_percent, rsi_delta, price, ema20, ema60, atr_pct, recent_pct_3d)
+    return _reversion_score(pred, 1)
+
 
 def calculate_short_score(rsi, bb_percent, cvd_diff, vol_window_sum, ls_ratio, oi_change_pct, chg_30m,
                            price_chg, extension_pct, vol_z=0.0, rsi_delta=0.0,
@@ -1704,96 +1660,9 @@ def calculate_short_score(rsi, bb_percent, cvd_diff, vol_window_sum, ls_ratio, o
                            price=None, ema120=None, vol_24h_m=0, regime='normal', exchange='bithumb',
                            ema20_slope_pct=0.0, price_cv_24h=0.0,
                            rsi_dwell_ob_h=0.0, bb_dwell_high_h=0.0, recent_pct=0.0):
-    """69점 만점 숏 점수([2026-07-21 재조정] — 89점 만점이던 걸 가격위치 위주로 재구성).
-    최종 /89×100 환산(롱과 분모 통일 유지, 실질 상한은 69/89≈77.5%).
-
-    [2026-07-21] 완전히 새로운 홀드아웃(7/20~7/23, 26,496건, 설계에 전혀 안 쓰인 기간)으로
-    재검증한 결과, EMA·CVD·OI·VolZ·모멘텀이 숏 방향에서 전부 역방향(+corr, 높을수록 오히려
-    상승)으로 나왔다 — "이미 다 떨어진 뒤에 뒤늦게 진입컷 넘는" 문제의 원인이 이거였다.
-    가격위치(RSI중심)와 추세소진페널티만 방향이 계속 맞았다(-corr 유지). 그래서 이번엔:
-      - OI는 숏 점수에서 완전히 제외(원래 15→10점이었던 걸 0으로) — 원신호 자체가 노이즈
-      - EMA/CVD/VolZ/모멘텀은 각 2~3점으로 사실상 타이브레이커 수준까지 축소
-      - 가격위치는 원점수(최대 40) × 1.375 = 최대 55점까지 확대해 압도적 비중으로
-      - 콤보 보정(OI증가 보너스/EMA충돌 페널티)은 재현 안 돼서 비활성화(score_combo_adjustment 참고)
-    regime: calculate_long_score와 동일한 시장상태별(REGIME_WEIGHT_MULTIPLIERS) +
-    실측 자동학습(learned_component_weights, exchange별로 따로 학습) 가중치를 적용한다."""
-    raw = 0
-    mult = REGIME_WEIGHT_MULTIPLIERS.get(regime, REGIME_WEIGHT_MULTIPLIERS['normal'])
-    lw = learned_component_weights.get(exchange, learned_component_weights['bithumb'])['short']
-    try:
-        # [2026-10-04 추가] 횡보장에서는 score_price_position_short_range_bear와 같은 이유로
-        # 전용 대체함수 사용(주석 참고 — 기존 로직이 횡보장에서 부호 반전됨을 확인).
-        if regime == '횡보장':
-            raw_pp = score_price_position_short_range(rsi, bb_percent, rsi_delta, recent_pct)
-        else:
-            raw_pp = score_price_position_short(rsi, bb_percent, rsi_delta)  # 조합보정 임계값은 이 원점수 기준
-        raw_cvd = score_cvd_trend(cvd_diff, vol_window_sum, 'short')
-        raw_ema_l = score_ema_trend(price, ema20, ema60, ema120, 'long', ema20_slope_pct)  # 콤보(현재 비활성) 참고용
-        p_ema = score_ema_trend(price, ema20, ema60, ema120, 'short', ema20_slope_pct)
-        if p_ema >= 20:
-            p_ema = 10
-        p_ema = min(p_ema * 0.15 * mult['ema'] * lw['ema'], 3)
-        p_pp = min(raw_pp * 1.375 * mult['pp'] * lw['pp'], 55)
-        p_cvd = min(raw_cvd * (2 / 15) * mult['cvd'] * lw['cvd'], 2)
-        p_oi = 0  # 2026-07-21: 홀드아웃 재검증에서 역방향 확인돼 제외(원래 최대 10점이었음)
-        p_volz = min(score_volz_v3(vol_z) * (2 / 15) * mult['volz'] * lw['volz'], 2)
-        p_m30 = min(score_chg30m_short(chg_30m) * (2 / 15) * mult['m30'] * lw['m30'], 2)
-        p_liq = min(score_liquidity_filter(atr_pct, vol_24h_m) * mult['liq'] * lw['liq'], 5)
-        penalty = score_extension_penalty(extension_pct, 'short')
-        combo = score_combo_adjustment('short', raw_pp, raw_cvd, oi_change_pct, None, ema_score_opposite=raw_ema_l)
-        raw = p_ema + p_pp + p_cvd + p_oi + p_volz + p_m30 + p_liq + penalty + combo
-        raw = max(raw, 0)
-    except Exception:
-        final = round(raw / TOTAL_SCORE_WEIGHT * 100)
-        return max(0, min(final, 100))
-    final = round(raw / TOTAL_SCORE_WEIGHT * 100)
-    # [2026-07-26 추가] 학습된 로지스틱 모델 우선 사용(calculate_long_score와 동일 이유).
-    # SHORT_COMPONENTS 순서(ema,pp,cvd,oi,volz,m30,liq)와 정확히 맞춰서 넣어야 한다.
-    logi_model = logistic_score_models.get(exchange, {}).get('short') if USE_LOGISTIC_SCORE_MODEL else None
-    if logi_model:
-        logi_score = _logistic_predict_score(logi_model, [p_ema, p_pp, p_cvd, p_oi, p_volz, p_m30, p_liq])
-        if logi_score is not None:
-            final = round(logi_score)
-    else:
-        final = score_overextension_penalty_cap(final, p_ema, p_pp, p_cvd, p_oi, p_m30, p_volz, p_liq,
-                                                 maxes_override=[3, 55, 2, 0, 2, 2, 5])
-    final = max(0, min(final, 100))
-    # [2026-07-26 추가, 2026-09-25 비활성화] 조건식 매칭 보너스 — _condition_match_bonus /
-    # USE_CONDITION_MATCH_BONUS 주석 참고. 조건식 세트가 재검증되기 전엔 건너뛴다.
-    try:
-        if USE_CONDITION_MATCH_BONUS:
-            row_for_eval = {
-                "ticker": "", "rsi": rsi, "rsi_delta": rsi_delta, "vol_z": vol_z, "bb_percent": bb_percent,
-                "price": price, "price_usd": None, "chg_24h": None, "cvd": cvd_diff, "cvd_diff": cvd_diff,
-                "funding": funding_rate, "vol_24h_m": vol_24h_m, "atr_pct": atr_pct,
-                "oi_change_pct": oi_change_pct, "chg_30m": chg_30m, "ls_ratio": ls_ratio,
-                "ema20": ema20, "ema60": ema60, "recent_pct": extension_pct,
-                "long_score": 0, "short_score": final, "prepump_score": 0, "preshort_score": 0,
-            }
-            if _condition_match_bonus(row_for_eval):
-                final = round(final * 1.5)
-    except Exception:
-        pass
-    final = int(max(0, min(final, 100)))
-    # [2026-07-26 추가] 아이소토닉 보정(calculate_long_score와 동일한 이유/방식)
-    if USE_SCORE_CALIBRATION:
-        try:
-            calib_table = score_calibration.get(exchange, score_calibration['bithumb'])['short']
-            final = int(round(calib_table[final]))
-        except Exception:
-            pass
-    # [2026-10-02 추가] price_cv 궤적보너스 — score_cv_short_bonus 주석 참고.
-    try:
-        final = final + score_cv_short_bonus(price_cv_24h) + score_dwell_short_bonus(rsi_dwell_ob_h, bb_dwell_high_h)
-    except Exception:
-        pass
-    # [2026-10-11 추가] 3일 급등 후 평균회귀 보너스 — score_runup_short_bonus 주석 참고.
-    try:
-        if USE_RUNUP_SHORT_BONUS and regime != '횡보장':
-            final = final + score_runup_short_bonus(recent_pct)
-    except Exception:
-        pass
-    return max(0, min(final, 100))
+    """숏 방향성 강도 0~100 — 롱과 같은 예측값의 음수 쪽."""
+    pred = predict_reversion_return(rsi, bb_percent, rsi_delta, price, ema20, ema60, atr_pct, recent_pct)
+    return _reversion_score(pred, -1)
 
 
 # ============================================================
@@ -3900,7 +3769,10 @@ LONG_EMA_DIST_MIN = -1.0
 LONG_EMA_DIST_MAX = 2.0
 LONG_RSI_MIN = 35.0
 LONG_RSI_MAX = 60.0
-LONG_EXTRA_FILTER = os.getenv("LONG_EXTRA_FILTER", "1") == "1"
+# [2026-12-06 수동, 사용자 요청] 1→0: 반등추세 확인(EMA20 기울기+·이격 -1~2%·RSI 35~60 상승·BTC 4h·7일·돌파/거래량) 필터가
+# 새 평균회귀 롱점수와 정면 충돌(바이낸스 13일 재현 0건). 끄면 확정봉 반등까지: 250건 4h +0.72%/승률65% (원화모델 관문 미반영).
+# 되돌리기: "1" 또는 backups\20261206_reversion_score\trading_server.py
+LONG_EXTRA_FILTER = os.getenv("LONG_EXTRA_FILTER", "0") == "1"
 LONG_AUTO_LEV_CAP = True
 _long_meta_cache = {}
 _long_track = {}
