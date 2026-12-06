@@ -12,6 +12,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
+from auto_entry_loss_review import collect_auto_entry_losses
 from strategy_rules import DEFAULT_RULE, FEATURES, RULE_PATH, normalize_rule, read_rule, rule_source
 
 ROOT = Path(__file__).resolve().parent
@@ -31,7 +32,9 @@ LOSS_INSTRUCTION = (
     "건수 10%↓(2건 이상), 3배 손익 90% 이상 유지, 전·후반기 모두 +, 최대낙폭 5% 넘게 악화 금지, 청산율 +0.5%p 이내, "
     "거래 180건 이상. filter_candidates는 근사라서 그대로 믿지 말고 손익 감소와 표본 수를 같이 보세요. "
     "근거가 약하면 현재 식을 그대로 내세요. "
-    "진입식으로 못 거르는 위험은 손절·레버리지·금액·재진입 차단 같은 운영 대책으로 제안하세요."
+    "진입식으로 못 거르는 위험은 손절·레버리지·금액·재진입 차단 같은 운영 대책으로 제안하세요. "
+    "개선 범위에는 점수 계산·필터·자동진입·청산·진단 기록의 소스 코드 수정도 포함됩니다. "
+    "코드 개선안은 대상 모듈, 변경 동작, 검증 방법과 채택 기준을 명시하세요."
 )
 # 손실 대책 진입식 자동 적용 기준(loss_gate)
 GATE_LOSS_CUT = 0.10     # 5배 -30% 손실 건수 10% 이상 감소(최소 2건)
@@ -315,7 +318,11 @@ def review(root, result, strategy_path, pending_path):
         return
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
-            or "loss_analysis" not in proposal):
+            or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()):
+        breach_path = root / "results" / "auto_entry_loss_breaches.json"
+        prior_breaches = read_json(breach_path) if breach_path.exists() else []
+        loss_evidence, breaches = collect_auto_entry_losses(root, datetime.now(KST), prior_breaches)
+        write_json(breach_path, breaches)
         proposal = ask("claude",
                        "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
@@ -327,12 +334,15 @@ def review(root, result, strategy_path, pending_path):
                        f"entry_rule에는 현재 규칙 {active_rule!r} 또는 근거가 있는 새 Python 진입식을 제출하세요. "
                        f"변수는 {', '.join(FEATURES)}입니다. 각 비교식을 괄호로 감싸고 & 또는 |로 결합하세요. "
                        "함수 호출과 산술식은 사용할 수 없습니다. "
-                       + LOSS_INSTRUCTION,
-                       result, {"analysis": "string", "proposal": "string", "loss_analysis": "string",
-                                "cut": "number", "entry_rule": "string"})
+                       + LOSS_INSTRUCTION
+                       + " auto_entry_losses에서 진입 회차와 무관한 계좌 실현·미실현 및 과거 손실 관측도 "
+                         "검토하고 백테스트와 계좌 근거를 구분하세요.",
+                       {"result": result, "auto_entry_losses": loss_evidence},
+                       {"analysis": "string", "proposal": "string", "loss_analysis": "string",
+                        "cut": "number", "entry_rule": "string"})
         if proposal["cut"] not in candidates:
             raise ValueError("Claude proposed a cut outside the simulation candidates")
-        proposal = {"date": date, "run_id": run_id, **proposal}
+        proposal = {"date": date, "run_id": run_id, **proposal, "auto_entry_losses": loss_evidence}
         try:
             proposal["entry_rule"] = normalize_rule(proposal["entry_rule"])
         except ValueError as error:
@@ -348,7 +358,7 @@ def review(root, result, strategy_path, pending_path):
         write_json(proposal_path, proposal)
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
-            or "loss_review" not in reply):
+            or "loss_review" not in reply or not reply.get("includes_account_losses")):
         reply = ask("codex",
                     "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
@@ -361,13 +371,14 @@ def review(root, result, strategy_path, pending_path):
                     "특징·대책)를 result.loss_cases 수치로 검증해 동의/반박하고, 과최적화 위험과 "
                     "추가 대책(진입식 외 손절·레버리지·금액·재진입 차단 등 운영 대책 포함)을 적으세요. "
                     "rule_trial의 gate·baseline_loss·candidate_loss를 보고 손실 대책 진입식 승인 여부를 판단하세요. "
-                    "Claude 식이 기준은 통과했어도 과최적화가 의심되면 현재 식을 반환해 거부할 수 있습니다.",
+                    "Claude 식이 기준은 통과했어도 과최적화가 의심되면 현재 식을 반환해 거부할 수 있습니다. "
+                    "claude.auto_entry_losses도 대조하고 코드 개선안의 동작·회귀 위험·검증 방법을 검토하세요.",
                     {"result": result, "claude": proposal},
                     {"assessment": "string", "improvements": "string", "loss_review": "string",
                      "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
             raise ValueError("Codex selected a cut outside the simulation candidates")
-        reply = {"date": date, "run_id": run_id, **reply}
+        reply = {"date": date, "run_id": run_id, **reply, "includes_account_losses": True}
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
@@ -377,7 +388,9 @@ def review(root, result, strategy_path, pending_path):
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
                 "그 외에는 현재 entry_rule을 반환하세요. "
                 "loss_plan에는 5배 기준 손실 30% 넘는 케이스에 대해 양측이 합의한 특징과 대책, "
-                "다음 회차에 시험할 진입식 후보나 확인할 지표를 짧게 정리하세요.",
+                "다음 회차에 시험할 진입식 후보나 확인할 지표를 짧게 정리하세요. "
+                "운영 계좌 손실 근거와 합의된 코드 수정 범위, 대상 모듈, 검증 기준을 적으세요. "
+                "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요.",
                 {"result": result, "claude": proposal, "gpt": reply},
                 {"cut": "number", "rationale": "string", "loss_plan": "string", "entry_rule": "string"})
     if final["cut"] not in candidates:
