@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import difflib
 import json
 import math
 import os
@@ -19,6 +20,9 @@ ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 3
+CODE_TARGETS = frozenset(("trading_server.py", "trading_client.py", "sizing_rule.py", "loss_cases.py"))
+CODE_LINE_LIMIT = 1000  # [2026-12-07 사용자 요청] 바뀐 줄 1000줄 이내
+CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
 # [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
 LOSS_INSTRUCTION = (
     "result.loss_cases는 활성 cut 거래를 자동진입 레버리지 5배로 환산했을 때 손실 30%를 넘는 케이스 분석입니다"
@@ -91,7 +95,7 @@ def maintain_discussion_archive(root, now):
             record = read_json(latest)
             if record.get("run_id", "")[:10] >= cutoff:
                 archive_discussion(discussion, stage, record)
-    for stage in ("claude_to_gpt", "gpt_to_claude", "claude_final"):
+    for stage in ("claude_to_gpt", "gpt_to_claude", "claude_final", "code_change"):
         for path in (discussion / "archive").glob(f"????-??-??T????-{stage}.json"):
             if path.name[:10] < cutoff:
                 path.unlink(missing_ok=True)
@@ -126,7 +130,7 @@ def executable(name):
     return command
 
 
-def ask(name, instruction, payload, fields):
+def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
     instruction = (
         f"이 검토는 한국시간 기준 {INTERVAL_HOURS}시간마다 진행됩니다. "
         + instruction
@@ -141,9 +145,12 @@ def ask(name, instruction, payload, fields):
     )
     with tempfile.TemporaryDirectory() as scratch:
         if name == "claude":
-            command = [executable(name), "-p", "--tools", "", "--strict-mcp-config",
+            command = [executable(name), "-p", "--tools", "Read,Edit" if edit_directory else "",
+                       "--strict-mcp-config",
                        "--no-session-persistence",
                        "--output-format", "json", "--json-schema", json.dumps(schema)]
+            if edit_directory:
+                command += ["--permission-mode", "acceptEdits", "--setting-sources", ""]
         else:
             schema_path = Path(scratch, "schema.json")
             output_path = Path(scratch, "answer.json")
@@ -156,7 +163,7 @@ def ask(name, instruction, payload, fields):
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             process = subprocess.run(
                 command, input=prompt, stdout=stdout, stderr=stderr,
-                encoding="utf-8", cwd=scratch, timeout=240,
+                encoding="utf-8", cwd=edit_directory or scratch, timeout=timeout,
             )
         stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
@@ -195,7 +202,26 @@ def git(directory, *arguments, input_text=None):
     return response.stdout.strip()
 
 
+def git_bytes(directory, *arguments, input_bytes=None):
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    response = subprocess.run(["git", "-C", str(directory), *arguments], input=input_bytes,
+                              capture_output=True, env=environment, timeout=90)
+    if response.returncode:
+        raise RuntimeError(f"git {arguments[0]} failed: "
+                           f"{response.stderr.decode('utf-8', 'replace').strip()[-1500:]}")
+    return response.stdout
+
+
 def publish_strategy(root, strategy):
+    rule = strategy.get("entry_rule", DEFAULT_RULE)
+    config = {key: value for key, value in strategy.items() if key != "git_commit"}
+    config["entry_rule"] = rule
+    content = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    return publish_files(root, {STRATEGY_FILE: content, RULE_PATH: rule_source(rule)},
+                         f"Update simulation strategy to {strategy['cut']} ({strategy['source_run']})")
+
+
+def publish_files(root, files, message, expected=None):
     repository = root / "results" / ".strategy-git"
     if not (repository / "HEAD").exists():
         repository.mkdir(parents=True, exist_ok=True)
@@ -203,12 +229,22 @@ def publish_strategy(root, strategy):
     remote = git(root, "remote", "get-url", "--push", "origin")
     git(repository, "fetch", "--depth", "1", "--no-tags", remote, PUBLISH_REF)
     base = git(repository, "rev-parse", "FETCH_HEAD")
-    rule = strategy.get("entry_rule", DEFAULT_RULE)
-    config = {key: value for key, value in strategy.items() if key != "git_commit"}
-    config["entry_rule"] = rule
-    content = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     git(repository, "read-tree", base)
-    for path, data in ((STRATEGY_FILE, content), (RULE_PATH, rule_source(rule))):
+    for path, data in files.items():
+        if expected is not None:
+            # [2026-12-07] 줄바꿈(CRLF/LF) 차이는 무시하고 내용만 비교, 새 blob은 원격 파일과 같은 줄바꿈으로
+            remote_raw = git_bytes(repository, "cat-file", "blob", f"{base}:{path}")
+            remote_text = remote_raw.decode("utf-8-sig").replace("\r\n", "\n")
+            if remote_text != expected.lstrip("\ufeff").replace("\r\n", "\n"):
+                raise ValueError(f"Remote file changed before publishing: {path}")
+            body = data.lstrip("\ufeff").replace("\r\n", "\n")
+            if b"\r\n" in remote_raw:
+                body = body.replace("\n", "\r\n")
+            prefix = b"\xef\xbb\xbf" if remote_raw.startswith(b"\xef\xbb\xbf") else b""
+            blob = git_bytes(repository, "hash-object", "-w", "--stdin",
+                             input_bytes=prefix + body.encode("utf-8")).decode().strip()
+            git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            continue
         blob = git(repository, "hash-object", "-w", "--stdin", input_text=data)
         git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
     tree = git(repository, "write-tree")
@@ -219,10 +255,50 @@ def publish_strategy(root, strategy):
     commit = git(
         repository, "-c", f"user.name={author}", "-c", f"user.email={email}",
         "commit-tree", tree, "-p", base, "-m",
-        f"Update simulation strategy to {strategy['cut']} ({strategy['source_run']})",
+        message,
     )
     git(repository, "push", remote, f"{commit}:{PUBLISH_REF}")
     return commit
+
+
+def apply_code_change(root, run_id, target, plan):
+    if target not in CODE_TARGETS:
+        raise ValueError("Code target is outside the approved file list")
+    path = root / target
+    if path.is_symlink() or path.resolve().parent != root.resolve():
+        raise ValueError("Invalid source path")
+    before = path.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory(dir=root / "results") as temporary:
+        work = Path(temporary)
+        candidate = work / target
+        candidate.write_text(before, encoding="utf-8")
+        ask("claude", "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. "
+            "명령 실행 없이 Read와 Edit만 사용하세요.",
+            {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
+            {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
+        if candidate.is_symlink() or set(work.iterdir()) != {candidate}:
+            raise ValueError("Claude changed an unexpected file")
+        after = candidate.read_text(encoding="utf-8")
+    diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                    fromfile=target, tofile=target, lineterm=""))
+    changed_lines = sum(line.startswith(("+", "-")) for line in diff[2:])
+    if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
+        raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
+    compile(after.lstrip("\ufeff"), target, "exec")
+    verdict = ask("codex", "합의안과 실제 diff를 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
+                  "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
+                  "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요.",
+                  {"file": target, "plan": plan, "diff": "\n".join(diff)},
+                  {"decision": "string", "reason": "string"})
+    if verdict["decision"] != "APPROVE":
+        raise ValueError(f"GPT rejected the patch: {verdict['reason']}")
+    if path.read_text(encoding="utf-8") != before:
+        raise ValueError("Local source changed during review")
+    commit = publish_files(root, {target: after}, f"Apply reviewed code change ({run_id})", expected=before)
+    if path.read_text(encoding="utf-8") != before:
+        raise ValueError(f"Published {commit}, but local source changed during publication")
+    write_text(path, after)
+    return {"file": target, "commit": commit, "changed_lines": changed_lines, "gpt_review": verdict["reason"]}
 
 
 def apply_pending(root, strategy_path, pending_path):
@@ -390,9 +466,17 @@ def review(root, result, strategy_path, pending_path):
                 "loss_plan에는 5배 기준 손실 30% 넘는 케이스에 대해 양측이 합의한 특징과 대책, "
                 "다음 회차에 시험할 진입식 후보나 확인할 지표를 짧게 정리하세요. "
                 "운영 계좌 손실 근거와 합의된 코드 수정 범위, 대상 모듈, 검증 기준을 적으세요. "
-                "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요.",
+                "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요. "
+                "code_change에는 Claude와 GPT가 둘 다 동의한 코드 수정만 구현 지시서로 적으세요"
+                "(대상 파일, 바꿀 함수·상수, 바뀔 동작, 되돌리는 법). 이 지시서는 곧바로 Claude가 구현하고 "
+                "git에 올립니다. code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
+                "한 회차에 파일 하나, 바뀌는 줄 " + str(CODE_LINE_LIMIT) + "줄 이내만 가능합니다. "
+                "실거래 주문(live_trader·binance_executor), 이 검토 시스템, 데이터 파일은 대상이 아닙니다. "
+                "양측이 모두 동의한 코드 수정이 없거나 근거가 약하면 code_change와 code_target 모두 정확히 '없음'이라고 쓰세요.",
                 {"result": result, "claude": proposal, "gpt": reply},
-                {"cut": "number", "rationale": "string", "loss_plan": "string", "entry_rule": "string"})
+                {"cut": "number", "rationale": "string", "loss_plan": "string", "code_change": "string",
+                 "code_target": "string",
+                 "entry_rule": "string"})
     if final["cut"] not in candidates:
         raise ValueError("Claude selected a cut outside the simulation candidates")
     final["entry_rule"] = normalize_rule(final["entry_rule"])
@@ -404,7 +488,7 @@ def review(root, result, strategy_path, pending_path):
     rule = final["entry_rule"] if rule_agreed else active_rule
     strategy = {"source_date": date, "source_run": run_id, "server_profile": profile,
                 "cut": cut, "entry_rule": rule, "rationale": final["rationale"],
-                "loss_plan": final["loss_plan"]}
+                "loss_plan": final["loss_plan"], "code_change": final["code_change"]}
     if (cut, rule) != (final["cut"], final["entry_rule"]):
         strategy["rationale"] = "요청된 변경 일부가 합의 또는 시험 조건을 충족하지 못했습니다. " + strategy["rationale"]
     if (cut, rule) != (active_cut, active_rule):
@@ -415,6 +499,20 @@ def review(root, result, strategy_path, pending_path):
                 and previous.get("git_commit")):
             strategy["git_commit"] = previous["git_commit"]
         write_json(strategy_path, strategy)
+    # [2026-12-07 사용자 요청] 합의된 코드 개선: 임시 폴더 사본만 Claude가 편집 → 검사 → GPT diff 승인
+    # → 게시 직전 로컬·원격 원본 재확인 → git 푸시 → 그 뒤에 운영 파일 교체 (apply_code_change)
+    target = final["code_target"].strip()
+    if target != "없음" and final["code_change"].strip() != "없음":
+        outcome = {"run_id": run_id, "file": target, "plan": final["code_change"]}
+        try:
+            outcome.update(status="pushed", **apply_code_change(root, run_id, target, final["code_change"]))
+        except Exception as error:
+            outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
+            print(f"Code change not applied: {outcome['error']}", file=sys.stderr, flush=True)
+        else:
+            print(f"Code change published: {target} {outcome.get('commit')}", flush=True)
+        write_json(discussion / "code_change.json", outcome)
+        archive_discussion(discussion, "code_change", outcome)
 
 
 def run(root, now, simulate_only):
@@ -535,6 +633,7 @@ def export_summary(root, now):
             "claude_loss_analysis": _clip(proposal.get("loss_analysis")),
             "gpt_loss_review": _clip(reply.get("loss_review")),
             "loss_plan": _clip(strategy.get("loss_plan")),
+            "code_change": _clip(strategy.get("code_change")),
         }
     decision_rows = [decisions[key] for key in sorted(decisions)][-SUMMARY_DAYS * 24 // INTERVAL_HOURS:]
     write_json(out / "runs.json", run_rows)
