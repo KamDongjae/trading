@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -310,6 +311,38 @@ def stress_short_gate(events, timeline, config, cross, cutoff, baseline):
     return tests
 
 
+def evaluate_condition_gates(events, timeline, config, cross, cutoff, rules, baseline):
+    accepted = {}
+    for side in ("LONG", "SHORT"):
+        gate = pd.Series(True, index=events.index)
+        for exchange, directions in rules["markets"].items():
+            candidates = [rule for rule in directions.get(side.lower(), ()) if not rule.get("example")]
+            if not candidates:
+                continue
+            chosen = candidates[0]["rule"]
+            scope = events.exchange.eq(exchange) & events.verdict.eq(side)
+            for clause in chosen.split(" && "):
+                match = re.fullmatch(r"([a-z0-9_]+) (>=|<|>) (-?\d+(?:\.\d+)?)", clause)
+                if match is None:
+                    raise ValueError(f"Unsupported condition: {clause}")
+                name, operator, value = match.groups()
+                name = "chg_30m_pct" if name == "chg_30m" else name
+                values = events[name]
+                valid = values.notna()
+                if name in ("ls_ratio", "oi_change_pct"):
+                    valid &= values.ne(0)
+                gate &= ~scope | (valid & getattr(values, {">=": "ge", ">": "gt", "<": "lt"}[operator])(float(value)))
+        accepted[side] = gate
+    output = {}
+    for key, gate in (("long", accepted["LONG"]), ("short", accepted["SHORT"]),
+                      ("combined", accepted["LONG"] & accepted["SHORT"])):
+        stats, _ = replay(events[gate], timeline, config, None, None, cross, cutoff)
+        stats["candidates_removed"] = int((~gate).sum())
+        stats["realized_delta"] = round(stats["realized"] - baseline["realized"], 2)
+        output[key] = stats
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=pd.Timestamp, default=pd.Timestamp("2026-11-27"))
@@ -318,10 +351,15 @@ def main():
     parser.add_argument("--cross", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--stress", action="store_true")
+    parser.add_argument("--condition-rules", type=Path,
+                        help="Also test the development-selected rules as additional verdict gates")
     parser.add_argument("--shadow", action="store_true",
                         help="Replay Binance using the scores actually recorded by the Collector")
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    rules = json.loads(args.condition_rules.read_text(encoding="utf-8")) if args.condition_rules else None
+    if rules and args.start < pd.Timestamp(rules["holdout_entry_from"]):
+        parser.error("Condition-gate replay must start in the rule holdout period.")
     if config.get("amt_mode") != "rule":
         parser.error("Replay currently supports the recorded rule sizing mode.")
     forecast = []
@@ -420,6 +458,11 @@ def main():
             selected.loc[selected.verdict.eq("SHORT"), "short_market_percentile"].isna().sum()
         )
         results[scope] = {"competition": competition, "scenarios": scenarios}
+        if rules:
+            results[scope]["condition_gates"] = evaluate_condition_gates(
+                selected, timeline, config, args.cross, args.as_of, rules, stats
+            )
+            print(scope, "condition gates", results[scope]["condition_gates"], flush=True)
         if args.stress:
             stress = stress_short_gate(selected, timeline, config, args.cross, args.as_of, stats)
             results[scope]["stress"] = stress
