@@ -34,6 +34,8 @@ import os
 import re
 import sys
 import csv
+import hashlib
+import json
 import math
 import time
 import threading
@@ -504,6 +506,50 @@ def _append_binance_score_diagnostics(ts, results, before_filter, diagnostics):
         writer.writerows(rows)
 
 
+def _append_binance_short_filter_shadow(ts, results):
+    model_path = os.path.join(SCRIPT_DIR, "results", "binance_collector_weights.json")
+    if not os.path.exists(model_path):
+        return
+    import pandas as pd
+    from collector_score_features import FEATURES, FEATURE_TRANSFORM, make_features
+
+    with open(model_path, "rb") as stream:
+        model_data = stream.read()
+    model = json.loads(model_data)
+    trained = model["training"]["last_realized_exit_kst"]
+    if trained >= ts or model["feature_transform"] != FEATURE_TRANSFORM:
+        raise ValueError("숏 필터 비교 모델의 학습 종료 시각 또는 변환식 불일치")
+    weights = [float(model["weights"][key]) for key in FEATURES]
+    intercept = float(model["intercept"])
+    if not all(math.isfinite(value) for value in (*weights, intercept)):
+        raise ValueError("숏 필터 비교 모델의 가중치 오류")
+    direct = ("atr_pct", "vol_z", "rsi", "rsi_delta", "bb_percent", "ls_ratio",
+              "oi_change_pct", "funding", "price_usd", "ema20", "ema60")
+    frame = pd.DataFrame.from_records(
+        ({**{key: row.get(key) for key in direct}, "cvd_1h": row.get("cvd_diff"),
+          "chg_30m_pct": row.get("chg_30m")} for row in results)
+    ).apply(pd.to_numeric, errors="coerce")
+    frame["timestamp"] = ts
+    frame["ema_gap"] = 100 * (frame.price_usd / frame.ema20 - 1)
+    frame["trend"] = 100 * (frame.ema20 / frame.ema60 - 1)
+    estimate = make_features(frame).to_numpy() @ weights + intercept
+    percentiles = pd.Series(-estimate).rank(pct=True)
+    model_id = hashlib.sha256(model_data).hexdigest()[:12]
+    month = ts[:7].replace("-", "")
+    path = os.path.join(SCRIPT_DIR, f"binance_short_filter_shadow_{month}.csv")
+    with open(path, "a", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        if stream.tell() == 0:
+            writer.writerow(("timestamp", "ticker", "verdict", "model_id", "trained_through",
+                             "predicted_4h_relative_pct", "short_percentile",
+                             "short_pass_top50", "short_pass_top20"))
+        for row, prediction, percentile in zip(results, estimate, percentiles):
+            verdict = row.get("verdict", "")
+            writer.writerow((ts, row["ticker"], verdict, model_id, trained, round(prediction, 6),
+                             round(percentile, 6), int(verdict == "SHORT" and percentile > .5),
+                             int(verdict == "SHORT" and percentile > .8)))
+
+
 BINANCE_MODEL_JOBS = False   # 바이낸스 1시간봉 이어받기 + 바이낸스 전용 모델 재학습(아래 _maybe_background_jobs)
 # [2026-11-25 사용자 요청] 바이낸스 V3 모델(서버 BINANCE_PROB_PROFILE='binance_v3'): 1시간봉 이어받기(20시간마다) + V3 재학습(1주마다)
 BINANCE_V3_MODEL_JOBS = True
@@ -567,6 +613,10 @@ def collect_binance_once():
             _append_binance_score_diagnostics(ts, results, before_filter, diagnostics)
         except Exception as e:
             print(f"⚠️ 바이낸스 점수 진단 로그 저장 실패: {e}")
+        try:
+            _append_binance_short_filter_shadow(ts, results)
+        except Exception as e:
+            print(f"⚠️ 바이낸스 숏 필터 비교 로그 저장 실패: {e}")
     path = os.path.join(SCRIPT_DIR, f"market_data_log_binance_{datetime.now():%Y%m}.csv")
     new = not os.path.exists(path)
     try:

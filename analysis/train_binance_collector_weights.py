@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
@@ -9,21 +10,11 @@ from sklearn.linear_model import Ridge
 
 from binance_score_walkforward import ROOT, load_data
 
-FEATURES = (
-    "atr_pct", "vol_z", "flow", "rsi", "rsi_delta", "bb_percent", "ls_ratio",
-    "oi_change_pct", "funding", "chg_30m_pct", "ema_gap", "trend", "oi_price", "vol_price",
-)
+sys.path.insert(0, str(ROOT))
+from collector_score_features import FEATURES, FEATURE_TRANSFORM, make_features
+
 COST = 0.30
 ALPHA = 500
-
-
-def make_features(data):
-    indicators = data.assign(
-        flow=np.sign(data.cvd_1h) * np.log1p(data.cvd_1h.abs()),
-        oi_price=data.oi_change_pct * data.chg_30m_pct,
-        vol_price=data.vol_z * data.chg_30m_pct,
-    )
-    return indicators.groupby("timestamp")[list(FEATURES)].rank(pct=True).fillna(.5) - .5
 
 
 def fit(features, realized):
@@ -106,7 +97,7 @@ def main():
     summary = {
         "source": "Binance Data Collector monthly live CSVs, 1h indicators, first snapshot each hour",
         "target": "4h return minus same-snapshot median, clipped to ±10 percentage points",
-        "feature_transform": "within-snapshot percentile minus 0.5; missing is 0",
+        "feature_transform": FEATURE_TRANSFORM,
         "round_trip_cost_pct": COST,
         "ridge_alpha": ALPHA,
         "training": {"rows": len(training), "snapshots": training.timestamp.nunique(),

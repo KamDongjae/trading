@@ -116,7 +116,8 @@ class Position:
         return self.side * self.notional * (price / self.fill - 1)
 
 
-def replay(events, timeline, config, long_fraction, short_fraction, cross, cutoff, short_gate=None):
+def replay(events, timeline, config, long_fraction, short_fraction, cross, cutoff, short_gate=None,
+           weak_short_scale=0., slippage=SLIP):
     leverage = int(config["lev"])
     initial = float(config["start_seed"])
     cash = initial
@@ -125,11 +126,13 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
     equity_peak, drawdown = initial, 0.0
     opened = rejected_cash = 0
     entries = []
+    liquidated = []
     if short_gate is not None:
         # Missing forecasts preserve the existing verdict; they are counted separately.
         block = events.verdict.eq("SHORT") & events.short_market_percentile.le(short_gate)
         filtered = int(block.sum())
-        events = events.loc[~block]
+        if weak_short_scale == 0:
+            events = events.loc[~block]
     else:
         filtered = 0
     events_by_clock = dict(tuple(events.groupby("fill_time")))
@@ -143,8 +146,9 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
         if reason == "liquidation":
             price = p.price if cross else p.fill * (1 - p.side * .9 / p.leverage)
             blocked[ticker, p.side] = ts + pd.Timedelta(hours=168)
+            liquidated.append({"ticker": ticker, "fill_time": str(p.opened), "closed": str(ts)})
         else:
-            price = p.price * (1 - p.side * SLIP)
+            price = p.price * (1 - p.side * slippage)
         pnl = p.pnl(price)
         if not cross:
             pnl = max(-p.margin, pnl)
@@ -211,6 +215,10 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
                                     int(strong), leverage, cash=cash)
                 if strong and config.get("strong_x2"):
                     amount *= 2
+                if short_gate is not None and weak_short_scale > 0 and side == -1 and (
+                    row.short_market_percentile <= short_gate
+                ):
+                    amount = round(amount * weak_short_scale, 2)
                 fees = amount * leverage * FEE
                 if amount < 1 or (not config.get("force") and (
                     cash < amount + fees or (cross and cash - amount - fees <
@@ -224,7 +232,7 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
                 due = ts + pd.Timedelta(hours=hours) if hours > 0 else pd.Timestamp.max
                 cash -= amount + fees
                 positions[row.ticker] = Position(row.ticker, side, amount, leverage,
-                    row.fill_price * (1 + side * SLIP), row.fill_price, due, ts)
+                    row.fill_price * (1 + side * slippage), row.fill_price, due, ts)
                 opened += 1
                 entries.append((row.exchange, row.ticker, side, ts))
         value = equity()
@@ -237,6 +245,7 @@ def replay(events, timeline, config, long_fraction, short_fraction, cross, cutof
     return {"opened": opened, "closed": len(realized), "liquidations": sum(r[2] == "liquidation" for r in realized),
             "trail": sum(r[2] == "trail" for r in realized), "cash_skips": rejected_cash,
             "short_candidates_filtered": filtered,
+            "liquidated_entries": liquidated,
             "long_realized": round(sum(r[3] for r in realized if r[0] == 1), 2),
             "short_realized": round(sum(r[3] for r in realized if r[0] == -1), 2),
             "realized_by_exit_day": {key: round(value, 2) for key, value in by_day.items()},
@@ -268,6 +277,32 @@ def fill_bithumb_inputs(events):
             events.loc[idx, "listing_days"] = (daily[row.ticker] < row.timestamp.normalize()).sum()
 
 
+def stress_short_gate(events, timeline, config, cross, cutoff, baseline):
+    def compare(sample, settings, slippage=SLIP):
+        current, _ = replay(sample, timeline, settings, None, None, cross, cutoff, slippage=slippage)
+        gated, _ = replay(sample, timeline, settings, None, None, cross, cutoff,
+                         short_gate=.8, slippage=slippage)
+        return {"current": current, "top20": gated}
+
+    tests = {
+        "higher_slippage_1pct_per_side": compare(events, config, .01),
+        "leverage_4x": compare(events, {**config, "lev": 4}),
+    }
+    excluded = {(r["ticker"], pd.Timestamp(r["fill_time"])) for r in baseline["liquidated_entries"]}
+    if excluded:
+        keep = [(ticker, time) not in excluded for ticker, time in
+                events[["ticker", "fill_time"]].itertuples(index=False, name=None)]
+        tests["without_baseline_liquidation_entries"] = compare(events.loc[keep], config)
+    for limit in (.70, .75, .85):
+        label = f"top_{round(100 * (1 - limit))}"
+        stats, _ = replay(events, timeline, config, None, None, cross, cutoff, short_gate=limit)
+        tests[label] = {"current": baseline, label: stats}
+    scaled, _ = replay(events, timeline, config, None, None, cross, cutoff,
+                       short_gate=.8, weak_short_scale=.5)
+    tests["half_size_below_top20"] = {"current": baseline, "half_size": scaled}
+    return tests
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=pd.Timestamp, default=pd.Timestamp("2026-11-27"))
@@ -275,18 +310,40 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "claude_view/auto_entry.json")
     parser.add_argument("--cross", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--stress", action="store_true")
+    parser.add_argument("--shadow", action="store_true",
+                        help="Replay Binance using the scores actually recorded by the Collector")
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
     if config.get("amt_mode") != "rule":
         parser.error("Replay currently supports the recorded rule sizing mode.")
     forecast = []
-    for exchange in EXCHANGES:
+    if args.shadow:
+        files = sorted(ROOT.glob("binance_short_filter_shadow_??????.csv"))
+        if not files:
+            parser.error("No live shadow logs are available yet.")
+        shadow = pd.concat([pd.read_csv(p, usecols=["timestamp", "ticker", "short_percentile",
+                                                   "predicted_4h_relative_pct"]) for p in files])
+        shadow.timestamp = pd.to_datetime(shadow.timestamp)
+        shadow = shadow[shadow.timestamp.between(args.start, args.as_of)].drop_duplicates(
+            ["timestamp", "ticker"], keep="last"
+        )
+        if shadow.empty:
+            parser.error("No live shadow records in the requested time range.")
+        args.start = max(args.start, shadow.timestamp.min())
+    for exchange in (("binance",) if args.shadow else EXCHANGES):
         market = read_market(exchange, args.as_of)
         forecast.append(train_and_predict(market, args.start, args.as_of, exchange))
         if exchange == "binance":
             quotes = market[["timestamp", "ticker", "price"]].copy()
             regimes = market[["timestamp", "regime"]].drop_duplicates("timestamp")
     events = pd.concat(forecast, ignore_index=True).sort_values("timestamp")
+    if args.shadow:
+        events = (events.drop(columns=["prediction", "short_market_percentile"])
+                  .merge(shadow.rename(columns={"short_percentile": "short_market_percentile",
+                                                "predicted_4h_relative_pct": "prediction"}),
+                         on=["timestamp", "ticker"], how="left")
+                  .sort_values("timestamp"))
     events = pd.merge_asof(events, regimes.rename(columns={"regime": "binance_regime"}), on="timestamp",
                            direction="backward", tolerance=pd.Timedelta(minutes=15))
     fill_bithumb_inputs(events)
@@ -313,7 +370,7 @@ def main():
     timeline = [(ts, list(rows[["ticker", "price"]].itertuples(index=False, name=None)))
                 for ts, rows in quotes.groupby("timestamp", sort=True)]
     results = {}
-    for scope in ("reconstructed", "bithumb_proxy"):
+    for scope in (("reconstructed",) if args.shadow else ("reconstructed", "bithumb_proxy")):
         bithumb = events.exchange.eq("bithumb")
         if scope == "reconstructed":
             selected = events[events.age_ok & (~bithumb | events.exact_bithumb.gt(0))].copy()
@@ -356,10 +413,16 @@ def main():
             selected.loc[selected.verdict.eq("SHORT"), "short_market_percentile"].isna().sum()
         )
         results[scope] = {"competition": competition, "scenarios": scenarios}
+        if args.stress:
+            stress = stress_short_gate(selected, timeline, config, args.cross, args.as_of, stats)
+            results[scope]["stress"] = stress
+            for test, variants in stress.items():
+                print(scope, test, {label: (v["realized"], v["drawdown"], v["liquidations"])
+                                    for label, v in variants.items()}, flush=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps({"start_kst": str(args.start), "as_of_kst": str(args.as_of),
-                                          "cross": args.cross, "results": results},
+                                          "cross": args.cross, "shadow": args.shadow, "results": results},
                                          ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
