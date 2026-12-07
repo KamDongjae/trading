@@ -62,3 +62,4 @@ signal_outcomes_verdict_binance_backfill_20261207A.csv: 총 78건 (공백 중 �
   121/300
   141/300
   161/300
+  181/300
