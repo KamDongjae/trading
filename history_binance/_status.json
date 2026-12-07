@@ -1,9 +1,10 @@
 {
  "started": "2026-12-08 00:17:05",
  "total": 522,
- "done": 10,
+ "done": 522,
  "fail": [],
- "rows_1h": 210,
- "rows_funding": 51,
- "updated": "2026-12-08 00:17:13"
+ "rows_1h": 10962,
+ "rows_funding": 2910,
+ "updated": "2026-12-08 00:25:36",
+ "finished": "2026-12-08 00:25:36"
 }
