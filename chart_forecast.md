@@ -53,6 +53,24 @@ python chart_forecast.py --live                                   # 실시간 �
 3. 홀드아웃 1개만 보면 과적합 위험이 있음. 여유가 되면 월별 walk-forward로 바꿀 것. `binance_backtest2.walk_forward` 참고.
 4. 실시간 운영: 서버(`trading_server.py`)에 붙일지는 사용자 확인 후에 결정. 그 파일은 저장하는 즉시 라이브에 반영됨.
 
+## trading_client 예측 탭 (2026-12-07 추가)
+- 탭 순서는 코인 / 순위 / 포지션 / 상황 / **예측**. 버튼은 `btn_view_forecast`, 화면 전환 값은 `switch_view('forecast')`.
+- 코드 위치는 `trading_client.py`의 `# ── [2026-12-07 수동, 사용자 요청] 예측 탭` 블록. 메서드는 `_build_forecast_panel`, `_cf_tick`, `_cf_run`, `_cf_poll`, `_cf_auto_enter`.
+- 매시 1분이 지나면 한 번 실행됨(`_cf_tick`가 60초마다 확인). 백그라운드 스레드에서 `chart_forecast.predict_live()`를 호출함. "지금 예측" 버튼으로 수동 실행도 가능.
+- 표에는 코인별 예상 클래스, 4개 클래스 확률, 상승확률이 나옴. 급등≥`CF_ENTRY_P` 이면 초록, 급락≥`CF_ENTRY_P` 이면 빨강.
+- **예측 자동진입 ON/OFF**:
+  - 기존 자동진입 버튼과 별개로 동작함. 상태는 `auto_cfg['cf_on']`에 저장됨(기존 자동진입 설정 파일).
+  - 진입 조건: 직전 예측에 없던 급등(롱)/급락(숏) 신호. 확률 높은 순으로 시간당 최대 `CF_MAX_PER_HOUR=3`개.
+  - 켠 직후와 클라이언트 재시작 직후 첫 예측은 기준만 잡고 진입하지 않음.
+  - 주문은 `send_command('auto_open', ..., exchange='binance')`로 서버의 **모의 잔고 `srv_open`**에 들어감. 실주문인 `live_trader`는 `signal_outcomes` CSV를 읽기 때문에 이 주문과 연결 안 됨.
+  - 금액과 배율은 기존 자동진입 설정값 `usd`와 `lev`를 씀. 배율은 `AUTO_ENTRY_LEV_MAX`가 상한.
+  - 보유 중인 코인과 강제청산 차단(`_liq_block_until`)된 코인은 건너뜀.
+  - 보유시간은 모델의 `H`(4h)로 `_auto_pos`에 기록되고, 기존 자동정리 로직이 그 시간이 지나면 정리함. 이걸 위해 `_auto_wait`에 `hold_h` 인자를 추가함.
+- `CF_ENTRY_P = 0.5`는 임시값(코드에 `shortcut:` 주석 있음). 홀드아웃의 급등/급락 정밀도를 보고 조정할 것.
+- 모델 파일(`models/chart_forecast.pkl`)이 없으면 탭에 "예측 실패: ..."만 표시되고, 다른 기능에는 영향 없음.
+- 수정 전 백업: `backups/20261207/trading_client_before_forecast_tab.py`.
+- 확인 못 한 것: 실제 GUI 화면(폰 레이아웃 포함). 서버가 거래대금 상위 100 중 자기 유니버스 밖 코인 가격을 갖고 있는지(없으면 `srv_open` 진입이 실패하고 로그만 남음).
+
 ## 주의
 - `history_binance/` 폴더는 Claude Code 도구로 직접 열람이 막혀 있음(권한). python 스크립트로만 읽힘.
 - 예측 결과를 실주문에 연결하려면 반드시 사용자 확인을 먼저 받을 것.
