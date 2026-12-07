@@ -88,5 +88,14 @@
   "pnl": -27.04,
   "type": "강제청산",
   "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "FF",
+  "side": "long",
+  "entry_time": "2026-12-07 00:07:21",
+  "exit_time": "2026-12-07 22:11:16",
+  "pnl": -45.06,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
  }
 ]
