@@ -1337,7 +1337,9 @@ class TradingClient:
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
     # shortcut: 고정 임계값, 모델 재학습하면 chart_forecast_train_log.txt 의 분위수 보고 다시 맞출 것
-    CF_LONG_P = 0.2
+    # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
+    # 롱≥0.2는 2구간 마이너스(-0.99%, -2.09%) → 롱 자동진입 끔(1.01 = 안 뜸). 표의 초록 표시도 같이 꺼짐.
+    CF_LONG_P = 1.01
     CF_SHORT_P = 0.35
     CF_MAX_PER_HOUR = 3
 
@@ -1354,21 +1356,32 @@ class TradingClient:
         self._cf_info.pack(side="left", fill="x", expand=True, padx=4)
         body = tk.Frame(self.forecast_panel)
         body.pack(fill="both", expand=True)
-        self.cf_text = tk.Text(body, wrap="none", font=("Consolas", self.FONT_SMALL), relief="flat", padx=6, pady=4)
-        sb = ttk.Scrollbar(body, orient="vertical", command=self.cf_text.yview)
-        self.cf_text.configure(yscrollcommand=sb.set)
+        # 기록 보기와 같은 Treeview: 클릭하면 줄 선택, 더블클릭하면 아래 티커 칸에 코인 입력
+        self._cf_cols = ('coin', '예상', '급락', '하강', '상승', '급등', '상승확률')
+        self.cf_tree = ttk.Treeview(body, columns=self._cf_cols, show="headings", selectmode="browse")
+        for c in self._cf_cols:
+            self.cf_tree.heading(c, text='코인' if c == 'coin' else c)
+            self.cf_tree.column(c, width=70, anchor="center")
+        self.cf_tree.column('coin', width=110, anchor="w")
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.cf_tree.yview)
+        self.cf_tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
-        self.cf_text.pack(side="left", fill="both", expand=True)
-        self.cf_text.tag_configure("long", foreground="#2fa84f", font=("Consolas", self.FONT_SMALL, "bold"))
-        self.cf_text.tag_configure("short", foreground="#e04040", font=("Consolas", self.FONT_SMALL, "bold"))
-        self.cf_text.tag_configure("dim", foreground="#888888")
-        self.cf_text.configure(state="disabled")
+        self.cf_tree.pack(side="left", fill="both", expand=True)
+        self.cf_tree.tag_configure("long", foreground="#2fa84f")
+        self.cf_tree.tag_configure("short", foreground="#e04040")
+        self.cf_tree.bind("<Double-1>", self._cf_dblclick)
         self._cf_hour = None
         self._cf_busy = False
         self._cf_result = None
         self._cf_prev = None   # 직전 예측의 {(코인, 방향)}; None이면 다음 예측은 기준만 잡고 진입 안 함
         self._highlight_cf_auto()
         self.root.after(5000, self._cf_tick)
+
+    def _cf_dblclick(self, event):
+        iid = self.cf_tree.identify_row(event.y)
+        if iid:
+            self.ticker_entry.delete(0, tk.END)
+            self.ticker_entry.insert(0, self.cf_tree.set(iid, 'coin'))
 
     def _highlight_cf_auto(self):
         on = self.auto_cfg.get('cf_on')
@@ -1421,16 +1434,12 @@ class TradingClient:
                 sig[r['coin']] = ('long', r['급등'])
             elif r['급락'] >= ps:
                 sig[r['coin']] = ('short', r['급락'])
-        t = self.cf_text
-        t.configure(state="normal")
-        t.delete("1.0", tk.END)
-        t.insert(tk.END, f"{'코인':<10}{'예상':<5}{'급락':>6}{'하강':>6}{'상승':>6}{'급등':>6}{'상승확률':>8}\n", "dim")
+        t = self.cf_tree
+        t.delete(*t.get_children())
         for r in rows:
             s = sig.get(r['coin'])
-            line = (f"{r['coin']:<11}{r['예상']:<5}{r['급락']:>7.2f}{r['하강']:>7.2f}{r['상승']:>7.2f}"
-                    f"{r['급등']:>7.2f}{r['상승확률']:>9.2f}\n")
-            t.insert(tk.END, line, s[0] if s else ())
-        t.configure(state="disabled")
+            t.insert("", "end", values=[r['coin'], r['예상']] + [f"{r[c]:.2f}" for c in self._cf_cols[2:]],
+                     tags=(s[0],) if s else ())
         n_l = sum(1 for v in sig.values() if v[0] == 'long')
         self._cfg(self._cf_info, fg="#555555",
                   text=f"기준봉 {ts:%m-%d %H:%M} · 다음 {h}h · 급등≥{pl:g} {n_l} / 급락≥{ps:g} {len(sig) - n_l}")

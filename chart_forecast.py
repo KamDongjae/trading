@@ -163,7 +163,11 @@ def fetch_live(top=100):
     import requests
     s = requests.Session()
     t24 = s.get("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=10).json()
-    syms = sorted((x for x in t24 if x['symbol'].endswith('USDT')), key=lambda x: -float(x['quoteVolume']))
+    # 코인 무기한만. MRVL·TSLA·XAU 같은 TradFi(주식·원자재, contractType TRADIFI_PERPETUAL)는 거래 안 되니 제외
+    info = s.get("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=15).json()['symbols']
+    ok = {x['symbol'] for x in info if x['status'] == 'TRADING' and x['contractType'] == 'PERPETUAL'
+          and x.get('underlyingType') == 'COIN' and x['quoteAsset'] == 'USDT'}
+    syms = sorted((x for x in t24 if x['symbol'] in ok), key=lambda x: -float(x['quoteVolume']))
     syms = [x['symbol'] for x in syms[:top]]
     if 'BTCUSDT' not in syms:
         syms.append('BTCUSDT')
