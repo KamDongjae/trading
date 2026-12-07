@@ -71,3 +71,8 @@ signal_outcomes_verdict_binance_backfill_20261207A.csv: 총 78건 (공백 중 �
 [binance] 데이터 확보 300/300종목
   [binance] 2026-12-07 02:47:14 (1/33) 300개
   [binance] 2026-12-07 04:28:00 (13/33) 300개
+  [binance] 2026-12-07 05:28:03 (25/33) 300개
+[binance] 정확도(공백 직전 2h, 4800행): 가격오차 중앙값 0.115% · 95% 0.496% · 판정 일치 100.0% · 실제 판정 0행 중 재현 0행
+market_data_log_binance_20261207_20261207_backfill.csv: 17시점 5100행
+signal_outcomes_verdict_binance_backfill_20261207B.csv: 총 78건 (공백 중 재계산 신규 0건)
+끝 2026-12-07 11:22:28
