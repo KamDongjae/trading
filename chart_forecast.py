@@ -134,7 +134,8 @@ def fetch_live(top=100):
     return frames
 
 
-def live():
+def predict_live():
+    """(기준봉 시각, H, 상승확률 순 DataFrame[coin, 급락, 하강, 상승, 급등, 상승확률, 예상]). trading_client 예측 탭도 사용."""
     with open(MODEL_PATH, 'rb') as fp:
         M = pickle.load(fp)
     frames = fetch_live()
@@ -144,9 +145,14 @@ def live():
     R.insert(0, 'coin', X['ticker'].values)
     R['상승확률'] = R['상승'] + R['급등']
     R['예상'] = [LABELS[i] for i in P.argmax(1)]
-    print(f"기준봉 {X['ts'].max():%Y-%m-%d %H:%M} KST, 다음 {M['H']}h 예측")
+    return X['ts'].max(), M['H'], R.sort_values('상승확률', ascending=False).reset_index(drop=True)
+
+
+def live():
+    ts, h, R = predict_live()
+    print(f"기준봉 {ts:%Y-%m-%d %H:%M} KST, 다음 {h}h 예측")
     with pd.option_context('display.max_rows', 200, 'display.width', 200, 'display.float_format', '{:.2f}'.format):
-        print(R.sort_values('상승확률', ascending=False).to_string(index=False))
+        print(R.to_string(index=False))
 
 
 if __name__ == '__main__':

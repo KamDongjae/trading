@@ -799,8 +799,14 @@ class TradingClient:
         self.btn_view_status = tk.Label(view_bar, text="상황", font=("Arial", self.FONT_SMALL, "bold"),
                                         bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2",
                                         padx=10, pady=3)
-        self.btn_view_status.pack(side="left", padx=(3, 0), fill="x", expand=True)
+        self.btn_view_status.pack(side="left", padx=3, fill="x", expand=True)
         self.btn_view_status.bind("<ButtonRelease-1>", lambda e: self.switch_view('status'))
+        # [2026-12-07 수동, 사용자 요청] 예측 탭 — chart_forecast.py 1h봉 다음 4h 방향 예측 + 예측 자동진입
+        self.btn_view_forecast = tk.Label(view_bar, text="예측", font=("Arial", self.FONT_SMALL, "bold"),
+                                          bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2",
+                                          padx=10, pady=3)
+        self.btn_view_forecast.pack(side="left", padx=(3, 0), fill="x", expand=True)
+        self.btn_view_forecast.bind("<ButtonRelease-1>", lambda e: self.switch_view('forecast'))
 
         # 거래소 토글 — 코인탭 전용(빗썸/업비트). 여기서 고른 거래소가 코인 목록/차트/
         # 롱숏진입 명령에 그대로 쓰인다(self.current_exchange).
@@ -909,6 +915,7 @@ class TradingClient:
         self.card_widgets = {}
         self._build_rank_panel()
         self._build_status_panel()  # [2026-11-26] 상황 탭
+        self._build_forecast_panel()  # [2026-12-07] 예측 탭
         self._latest_rows = {}  # [2026-10-05 추가] 정보 모달용 — 티커별 최신 row dict 캐시
         # [2026-10-12 추가] 롱/숏 진입 테두리(초록/빨강)가 켜진 시작 시각. 키=(거래소, 티커),
         # 값={'dir','since','seen'}. 신호가 꺼지면 지우고, 다시 켜지면 그 시각부터 다시 센다.
@@ -1168,6 +1175,8 @@ class TradingClient:
         self.rank_panel.pack_forget()
         if hasattr(self, 'status_panel'):
             self.status_panel.pack_forget()  # [2026-11-26] 상황 탭
+        if hasattr(self, 'forecast_panel'):
+            self.forecast_panel.pack_forget()  # [2026-12-07] 예측 탭
         if mode == 'coins':
             self._hide_pos_panel()
             self.pos_sort_bar.pack_forget()
@@ -1191,6 +1200,13 @@ class TradingClient:
             self.exchange_bar.pack_forget()
             self.status_panel.pack(fill="both", expand=True, padx=4, pady=2)
             self._render_status_panel(force=True)
+        elif mode == 'forecast':  # [2026-12-07] 예측 탭
+            self._hide_pos_panel()
+            self.pos_sort_bar.pack_forget()
+            self.tree_container.pack_forget()
+            self.sortbar.pack_forget()
+            self.exchange_bar.pack_forget()
+            self.forecast_panel.pack(fill="both", expand=True, padx=4, pady=2)
         else:
             self.tree_container.pack_forget()
             self.sortbar.pack_forget()
@@ -1313,6 +1329,137 @@ class TradingClient:
                 self._cfg(b, bg="#1a7abf", fg="white")
             else:
                 self._cfg(b, bg="#eeeeee", fg="black")
+
+    # ── [2026-12-07 수동, 사용자 요청] 예측 탭 ─────────────────────────
+    # chart_forecast.py(1h봉 차트모양 + 지표 → 다음 H시간 급락/하강/상승/급등) 로 매시 1분 이후 한 번,
+    # 바이낸스 거래대금 상위 100 코인을 백그라운드에서 예측. '예측 자동진입' ON이면 급등(롱)/급락(숏) 확률이
+    # CF_ENTRY_P 이상으로 새로 뜬 코인을 바이낸스 모의 자동진입(금액·배율은 자동진입 설정값, H시간 뒤 자동정리).
+    # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
+    CF_ENTRY_P = 0.5       # shortcut: 홀드아웃 결과 전 임시값, chart_forecast.md 정확도 확인 후 조정
+    CF_MAX_PER_HOUR = 3
+
+    def _build_forecast_panel(self):
+        self.forecast_panel = tk.Frame(self.root)
+        top = tk.Frame(self.forecast_panel)
+        top.pack(side="top", fill="x")
+        self.btn_cf_auto = tk.Button(top, font=("Arial", self.FONT_SMALL, "bold"), fg="white", padx=8, pady=2,
+                                     command=self._toggle_cf_auto)
+        self.btn_cf_auto.pack(side="left", padx=4, pady=2)
+        tk.Button(top, text="지금 예측", font=("Arial", self.FONT_SMALL), padx=6, pady=2,
+                  command=self._cf_run).pack(side="left", padx=2)
+        self._cf_info = tk.Label(top, text="", anchor="w", font=("Arial", self.FONT_SMALL), fg="#555555")
+        self._cf_info.pack(side="left", fill="x", expand=True, padx=4)
+        body = tk.Frame(self.forecast_panel)
+        body.pack(fill="both", expand=True)
+        self.cf_text = tk.Text(body, wrap="none", font=("Consolas", self.FONT_SMALL), relief="flat", padx=6, pady=4)
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.cf_text.yview)
+        self.cf_text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.cf_text.pack(side="left", fill="both", expand=True)
+        self.cf_text.tag_configure("long", foreground="#2fa84f", font=("Consolas", self.FONT_SMALL, "bold"))
+        self.cf_text.tag_configure("short", foreground="#e04040", font=("Consolas", self.FONT_SMALL, "bold"))
+        self.cf_text.tag_configure("dim", foreground="#888888")
+        self.cf_text.configure(state="disabled")
+        self._cf_hour = None
+        self._cf_busy = False
+        self._cf_result = None
+        self._cf_prev = None   # 직전 예측의 {(코인, 방향)}; None이면 다음 예측은 기준만 잡고 진입 안 함
+        self._highlight_cf_auto()
+        self.root.after(5000, self._cf_tick)
+
+    def _highlight_cf_auto(self):
+        on = self.auto_cfg.get('cf_on')
+        self._cfg(self.btn_cf_auto, text=f"예측 자동진입 {'ON' if on else 'OFF'}", bg="#2fa84f" if on else "#555555")
+
+    def _toggle_cf_auto(self):
+        self.auto_cfg['cf_on'] = not self.auto_cfg.get('cf_on')
+        self._save_auto_entry()
+        self._cf_prev = None
+        self._highlight_cf_auto()
+
+    def _cf_tick(self):
+        try:
+            now = datetime.now()
+            if now.minute >= 1 and now.strftime('%Y%m%d%H') != self._cf_hour:
+                self._cf_run()
+        finally:
+            self.root.after(60000, self._cf_tick)
+
+    def _cf_run(self):
+        if self._cf_busy:
+            return
+        self._cf_busy = True
+        self._cf_hour = datetime.now().strftime('%Y%m%d%H')   # 실패해도 같은 시각엔 재시도 안 함("지금 예측"으로 수동 재시도)
+        self._cfg(self._cf_info, text="예측 계산 중…", fg="#555555")
+
+        def work():
+            try:
+                import chart_forecast
+                self._cf_result = chart_forecast.predict_live()
+            except Exception as e:
+                self._cf_result = e
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(1000, self._cf_poll)
+
+    def _cf_poll(self):
+        if self._cf_result is None:
+            self.root.after(1000, self._cf_poll)
+            return
+        res, self._cf_result, self._cf_busy = self._cf_result, None, False
+        if isinstance(res, Exception):
+            self._cfg(self._cf_info, text=f"예측 실패: {res}", fg="#e04040")
+            return
+        ts, h, R = res
+        p = self.CF_ENTRY_P
+        rows = R.to_dict('records')
+        sig = {}
+        for r in rows:
+            if r['급등'] >= p:
+                sig[r['coin']] = ('long', r['급등'])
+            elif r['급락'] >= p:
+                sig[r['coin']] = ('short', r['급락'])
+        t = self.cf_text
+        t.configure(state="normal")
+        t.delete("1.0", tk.END)
+        t.insert(tk.END, f"{'코인':<10}{'예상':<5}{'급락':>6}{'하강':>6}{'상승':>6}{'급등':>6}{'상승확률':>8}\n", "dim")
+        for r in rows:
+            s = sig.get(r['coin'])
+            line = (f"{r['coin']:<11}{r['예상']:<5}{r['급락']:>7.2f}{r['하강']:>7.2f}{r['상승']:>7.2f}"
+                    f"{r['급등']:>7.2f}{r['상승확률']:>9.2f}\n")
+            t.insert(tk.END, line, s[0] if s else ())
+        t.configure(state="disabled")
+        n_l = sum(1 for v in sig.values() if v[0] == 'long')
+        self._cfg(self._cf_info, fg="#555555",
+                  text=f"기준봉 {ts:%m-%d %H:%M} · 다음 {h}h · 급등≥{p:g} {n_l} / 급락≥{p:g} {len(sig) - n_l}")
+        prev, self._cf_prev = self._cf_prev, {(c, v[0]) for c, v in sig.items()}
+        if not self.auto_cfg.get('cf_on') or prev is None:
+            return
+        new = sorted(((c, v) for c, v in sig.items() if (c, v[0]) not in prev), key=lambda x: -x[1][1])
+        self._cf_auto_enter(new[:self.CF_MAX_PER_HOUR], h)
+
+    def _cf_auto_enter(self, new, hold_h):
+        c = self.auto_cfg
+        usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), int(c.get('lev', AUTO_ENTRY_LEVERAGE))
+        if AUTO_ENTRY_LEV_MAX and lev > AUTO_ENTRY_LEV_MAX:
+            lev = AUTO_ENTRY_LEV_MAX
+        held = {p['ticker'] for p in (self._account[2] if self._account else [])}
+        for t, (ptype, prob) in new:
+            if t in held:
+                self._auto_log('binance', t, ptype, "skip", "예측: 포지션 보유 중")
+                continue
+            if self._liq_block_until(t, ptype):
+                self._auto_log('binance', t, ptype, "skip", f"예측: 강제청산 후 {AUTO_LIQ_BLOCK_H:g}h 차단")
+                continue
+            try:
+                cmd_id = send_command('auto_open', t, usd, lev, ptype, exchange='binance')
+            except Exception as e:
+                self._auto_log('binance', t, ptype, "fail", f"예측: 명령 전송 실패: {e}")
+                continue
+            self._auto_opening.add(cmd_id)
+            self._auto_log('binance', t, ptype, 'submitted', f'예측 {prob:.2f} 명령 ID {cmd_id}', usd, lev, 'open')
+            held.add(t)
+            self._cfg(self.auto_entry_status, text=f"예측 {t} {ptype.upper()} 진입 요청…", fg="#c9a800")
+            self._auto_wait(cmd_id, 'binance', t, ptype, tries=16, usd=usd, lev=lev, action='open', hold_h=hold_h)
 
     # ── [2026-11-26 수동, 사용자 요청] 상황 탭 ─────────────────────────
     # 빗썸·업비트·바이낸스 스냅샷을 모두 읽어서, 지금 롱/숏 판정이 떠 있는 코인(→ 자동진입 가능 여부)과
@@ -3808,7 +3955,7 @@ class TradingClient:
                 h = min(h, AUTO_ENTRY_BINANCE_LONG_HOLD_H)
         return h
 
-    def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open'):
+    def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open', hold_h=None):
         res = find_result(cmd_id)
         if res:
             self._auto_opening.discard(cmd_id)
@@ -3818,7 +3965,7 @@ class TradingClient:
             if ok:
                 self._auto_pos[t] = {'t': time.time(), 'side': ptype, 'ex': ex,
                                      'request_t': int(cmd_id.split('_', 1)[0]) / 1000,
-                                     'hold_h': self._auto_hold_for(ex, ptype)}
+                                     'hold_h': self._auto_hold_for(ex, ptype) if hold_h is None else hold_h}
                 self._save_auto_pos()
             self._cfg(self.auto_entry_status,
                       text=f"{time.strftime('%H:%M')} {t} {ptype.upper()} {'진입' if ok else '실패'}",
@@ -3829,7 +3976,7 @@ class TradingClient:
             self._auto_log(ex, t, ptype, "fail", "서버 응답 없음", usd, lev, action)
             self._cfg(self.auto_entry_status, text=f"{t} 응답 없음(서버 확인)", fg="#e04040")
             return
-        self.root.after(500, lambda: self._auto_wait(cmd_id, ex, t, ptype, tries - 1, usd, lev, action))
+        self.root.after(500, lambda: self._auto_wait(cmd_id, ex, t, ptype, tries - 1, usd, lev, action, hold_h))
 
     # [2026-11-23] 재진입 가드 — 판정 기억·강제청산 기록 저장/조회
     def _load_auto_seen(self):
