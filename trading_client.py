@@ -1342,6 +1342,8 @@ class TradingClient:
     CF_LONG_P = 1.01
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_MAX_PER_HOUR = 3
+    # 손절 시뮬(reports/chart_forecast_stop_log.txt): 숏 상위 0.5% + 가격 20% 손절이 4구간 모두 플러스(평균 +1.23%), 5~10%는 흔들려 손해
+    CF_STOP_PCT = 20
 
     def _build_forecast_panel(self):
         self.forecast_panel = tk.Frame(self.root)
@@ -1471,7 +1473,7 @@ class TradingClient:
             self._auto_log('binance', t, ptype, 'submitted', f'예측 {prob:.2f} 명령 ID {cmd_id}', usd, lev, 'open')
             held.add(t)
             self._cfg(self.auto_entry_status, text=f"예측 {t} {ptype.upper()} 진입 요청…", fg="#c9a800")
-            self._auto_wait(cmd_id, 'binance', t, ptype, tries=16, usd=usd, lev=lev, action='open', hold_h=hold_h)
+            self._auto_wait(cmd_id, 'binance', t, ptype, tries=16, usd=usd, lev=lev, action='open', hold_h=hold_h, stop=self.CF_STOP_PCT)
 
     # ── [2026-11-26 수동, 사용자 요청] 상황 탭 ─────────────────────────
     # 빗썸·업비트·바이낸스 스냅샷을 모두 읽어서, 지금 롱/숏 판정이 떠 있는 코인(→ 자동진입 가능 여부)과
@@ -3967,7 +3969,7 @@ class TradingClient:
                 h = min(h, AUTO_ENTRY_BINANCE_LONG_HOLD_H)
         return h
 
-    def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open', hold_h=None):
+    def _auto_wait(self, cmd_id, ex, t, ptype, tries, usd=0, lev=0, action='open', hold_h=None, stop=0):
         res = find_result(cmd_id)
         if res:
             self._auto_opening.discard(cmd_id)
@@ -3978,6 +3980,8 @@ class TradingClient:
                 self._auto_pos[t] = {'t': time.time(), 'side': ptype, 'ex': ex,
                                      'request_t': int(cmd_id.split('_', 1)[0]) / 1000,
                                      'hold_h': self._auto_hold_for(ex, ptype) if hold_h is None else hold_h}
+                if stop:
+                    self._auto_pos[t]['stop'] = stop   # 가격 기준 손절 %(예측 자동진입만)
                 self._save_auto_pos()
             self._cfg(self.auto_entry_status,
                       text=f"{time.strftime('%H:%M')} {t} {ptype.upper()} {'진입' if ok else '실패'}",
@@ -3988,7 +3992,7 @@ class TradingClient:
             self._auto_log(ex, t, ptype, "fail", "서버 응답 없음", usd, lev, action)
             self._cfg(self.auto_entry_status, text=f"{t} 응답 없음(서버 확인)", fg="#e04040")
             return
-        self.root.after(500, lambda: self._auto_wait(cmd_id, ex, t, ptype, tries - 1, usd, lev, action, hold_h))
+        self.root.after(500, lambda: self._auto_wait(cmd_id, ex, t, ptype, tries - 1, usd, lev, action, hold_h, stop))
 
     # [2026-11-23] 재진입 가드 — 판정 기억·강제청산 기록 저장/조회
     def _load_auto_seen(self):
@@ -4160,6 +4164,13 @@ class TradingClient:
                     if best >= AUTO_TRAIL_ACT_PCT and gain <= best - AUTO_TRAIL_GIVE_PCT:
                         trail_hit = True
                         info['close_reason'] = f"수익유지(최대 {best:.1f}% → {gain:.1f}%)"
+            stop = float(info.get('stop', 0) or 0)
+            if not trail_hit and stop > 0 and p and p.get('entry_price', 0) > 0 and p.get('current_price', 0) > 0:
+                ep, cp = p['entry_price'], p['current_price']
+                gain = ((ep - cp) / ep if p.get('position_type') == 'short' else (cp - ep) / ep) * 100
+                if gain <= -stop:
+                    trail_hit = True
+                    info['close_reason'] = f"손절({gain:.1f}%)"
             if not trail_hit and (h <= 0 or now - info.get('t', now) < h * 3600):
                 continue
             try:
@@ -4170,7 +4181,7 @@ class TradingClient:
                 self._auto_log(info.get('ex', ''), t, info.get('side', ''), "fail", f"정리 명령 실패: {e}", action='close')
                 continue
             self._auto_closing.add(t)
-            self._cfg(self.auto_entry_status, text=(f"{t} 수익유지 컷 — 정리 요청…" if trail_hit else f"{t} {h:g}h 경과 — 정리 요청…"), fg="#c9a800")
+            self._cfg(self.auto_entry_status, text=(f"{t} {info.get('close_reason', '')} — 정리 요청…" if trail_hit else f"{t} {h:g}h 경과 — 정리 요청…"), fg="#c9a800")
             self._auto_close_wait(cmd_id, t, info, tries=16)
         if changed:
             self._save_auto_pos()

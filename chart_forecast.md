@@ -302,3 +302,9 @@ python chart_forecast.py --live                                   # 실시간 �
 ## 주의
 - `history_binance/` 폴더는 Claude Code 도구로 직접 열람이 막혀 있음(권한). python 스크립트로만 읽힘.
 - 예측 결과를 실주문에 연결하려면 반드시 사용자 확인을 먼저 받을 것.
+
+### 클라이언트 손절 적용 (2026-12-07 23시)
+- trading_client.py `CF_STOP_PCT = 20`: 예측 자동진입 포지션만 auto_entry_positions.json 에 `stop: 20` 저장.
+- 자동정리 루프(수익유지 컷과 같은 곳)가 계좌 스냅샷(30초 이내)의 진입가·현재가로 가격 손익을 계산하고, -20% 이하이면 `close_tracked` 로 정리한다(사유 "손절(-x%)").
+- 레버리지와 무관하게 가격 기준. 기존 자동진입(판정 기반) 포지션에는 적용 안 됨.
+- 되돌리기: backups/20261207/trading_client_before_cfstop.py
