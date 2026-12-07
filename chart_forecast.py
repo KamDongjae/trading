@@ -48,11 +48,32 @@ def chart_features(d):
 
 
 SHAPE_FEATS = list(chart_features(pd.DataFrame({k: [1.0] * 30 for k in ('open', 'high', 'low', 'close', 'volume')})).columns)
-FEATURES = SHAPE_FEATS
 
 
-def frame_rows(d, tk, label=True):
-    f = pm.build_features(d).join(chart_features(d))
+def flow_features(d, fr=None):
+    """[2026-12-07 대책 1] 테이커 매수 비율·체결수·펀딩비. d 에 value(거래대금), trades, taker_buy_value 필요.
+    fr = 정산된 펀딩비(%) Series, 인덱스는 정산 시각을 시 단위로 내린 KST (그 시각에 시작하는 봉부터 사용)."""
+    v, tb, tr = d['value'], d['taker_buy_value'], d['trades']
+    tbr = tb / v.replace(0, np.nan) - 0.5
+    o = {f'tb_{k}': tbr.shift(k) for k in range(6)}
+    o['tb24'] = tb.rolling(24).sum() / v.rolling(24).sum().replace(0, np.nan) - 0.5
+    o['tr_r'] = tr / tr.rolling(24).mean().replace(0, np.nan)
+    o = pd.DataFrame(o, index=d.index)
+    if fr is not None and len(fr):
+        g = pd.DataFrame({'fr_last': fr, 'fr_mean3': fr.rolling(3).mean()})
+        o = o.join(g[~g.index.duplicated()].sort_index().reindex(o.index, method='ffill'))
+    else:
+        o['fr_last'] = o['fr_mean3'] = np.nan
+    return o.astype('float32')
+
+
+# walk-forward 4구간에서 차트만 대비 spread 4/4 개선 (reports/chart_forecast_feat_log.txt). 긴 차트 모양(대책 3)은 spread 가 섞여서 보류
+FLOW_FEATS = [f'tb_{k}' for k in range(6)] + ['tb24', 'tr_r', 'fr_last', 'fr_mean3', 'fr_last_xs', 'tb24_xs']
+FEATURES = SHAPE_FEATS + FLOW_FEATS
+
+
+def frame_rows(d, tk, label=True, fr=None):
+    f = pm.build_features(d).join(chart_features(d)).join(flow_features(d, fr))
     f['ticker'] = tk
     if label:
         f['fh'] = (d['close'].shift(-H) / d['close'] - 1) * 100
@@ -62,8 +83,22 @@ def frame_rows(d, tk, label=True):
 def finish(out):
     X = pd.concat(out).reset_index()
     X = X.rename(columns={X.columns[0]: 'ts'})
-    X = X[~X['_stale']]
-    return pm.add_cross_section(X)
+    X = X[~X['_stale']].copy()   # pm.add_cross_section 은 안 씀(FEATURES 에 시장 지표 없음, 메모리 절약)
+    for c in ('fr_last', 'tb24'):   # 같은 시각 다른 코인 대비
+        X[c + '_xs'] = (X[c] - X.groupby('ts')[c].transform('median')).astype('float32')
+    return X
+
+
+def _load_flow(tk):
+    """history_binance 의 1h csv 추가 열(trades, taker_buy_value) + 펀딩비 csv."""
+    x = pd.read_csv(os.path.join(pm.BINANCE_HISTORY_DIR, f"binance_{tk}_1h.csv"), usecols=['ts_kst', 'trades', 'taker_buy_value'])
+    x = x.assign(ts=pd.to_datetime(x['ts_kst'])).drop_duplicates('ts').set_index('ts')[['trades', 'taker_buy_value']].astype(float)
+    fp = os.path.join(pm.BINANCE_HISTORY_DIR, f"binance_{tk}_funding.csv")
+    fr = None
+    if os.path.exists(fp):
+        f = pd.read_csv(fp, usecols=['ts_kst', 'funding_rate']).dropna()
+        fr = pd.Series(f['funding_rate'].astype(float).values * 100, index=pd.to_datetime(f['ts_kst']).dt.floor('h'))
+    return x, fr
 
 
 def build_dataset():
@@ -72,10 +107,15 @@ def build_dataset():
         raise SystemExit(f"history 없음: {pm.BINANCE_HISTORY_DIR}")
     keep = pm._binance_keep(frames)
     out = []
-    for tk, d in frames.items():
+    for tk, d in list(frames.items()):
         mk = keep[tk].reindex(d.index).fillna(False).astype(bool).values
         if mk.any():
-            out.append(frame_rows(d, tk)[mk])
+            x, fr = _load_flow(tk)
+            f = frame_rows(d.join(x), tk, fr=fr)[mk]
+            # 메모리 절약: 쓰는 열만 float32 로 남김 (전체 지표 열을 다 들고 있으면 학습 중 메모리 부족으로 강제 종료됐음)
+            out.append(f[[c for c in FEATURES if not c.endswith('_xs')] + ['_stale', 'ticker', 'fh']]
+                       .astype({c: 'float32' for c in FEATURES if not c.endswith('_xs')}))
+        del frames[tk]
     X = finish(out)
     X = X[X['fh'].notna()].copy()
     X['rel'] = X['fh'] - X.groupby('ts')['fh'].transform('mean')
@@ -171,22 +211,27 @@ def fetch_live(top=100):
     syms = [x['symbol'] for x in syms[:top]]
     if 'BTCUSDT' not in syms:
         syms.append('BTCUSDT')
-    frames = {}
+    frames, funding = {}, {}
     for sym in syms:
         k = s.get("https://fapi.binance.com/fapi/v1/klines", params={'symbol': sym, 'interval': '1h', 'limit': 300}, timeout=10).json()
         if not isinstance(k, list) or len(k) < 200:
             continue
-        d = pd.DataFrame([r[:6] for r in k[:-1]], columns=['t', 'open', 'high', 'low', 'close', 'volume'])  # 마지막 미완성 봉 제외
+        cols = ['open', 'high', 'low', 'close', 'volume', 'value', 'trades', 'taker_buy_value']
+        d = pd.DataFrame([r[:6] + [r[7], r[8], r[10]] for r in k[:-1]], columns=['t'] + cols)  # 마지막 미완성 봉 제외
         d.index = pd.to_datetime(d['t'], unit='ms') + pd.Timedelta(hours=9)
-        frames[sym[:-4]] = d[['open', 'high', 'low', 'close', 'volume']].astype(float)
-    return frames
+        frames[sym[:-4]] = d[cols].astype(float)
+        f = s.get("https://fapi.binance.com/fapi/v1/fundingRate", params={'symbol': sym, 'limit': 5}, timeout=10).json()
+        if isinstance(f, list) and f:
+            funding[sym[:-4]] = pd.Series([float(x['fundingRate']) * 100 for x in f],
+                                          index=(pd.to_datetime([x['fundingTime'] for x in f], unit='ms') + pd.Timedelta(hours=9)).floor('h'))
+    return frames, funding
 
 
 def predict_live():
     """(기준봉 시각, H, 상승확률 순 DataFrame[coin, 급락, 하강, 상승, 급등, 상승확률, 예상]). trading_client 예측 탭도 사용."""
     M = load_model()
-    frames = fetch_live()
-    X = finish([frame_rows(d, tk, label=False).iloc[[-1]] for tk, d in frames.items()])
+    frames, funding = fetch_live()
+    X = finish([frame_rows(d, tk, label=False, fr=funding.get(tk)).iloc[[-1]] for tk, d in frames.items()])
     P = M['model'].predict_proba(X[M['features']])
     R = pd.DataFrame(P, columns=LABELS)
     R.insert(0, 'coin', X['ticker'].values)
