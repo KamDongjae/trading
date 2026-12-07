@@ -78,6 +78,9 @@ def main():
     for change in changes:
         if change is not decision:
             lines.append(f"{change['run_id']}: cut {cut(change.get('previous_cut'))} → {cut(change.get('final_cut'))}")
+    chart = load("chart_48h_daily")
+    if isinstance(chart, dict) and chart.get("summary"):
+        lines += ["", f"48시간 차트 성능: {chart['summary']}"]
     print(json.dumps({"latest_run": latest["run_id"], "new": bool(new_runs),
                       "subject": subject, "body": "\n".join(lines)}, ensure_ascii=False))
 
