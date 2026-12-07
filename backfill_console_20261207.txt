@@ -68,3 +68,6 @@ signal_outcomes_verdict_binance_backfill_20261207A.csv: 총 78건 (공백 중 �
   241/300
   261/300
   281/300
+[binance] 데이터 확보 300/300종목
+  [binance] 2026-12-07 02:47:14 (1/33) 300개
+  [binance] 2026-12-07 04:28:00 (13/33) 300개
