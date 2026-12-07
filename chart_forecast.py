@@ -11,7 +11,8 @@ chart_forecast.py
   python chart_forecast.py            # history_binance 로 학습 + 마지막 60일 홀드아웃 정확도 → models/chart_forecast.pkl
   python chart_forecast.py --live     # 바이낸스 거래대금 상위 코인 실시간 예측 표
 """
-import os, sys, pickle, argparse
+import os, sys, json, pickle, argparse
+from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
@@ -20,6 +21,7 @@ sys.path.insert(0, SCRIPT_DIR)
 import prob_model as pm  # noqa: E402
 
 MODEL_PATH = os.path.join(pm.MODEL_DIR, "chart_forecast.pkl")
+LITE_PATH = os.path.join(pm.MODEL_DIR, "chart_forecast_lite.json")   # sklearn 없는 기기(모바일)용, auto_git_push 가 *.json 으로 올림
 H = 4                 # 예측 구간(시간)
 SURGE_Z = 1.0         # |z| 이 이상이면 급등/급락
 SHAPE_N = 24
@@ -110,9 +112,49 @@ def train():
     report(m, te, f"홀드아웃 {cut:%Y-%m-%d}~")
     m = pm._new_model()
     m.fit(X[FEATURES], X['y'])
+    M = {'model': m, 'features': FEATURES, 'H': H, 'surge_z': SURGE_Z}
     with open(MODEL_PATH, 'wb') as fp:
-        pickle.dump({'model': m, 'features': FEATURES, 'H': H, 'surge_z': SURGE_Z}, fp)
-    print(f"\n저장: {MODEL_PATH} (학습 {len(X):,}행)")
+        pickle.dump(M, fp)
+    export_lite(M)
+    S = te[FEATURES].head(2000)
+    assert np.allclose(_LiteMulti(json.load(open(LITE_PATH, encoding='utf-8'))).predict_proba(S), m.predict_proba(S), atol=1e-6), "lite 모델 불일치"
+    print(f"\n저장: {MODEL_PATH} + {LITE_PATH} (학습 {len(X):,}행, lite 일치 확인)")
+
+
+class _LiteMulti:
+    """export_lite JSON → 클래스별 트리 합 + softmax (numpy만 필요)."""
+    def __init__(self, d):
+        self.ms = [pm._LiteModel({'trees': tr, 'baseline': b}) for tr, b in zip(d['trees'], d['baseline'])]
+
+    def predict_proba(self, X):
+        raw = np.column_stack([m._raw(X) for m in self.ms])
+        e = np.exp(raw - raw.max(axis=1, keepdims=True))
+        return e / e.sum(axis=1, keepdims=True)
+
+
+def export_lite(M):
+    m = M['model']
+    lite = {k: v for k, v in M.items() if k != 'model'}
+    lite['baseline'] = [float(b) for b in np.ravel(m._baseline_prediction)]
+    lite['trees'] = [pm._trees_of(SimpleNamespace(_predictors=[[it[k]] for it in m._predictors]))
+                     for k in range(len(lite['baseline']))]
+    with open(LITE_PATH + '.tmp', 'w', encoding='utf-8') as fp:
+        json.dump(lite, fp, ensure_ascii=False, separators=(',', ':'))
+    os.replace(LITE_PATH + '.tmp', LITE_PATH)
+
+
+def load_model():
+    """PC: pkl(없거나 낡은 lite 는 다시 내보냄). sklearn 없는 기기: lite JSON."""
+    try:
+        with open(MODEL_PATH, 'rb') as fp:
+            M = pickle.load(fp)
+        if not os.path.exists(LITE_PATH) or os.path.getmtime(LITE_PATH) < os.path.getmtime(MODEL_PATH):
+            export_lite(M)
+        return M
+    except Exception:
+        with open(LITE_PATH, encoding='utf-8') as fp:
+            d = json.load(fp)
+        return {**{k: v for k, v in d.items() if k not in ('trees', 'baseline')}, 'model': _LiteMulti(d)}
 
 
 def fetch_live(top=100):
@@ -136,8 +178,7 @@ def fetch_live(top=100):
 
 def predict_live():
     """(기준봉 시각, H, 상승확률 순 DataFrame[coin, 급락, 하강, 상승, 급등, 상승확률, 예상]). trading_client 예측 탭도 사용."""
-    with open(MODEL_PATH, 'rb') as fp:
-        M = pickle.load(fp)
+    M = load_model()
     frames = fetch_live()
     X = finish([frame_rows(d, tk, label=False).iloc[[-1]] for tk, d in frames.items()])
     P = M['model'].predict_proba(X[M['features']])
