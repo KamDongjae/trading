@@ -3,9 +3,10 @@
 chart_forecast.py
 -----------------
 [2026-12-07 신설, 사용자 요청] 바이낸스 1h봉 차트 모양(수치화) + 현재 지표 → 다음 H시간 방향 4분류 예측.
-  클래스: 0 급락 / 1 하강 / 2 상승 / 3 급등  (H시간 수익률 ÷ (ATR% × √H) = z, |z| > SURGE_Z 면 급등·급락)
+  클래스: 같은 시각 코인들 중 H시간 '시장대비' 수익 순위  0 급락(하위10%) / 1 하강(~50%) / 2 상승(~90%) / 3 급등(상위10%)
   차트 수치화: 최근 24봉 종가변화, 최근 6봉 몸통·윗꼬리·아랫꼬리·거래량비 (모두 ATR로 나눠 코인 간 비교 가능)
-  지표: prob_model.build_features + add_cross_section (서버와 같은 정의)
+  피처: 차트 모양만. 지표(prob_model)를 섞으면 walk-forward 4구간 중 일부에서 spread 가 뒤집혀 뺌
+        (reports/chart_forecast_exp.md, reports/chart_forecast_robust_log.txt, chart_forecast.md 참고)
 
 사용:
   python chart_forecast.py            # history_binance 로 학습 + 마지막 60일 홀드아웃 정확도 → models/chart_forecast.pkl
@@ -22,8 +23,8 @@ import prob_model as pm  # noqa: E402
 
 MODEL_PATH = os.path.join(pm.MODEL_DIR, "chart_forecast.pkl")
 LITE_PATH = os.path.join(pm.MODEL_DIR, "chart_forecast_lite.json")   # sklearn 없는 기기(모바일)용, auto_git_push 가 *.json 으로 올림
-H = 4                 # 예측 구간(시간)
-SURGE_Z = 1.0         # |z| 이 이상이면 급등/급락
+H = 24                # 예측 구간(시간)
+Q = 0.1               # 시장대비 순위 상·하위 이 비율이면 급등/급락
 SHAPE_N = 24
 HOLDOUT_DAYS = 60
 LABELS = ['급락', '하강', '상승', '급등']
@@ -47,18 +48,14 @@ def chart_features(d):
 
 
 SHAPE_FEATS = list(chart_features(pd.DataFrame({k: [1.0] * 30 for k in ('open', 'high', 'low', 'close', 'volume')})).columns)
-FEATURES = pm.FEATURES + SHAPE_FEATS
+FEATURES = SHAPE_FEATS
 
 
 def frame_rows(d, tk, label=True):
     f = pm.build_features(d).join(chart_features(d))
     f['ticker'] = tk
     if label:
-        fh = (d['close'].shift(-H) / d['close'] - 1) * 100
-        z = fh / (f['atr_pct'] * np.sqrt(H))
-        f['fh'] = fh
-        f['y'] = np.select([z < -SURGE_Z, z < 0, z <= SURGE_Z], [0, 1, 2], 3)
-        f.loc[z.isna(), 'y'] = -1
+        f['fh'] = (d['close'].shift(-H) / d['close'] - 1) * 100
     return f
 
 
@@ -80,25 +77,30 @@ def build_dataset():
         if mk.any():
             out.append(frame_rows(d, tk)[mk])
     X = finish(out)
-    return X[X['y'] >= 0]
+    X = X[X['fh'].notna()].copy()
+    X['rel'] = X['fh'] - X.groupby('ts')['fh'].transform('mean')
+    r = X.groupby('ts')['rel'].rank(pct=True)
+    X['y'] = np.select([r <= Q, r <= 0.5, r <= 1 - Q], [0, 1, 2], 3)
+    return X
 
 
 def report(m, T, name):
     P = m.predict_proba(T[FEATURES])
     pred = P.argmax(1)
     y = T['y'].values
-    pup = P[:, 2] + P[:, 3]
-    up = T['fh'].values > 0
-    conf = np.abs(pup - 0.5)
-    top = conf >= np.quantile(conf, 0.9)
-    base = np.bincount(y, minlength=4).max() / len(y)
-    print(f"\n[{name}] n={len(T):,}  4분류 정확도 {np.mean(pred == y):.3f} (최빈값 기준 {base:.3f})")
-    print(f"  방향 정확도 {np.mean((pup > 0.5) == up):.3f} (항상 다수방향 {max(up.mean(), 1 - up.mean()):.3f})"
-          f" / 확신 상위10% {np.mean((pup[top] > 0.5) == up[top]):.3f}")
+    rel = T['rel'].values
+    s = P[:, 3] - P[:, 0]   # 점수 = P급등 - P급락
+    top, bot = s >= np.quantile(s, 0.95), s <= np.quantile(s, 0.05)
+    ic = pd.DataFrame({'ts': T['ts'].values, 's': s, 'r': rel}).groupby('ts').apply(
+        lambda g: g['s'].rank().corr(g['r'].rank()) if len(g) > 10 else np.nan).mean()
+    print(f"\n[{name}] n={len(T):,}  4분류 정확도 {np.mean(pred == y):.3f} (최빈값 기준 {np.bincount(y, minlength=4).max() / len(y):.3f})")
+    print(f"  점수 상위5% 시장대비 {H}h {rel[top].mean():+.2f}% / 하위5% {rel[bot].mean():+.2f}%"
+          f" → spread {rel[top].mean() - rel[bot].mean():+.2f}%, 시각별 순위상관 IC {ic:+.3f}")
     for k in (0, 3):
         sel = P[:, k] >= np.quantile(P[:, k], 0.95)
-        print(f"  {LABELS[k]} 상위5% 정밀도 {np.mean(y[sel] == k):.3f} (기본비율 {np.mean(y == k):.3f}),"
-              f" 평균 {H}h 수익 {T['fh'].values[sel].mean():+.2f}%")
+        print(f"  {LABELS[k]} 상위5% 정밀도 {np.mean(y[sel] == k):.3f} (기본비율 {np.mean(y == k):.3f})")
+    print("  P급등 분위수(5/50/95/99%):", np.round(np.quantile(P[:, 3], [.05, .5, .95, .99]), 3),
+          " P급락:", np.round(np.quantile(P[:, 0], [.05, .5, .95, .99]), 3))
 
 
 def train():
@@ -112,7 +114,7 @@ def train():
     report(m, te, f"홀드아웃 {cut:%Y-%m-%d}~")
     m = pm._new_model()
     m.fit(X[FEATURES], X['y'])
-    M = {'model': m, 'features': FEATURES, 'H': H, 'surge_z': SURGE_Z}
+    M = {'model': m, 'features': FEATURES, 'H': H, 'q': Q}
     with open(MODEL_PATH, 'wb') as fp:
         pickle.dump(M, fp)
     export_lite(M)

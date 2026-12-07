@@ -8,3 +8,13 @@ H12 fold2 06-10~08-09 차트만      spread +0.06 top +0.11 bot +0.05 IC +0.048
 H12 fold3 04-11~06-10 차트만      spread +1.28 top +0.10 bot -1.17 IC +0.037
 H24 fold0 10-08~12-07 차트만      spread +1.23 top +0.57 bot -0.66 IC +0.058
 H24 fold0 10-08~12-07 차트+종목지표  spread +1.01 top +0.14 bot -0.87 IC +0.085
+H24 fold0 10-08~12-07 전부       spread +0.06 top -0.27 bot -0.34 IC +0.046
+H24 fold1 08-09~10-08 차트만      spread +1.07 top +0.41 bot -0.66 IC +0.071
+H24 fold1 08-09~10-08 차트+종목지표  spread +2.29 top +0.23 bot -2.06 IC +0.145
+H24 fold1 08-09~10-08 전부       spread +2.85 top +0.28 bot -2.57 IC +0.111
+H24 fold2 06-10~08-09 차트만      spread +0.43 top +0.01 bot -0.42 IC +0.063
+H24 fold2 06-10~08-09 차트+종목지표  spread -0.44 top -0.00 bot +0.44 IC +0.133
+H24 fold2 06-10~08-09 전부       spread -0.75 top -0.17 bot +0.58 IC +0.069
+H24 fold3 04-11~06-10 차트만      spread +0.79 top +0.07 bot -0.72 IC +0.031
+H24 fold3 04-11~06-10 차트+종목지표  spread +0.05 top -0.02 bot -0.07 IC +0.099
+H24 fold3 04-11~06-10 전부       spread -0.55 top -0.04 bot +0.52 IC +0.051

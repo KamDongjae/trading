@@ -107,7 +107,7 @@ def main():
                  "spread = top-bot. fh = 절대수익%. IC = 시각별 순위상관 평균.\n\n"
                  "| 실험 | 라벨 | H | 피처수 | 4분류 | 방향 | top/bot rel | spread | top/bot fh | IC | 시간 |\n"
                  "|---|---|---|---|---|---|---|---|---|---|---|\n")
-    F = cf.FEATURES
+    F = pm.FEATURES + cf.SHAPE_FEATS   # 실험 당시 "전부" (cf.FEATURES 는 이후 차트만으로 바뀜)
     res = {}
     # 1(A)
     res['abs_z'] = run(X, '1 기준', 4, 'abs_z', F)

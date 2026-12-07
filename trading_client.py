@@ -1333,9 +1333,12 @@ class TradingClient:
     # ── [2026-12-07 수동, 사용자 요청] 예측 탭 ─────────────────────────
     # chart_forecast.py(1h봉 차트모양 + 지표 → 다음 H시간 급락/하강/상승/급등) 로 매시 1분 이후 한 번,
     # 바이낸스 거래대금 상위 100 코인을 백그라운드에서 예측. '예측 자동진입' ON이면 급등(롱)/급락(숏) 확률이
-    # CF_ENTRY_P 이상으로 새로 뜬 코인을 바이낸스 모의 자동진입(금액·배율은 자동진입 설정값, H시간 뒤 자동정리).
+    # CF_LONG_P / CF_SHORT_P 이상으로 새로 뜬 코인을 바이낸스 모의 자동진입(금액·배율은 자동진입 설정값, H시간 뒤 자동정리).
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
-    CF_ENTRY_P = 0.5       # shortcut: 홀드아웃 결과 전 임시값, chart_forecast.md 정확도 확인 후 조정
+    # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
+    # shortcut: 고정 임계값, 모델 재학습하면 chart_forecast_train_log.txt 의 분위수 보고 다시 맞출 것
+    CF_LONG_P = 0.2
+    CF_SHORT_P = 0.35
     CF_MAX_PER_HOUR = 3
 
     def _build_forecast_panel(self):
@@ -1410,13 +1413,13 @@ class TradingClient:
             self._cfg(self._cf_info, text=f"예측 실패: {res}", fg="#e04040")
             return
         ts, h, R = res
-        p = self.CF_ENTRY_P
+        pl, ps = self.CF_LONG_P, self.CF_SHORT_P
         rows = R.to_dict('records')
         sig = {}
         for r in rows:
-            if r['급등'] >= p:
+            if r['급등'] >= pl:
                 sig[r['coin']] = ('long', r['급등'])
-            elif r['급락'] >= p:
+            elif r['급락'] >= ps:
                 sig[r['coin']] = ('short', r['급락'])
         t = self.cf_text
         t.configure(state="normal")
@@ -1430,7 +1433,7 @@ class TradingClient:
         t.configure(state="disabled")
         n_l = sum(1 for v in sig.values() if v[0] == 'long')
         self._cfg(self._cf_info, fg="#555555",
-                  text=f"기준봉 {ts:%m-%d %H:%M} · 다음 {h}h · 급등≥{p:g} {n_l} / 급락≥{p:g} {len(sig) - n_l}")
+                  text=f"기준봉 {ts:%m-%d %H:%M} · 다음 {h}h · 급등≥{pl:g} {n_l} / 급락≥{ps:g} {len(sig) - n_l}")
         prev, self._cf_prev = self._cf_prev, {(c, v[0]) for c, v in sig.items()}
         if not self.auto_cfg.get('cf_on') or prev is None:
             return
