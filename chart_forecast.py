@@ -1,0 +1,156 @@
+# -*- coding: utf-8 -*-
+"""
+chart_forecast.py
+-----------------
+[2026-12-07 신설, 사용자 요청] 바이낸스 1h봉 차트 모양(수치화) + 현재 지표 → 다음 H시간 방향 4분류 예측.
+  클래스: 0 급락 / 1 하강 / 2 상승 / 3 급등  (H시간 수익률 ÷ (ATR% × √H) = z, |z| > SURGE_Z 면 급등·급락)
+  차트 수치화: 최근 24봉 종가변화, 최근 6봉 몸통·윗꼬리·아랫꼬리·거래량비 (모두 ATR로 나눠 코인 간 비교 가능)
+  지표: prob_model.build_features + add_cross_section (서버와 같은 정의)
+
+사용:
+  python chart_forecast.py            # history_binance 로 학습 + 마지막 60일 홀드아웃 정확도 → models/chart_forecast.pkl
+  python chart_forecast.py --live     # 바이낸스 거래대금 상위 코인 실시간 예측 표
+"""
+import os, sys, pickle, argparse
+import numpy as np
+import pandas as pd
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+import prob_model as pm  # noqa: E402
+
+MODEL_PATH = os.path.join(pm.MODEL_DIR, "chart_forecast.pkl")
+H = 4                 # 예측 구간(시간)
+SURGE_Z = 1.0         # |z| 이 이상이면 급등/급락
+SHAPE_N = 24
+HOLDOUT_DAYS = 60
+LABELS = ['급락', '하강', '상승', '급등']
+
+
+def chart_features(d):
+    """1h봉 → 차트 모양 수치. 모든 값은 ATR(14) 단위."""
+    o, h, l, c, v = (d[k].astype(float) for k in ('open', 'high', 'low', 'close', 'volume'))
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14).mean().replace(0, np.nan)
+    ret, body = c.diff() / atr, (c - o) / atr
+    up, lo = (h - np.maximum(o, c)) / atr, (np.minimum(o, c) - l) / atr
+    vr = v / v.rolling(24).mean().replace(0, np.nan)
+    cols = {f'ret_{k}': ret.shift(k) for k in range(SHAPE_N)}
+    for k in range(6):
+        cols[f'body_{k}'] = body.shift(k); cols[f'up_{k}'] = up.shift(k)
+        cols[f'lo_{k}'] = lo.shift(k); cols[f'vr_{k}'] = vr.shift(k)
+    cols['pos_hi'] = (c - h.rolling(SHAPE_N).max()) / atr
+    cols['pos_lo'] = (c - l.rolling(SHAPE_N).min()) / atr
+    return pd.DataFrame(cols, index=d.index).astype('float32')
+
+
+SHAPE_FEATS = list(chart_features(pd.DataFrame({k: [1.0] * 30 for k in ('open', 'high', 'low', 'close', 'volume')})).columns)
+FEATURES = pm.FEATURES + SHAPE_FEATS
+
+
+def frame_rows(d, tk, label=True):
+    f = pm.build_features(d).join(chart_features(d))
+    f['ticker'] = tk
+    if label:
+        fh = (d['close'].shift(-H) / d['close'] - 1) * 100
+        z = fh / (f['atr_pct'] * np.sqrt(H))
+        f['fh'] = fh
+        f['y'] = np.select([z < -SURGE_Z, z < 0, z <= SURGE_Z], [0, 1, 2], 3)
+        f.loc[z.isna(), 'y'] = -1
+    return f
+
+
+def finish(out):
+    X = pd.concat(out).reset_index()
+    X = X.rename(columns={X.columns[0]: 'ts'})
+    X = X[~X['_stale']]
+    return pm.add_cross_section(X)
+
+
+def build_dataset():
+    frames = pm._load_history(pm.BINANCE_HISTORY_DIR, with_value=True)
+    if not frames:
+        raise SystemExit(f"history 없음: {pm.BINANCE_HISTORY_DIR}")
+    keep = pm._binance_keep(frames)
+    out = []
+    for tk, d in frames.items():
+        mk = keep[tk].reindex(d.index).fillna(False).astype(bool).values
+        if mk.any():
+            out.append(frame_rows(d, tk)[mk])
+    X = finish(out)
+    return X[X['y'] >= 0]
+
+
+def report(m, T, name):
+    P = m.predict_proba(T[FEATURES])
+    pred = P.argmax(1)
+    y = T['y'].values
+    pup = P[:, 2] + P[:, 3]
+    up = T['fh'].values > 0
+    conf = np.abs(pup - 0.5)
+    top = conf >= np.quantile(conf, 0.9)
+    base = np.bincount(y, minlength=4).max() / len(y)
+    print(f"\n[{name}] n={len(T):,}  4분류 정확도 {np.mean(pred == y):.3f} (최빈값 기준 {base:.3f})")
+    print(f"  방향 정확도 {np.mean((pup > 0.5) == up):.3f} (항상 다수방향 {max(up.mean(), 1 - up.mean()):.3f})"
+          f" / 확신 상위10% {np.mean((pup[top] > 0.5) == up[top]):.3f}")
+    for k in (0, 3):
+        sel = P[:, k] >= np.quantile(P[:, k], 0.95)
+        print(f"  {LABELS[k]} 상위5% 정밀도 {np.mean(y[sel] == k):.3f} (기본비율 {np.mean(y == k):.3f}),"
+              f" 평균 {H}h 수익 {T['fh'].values[sel].mean():+.2f}%")
+
+
+def train():
+    X = build_dataset()
+    print("클래스 비율:", {LABELS[k]: round(v, 3) for k, v in X['y'].value_counts(normalize=True).sort_index().items()})
+    cut = X['ts'].max() - pd.Timedelta(days=HOLDOUT_DAYS)
+    tr = X[X['ts'] < cut - pd.Timedelta(hours=H)]   # 라벨 겹침 제거
+    te = X[X['ts'] >= cut]
+    m = pm._new_model()
+    m.fit(tr[FEATURES], tr['y'])
+    report(m, te, f"홀드아웃 {cut:%Y-%m-%d}~")
+    m = pm._new_model()
+    m.fit(X[FEATURES], X['y'])
+    with open(MODEL_PATH, 'wb') as fp:
+        pickle.dump({'model': m, 'features': FEATURES, 'H': H, 'surge_z': SURGE_Z}, fp)
+    print(f"\n저장: {MODEL_PATH} (학습 {len(X):,}행)")
+
+
+def fetch_live(top=100):
+    import requests
+    s = requests.Session()
+    t24 = s.get("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=10).json()
+    syms = sorted((x for x in t24 if x['symbol'].endswith('USDT')), key=lambda x: -float(x['quoteVolume']))
+    syms = [x['symbol'] for x in syms[:top]]
+    if 'BTCUSDT' not in syms:
+        syms.append('BTCUSDT')
+    frames = {}
+    for sym in syms:
+        k = s.get("https://fapi.binance.com/fapi/v1/klines", params={'symbol': sym, 'interval': '1h', 'limit': 300}, timeout=10).json()
+        if not isinstance(k, list) or len(k) < 200:
+            continue
+        d = pd.DataFrame([r[:6] for r in k[:-1]], columns=['t', 'open', 'high', 'low', 'close', 'volume'])  # 마지막 미완성 봉 제외
+        d.index = pd.to_datetime(d['t'], unit='ms') + pd.Timedelta(hours=9)
+        frames[sym[:-4]] = d[['open', 'high', 'low', 'close', 'volume']].astype(float)
+    return frames
+
+
+def live():
+    with open(MODEL_PATH, 'rb') as fp:
+        M = pickle.load(fp)
+    frames = fetch_live()
+    X = finish([frame_rows(d, tk, label=False).iloc[[-1]] for tk, d in frames.items()])
+    P = M['model'].predict_proba(X[M['features']])
+    R = pd.DataFrame(P, columns=LABELS)
+    R.insert(0, 'coin', X['ticker'].values)
+    R['상승확률'] = R['상승'] + R['급등']
+    R['예상'] = [LABELS[i] for i in P.argmax(1)]
+    print(f"기준봉 {X['ts'].max():%Y-%m-%d %H:%M} KST, 다음 {M['H']}h 예측")
+    with pd.option_context('display.max_rows', 200, 'display.width', 200, 'display.float_format', '{:.2f}'.format):
+        print(R.sort_values('상승확률', ascending=False).to_string(index=False))
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--live', action='store_true')
+    a = ap.parse_args()
+    live() if a.live else train()
