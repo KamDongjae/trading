@@ -1340,7 +1340,7 @@ class TradingClient:
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
     # 롱≥0.2는 2구간 마이너스(-0.99%, -2.09%) → 롱 자동진입 끔(1.01 = 안 뜸). 표의 초록 표시도 같이 꺼짐.
     CF_LONG_P = 1.01
-    CF_SHORT_P = 0.35
+    CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_MAX_PER_HOUR = 3
 
     def _build_forecast_panel(self):
