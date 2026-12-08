@@ -169,7 +169,7 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
     prompt = instruction + "\n아래 JSON을 분석 자료로 사용하세요. 한국어로 답하세요.\n" + json.dumps(
         payload, ensure_ascii=False
     )
-    with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
         if name == "claude":
             command = [executable(name), "-p", "--tools", "Read,Edit" if edit_directory else "",
                        "--strict-mcp-config",
@@ -296,7 +296,9 @@ def apply_code_change(root, run_id, target, plan):
     if path.is_symlink() or path.resolve().parent != root.resolve():
         raise ValueError("Invalid source path")
     before = path.read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(dir=root / "results") as temporary:
+    # Windows may retain a handle after the editor exits. Cleanup must not
+    # discard a patch that has already passed review.
+    with tempfile.TemporaryDirectory(dir=root / "results", ignore_cleanup_errors=True) as temporary:
         work = Path(temporary)
         candidate = work / target
         candidate.write_text(before, encoding="utf-8")
