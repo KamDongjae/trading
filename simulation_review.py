@@ -22,6 +22,9 @@ COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 3
 CODE_TARGETS = frozenset(("trading_server.py", "trading_client.py", "sizing_rule.py", "loss_cases.py"))
 CODE_LINE_LIMIT = 1000  # [2026-12-07 사용자 요청] 바뀐 줄 1000줄 이내
+CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, diff 검토는 Claude (되돌리려면 둘을 맞바꿈)
+CODE_REVIEWER = "claude"
+CODE_REVIEW_ROUNDS = 2  # [2026-12-08 사용자 요청] GPT 거부 시 해결책 받아 1회 재수정·재검토
 CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
 # [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
 LOSS_INSTRUCTION = (
@@ -143,6 +146,9 @@ def write_text(path, content):
         temporary.unlink(missing_ok=True)
 
 
+AGENT_NAMES = {"codex": "GPT", "claude": "Claude"}
+
+
 def executable(name):
     command = shutil.which(os.environ.get(f"SIM_REVIEW_{name.upper()}", name))
     if command is None:
@@ -175,7 +181,9 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
             schema_path = Path(scratch, "schema.json")
             output_path = Path(scratch, "answer.json")
             write_json(schema_path, schema)
-            command = [executable(name), "exec", "--sandbox", "read-only", "--ephemeral",
+            # 편집 작업이면 작업 폴더(임시 사본)에만 쓸 수 있게 workspace-write, 그 외는 읽기 전용
+            command = [executable(name), "exec", "--sandbox", "workspace-write" if edit_directory else "read-only",
+                       "--ephemeral",
                        "--skip-git-repo-check", "--output-schema", str(schema_path),
                        "--output-last-message", str(output_path), "-"]
         stdout_path = Path(scratch, "stdout.log")
@@ -292,33 +300,59 @@ def apply_code_change(root, run_id, target, plan):
         work = Path(temporary)
         candidate = work / target
         candidate.write_text(before, encoding="utf-8")
-        ask("claude", "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. "
-            "명령 실행 없이 Read와 Edit만 사용하세요.",
-            {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
-            {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
-        if candidate.is_symlink() or set(work.iterdir()) != {candidate}:
-            raise ValueError("Claude changed an unexpected file")
-        after = candidate.read_text(encoding="utf-8")
-    diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
-                                    fromfile=target, tofile=target, lineterm=""))
-    changed_lines = sum(line.startswith(("+", "-")) for line in diff[2:])
-    if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
-        raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
-    compile(after.lstrip("\ufeff"), target, "exec")
-    verdict = ask("codex", "합의안과 실제 diff를 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
-                  "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
-                  "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요.",
-                  {"file": target, "plan": plan, "diff": "\n".join(diff)},
-                  {"decision": "string", "reason": "string"})
-    if verdict["decision"] != "APPROVE":
-        raise ValueError(f"GPT rejected the patch: {verdict['reason']}")
+        # [2026-12-08 사용자 요청] 검토자가 거부만 하지 말고 대안·해결책을 내게 하고, 작성자가 그 해결책으로 한 번 더 고쳐 재검토
+        # [2026-12-08 사용자 요청] 역할 교대: 코드 작성 CODE_EDITOR(GPT), diff 검토 CODE_REVIEWER(Claude)
+        editor, reviewer = AGENT_NAMES[CODE_EDITOR], AGENT_NAMES[CODE_REVIEWER]
+        edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if CODE_EDITOR == "claude" else
+                     "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
+                     "서비스 실행이나 재시작 명령은 쓰지 마세요.")
+        feedback = None
+        for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
+            if feedback is None:
+                ask(CODE_EDITOR, "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule,
+                    {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
+                    {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
+            else:
+                ask(CODE_EDITOR, f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
+                    "(이미 직전 수정이 들어 있음)을 그 fix대로 고쳐 거부 사유를 모두 해소하세요. 합의안의 목적은 유지하세요. "
+                    + edit_rule,
+                    {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
+                     "review_reason": feedback["reason"], "review_fix": feedback["fix"]},
+                    {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
+            if candidate.is_symlink() or set(work.iterdir()) != {candidate}:
+                raise ValueError(f"{editor} changed an unexpected file")
+            after = candidate.read_text(encoding="utf-8")
+            diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                            fromfile=target, tofile=target, lineterm=""))
+            changed_lines = sum(line.startswith(("+", "-")) for line in diff[2:])
+            if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
+                raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
+            compile(after.lstrip("\ufeff"), target, "exec")
+            verdict = ask(CODE_REVIEWER, f"{editor}가 작성한 diff를 합의안과 대조해 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
+                          "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
+                          "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요. "
+                          "[2026-12-08 사용자 결정] 여기서 '실제 거래'는 live_trader*.py·binance_executor.py의 실제 돈 주문만 뜻합니다. "
+                          "trading_client.py의 모의 자동진입(모의 계좌 진입·정리, send_command('close_tracked') 등 서버 모의 명령)은 "
+                          "실거래가 아니므로 그 자체로는 거부 사유가 아닙니다. 모의 동작의 정확성·회귀 위험은 그대로 검토하세요. "
+                          "REJECT일 때는 이유만 쓰지 말고, fix에 거부 사유마다 그 문제를 해결하는 구체적 대안을 "
+                          "적으세요(어느 함수·상수를 어떻게 바꾸면 APPROVE할 수 있는지, 기본값·조건·검증 방법까지). "
+                          "합의안의 목적을 살리는 방향으로 제시하세요. APPROVE면 fix는 '없음'.",
+                          {"file": target, "plan": plan, "diff": "\n".join(diff), "attempt": attempt,
+                           "previous_rejection": feedback},
+                          {"decision": "string", "reason": "string", "fix": "string"}, timeout=900)
+            if verdict["decision"] == "APPROVE":
+                break
+            feedback = {"reason": verdict["reason"], "fix": verdict["fix"]}
+        else:
+            raise ValueError(f"{reviewer} rejected the patch: {verdict['reason']} | {reviewer} 해결책: {verdict['fix']}")
     if path.read_text(encoding="utf-8") != before:
         raise ValueError("Local source changed during review")
     commit = publish_files(root, {target: after}, f"Apply reviewed code change ({run_id})", expected=before)
     if path.read_text(encoding="utf-8") != before:
         raise ValueError(f"Published {commit}, but local source changed during publication")
     write_text(path, after)
-    return {"file": target, "commit": commit, "changed_lines": changed_lines, "gpt_review": verdict["reason"]}
+    return {"file": target, "commit": commit, "changed_lines": changed_lines, "editor": editor, "reviewer": reviewer,
+            "review": verdict["reason"], "review_rounds": attempt}
 
 
 def apply_pending(root, strategy_path, pending_path):
@@ -452,6 +486,13 @@ def review(root, result, strategy_path, pending_path):
                                                      active_rule)
         archive_discussion(discussion, "claude_to_gpt", proposal)
         write_json(proposal_path, proposal)
+    # [2026-12-08 사용자 요청] 직전 코드 수정이 거부됐으면 그 사유·해결책을 다음 토론에 넘김
+    previous_code_change = None
+    previous_change_path = discussion / "code_change.json"
+    if previous_change_path.exists():
+        previous_change = read_json(previous_change_path)
+        if previous_change.get("run_id") != run_id and previous_change.get("status") == "rejected":
+            previous_code_change = {key: previous_change.get(key) for key in ("run_id", "file", "plan", "error")}
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
             or "loss_review" not in reply or not reply.get("includes_account_losses")):
@@ -469,8 +510,12 @@ def review(root, result, strategy_path, pending_path):
                     "rule_trial의 gate·baseline_loss·candidate_loss를 보고 손실 대책 진입식 승인 여부를 판단하세요. "
                     "Claude 식이 기준은 통과했어도 과최적화가 의심되면 현재 식을 반환해 거부할 수 있습니다. "
                     "claude.auto_entry_losses도 대조하고 코드 개선안의 동작·회귀 위험·검증 방법을 검토하세요. "
-                    "코드 개선안마다 동의/반대와 대상 파일을 명확히 적으세요. " + CODE_MAP,
-                    {"result": result, "claude": proposal},
+                    "코드 개선안마다 동의/반대와 대상 파일을 명확히 적으세요. "
+                    "trading_client.py 모의 자동진입의 진입·정리(close_tracked 등)는 실거래가 아닙니다(실거래는 live_trader·binance_executor만). "
+                    "반대·보류할 때는 이유만 쓰지 말고 반드시 같은 목적을 달성할 구체적 대안이나 해결책"
+                    "(바꿀 함수·조건·기본값·검증 방법)을 함께 제시하세요. "
+                    "previous_code_change가 rejected면 그 거부 사유가 이번 안에서 해결됐는지도 확인하세요. " + CODE_MAP,
+                    {"result": result, "claude": proposal, "previous_code_change": previous_code_change},
                     {"assessment": "string", "improvements": "string", "loss_review": "string",
                      "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
@@ -488,13 +533,15 @@ def review(root, result, strategy_path, pending_path):
                 "다음 회차에 시험할 진입식 후보나 확인할 지표를 짧게 정리하세요. "
                 "운영 계좌 손실 근거와 합의된 코드 수정 범위, 대상 모듈, 검증 기준을 적으세요. "
                 "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요. "
+                "previous_code_change가 rejected면 거기 적힌 검토자 해결책을 반영해 지시서를 고쳐 다시 시도하세요"
+                "(같은 사유로 또 거부되지 않게). "
                 "code_change에는 Claude와 GPT가 둘 다 동의한 코드 수정만 구현 지시서로 적으세요"
-                "(대상 파일, 바꿀 함수·상수, 바뀔 동작, 되돌리는 법). 이 지시서는 곧바로 Claude가 구현하고 "
-                "git에 올립니다. " + CODE_MAP + " code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
+                "(대상 파일, 바꿀 함수·상수, 바뀔 동작, 되돌리는 법). 이 지시서는 곧바로 GPT가 구현하고 "
+                "Claude가 diff를 검토한 뒤 git에 올립니다. " + CODE_MAP + " code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
                 "한 회차에 파일 하나, 바뀌는 줄 " + str(CODE_LINE_LIMIT) + "줄 이내만 가능합니다. "
                 "실거래 주문(live_trader·binance_executor), 이 검토 시스템, 데이터 파일은 대상이 아닙니다. "
                 "양측이 모두 동의한 코드 수정이 없거나 근거가 약하면 code_change와 code_target 모두 정확히 '없음'이라고 쓰세요.",
-                {"result": result, "claude": proposal, "gpt": reply},
+                {"result": result, "claude": proposal, "gpt": reply, "previous_code_change": previous_code_change},
                 {"cut": "number", "rationale": "string", "loss_plan": "string", "code_change": "string",
                  "code_target": "string",
                  "entry_rule": "string"})
