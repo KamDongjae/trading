@@ -26,6 +26,12 @@ CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, d
 CODE_REVIEWER = "claude"
 CODE_REVIEW_ROUNDS = 2  # [2026-12-08 사용자 요청] GPT 거부 시 해결책 받아 1회 재수정·재검토
 CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
+# [2026-12-09 사용자 요청] 회차마다 양쪽 참여 가능 여부 확인. 5분은 '미응답' 기준(짧은 확인 질문에 5분 안에
+# 답이 없거나 CLI 오류)이고, 정상 진행 중인 긴 작업(코드 편집 CODE_EDIT_TIMEOUT 등)에는 적용하지 않음.
+# 한쪽만 응답하면 그쪽이 작성·검토를 별도 세션으로 나눠 단독 진행(기준·3배 상한·1000줄 제한 그대로),
+# 독립 교차 검토가 없었다는 사실을 로그·결과 파일에 기록. 양쪽이 다시 응답하면 다음 회차부터 자동 복귀.
+AGENT_PROBE_TIMEOUT = 300
+AGENT_STATUS_FILE = "agent_status.json"
 # [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
 LOSS_INSTRUCTION = (
     "result.loss_cases는 활성 cut 거래를 자동진입 레버리지 5배로 환산했을 때 손실 30%를 넘는 케이스 분석입니다"
@@ -147,6 +153,48 @@ def write_text(path, content):
 
 
 AGENT_NAMES = {"codex": "GPT", "claude": "Claude"}
+NO_CROSS_REVIEW = "독립 교차 검토 없음(단독 운영: 작성과 검토를 같은 모델이 별도 세션에서 수행)"
+
+
+def probe_agents(discussion, run_id):
+    """[2026-12-09 사용자 요청] 양쪽 참여 가능 여부 확인. 미응답(5분)·CLI 오류면 불참으로 본다."""
+    status = {}
+    for name in ("claude", "codex"):
+        started = datetime.now(KST)
+        try:
+            ask(name, "참여 확인용 질문입니다. ok 필드에 'ok'라고만 답하세요.", {}, {"ok": "string"},
+                timeout=AGENT_PROBE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            status[name] = {"available": False, "error": f"{AGENT_PROBE_TIMEOUT}초 미응답"}
+        except Exception as error:
+            status[name] = {"available": False, "error": f"{type(error).__name__}: {error}"[:500]}
+        else:
+            status[name] = {"available": True}
+        status[name]["seconds"] = round((datetime.now(KST) - started).total_seconds(), 1)
+    up = [name for name in ("claude", "codex") if status[name]["available"]]
+    mode = "collab" if len(up) == 2 else (f"solo:{up[0]}" if up else "none")
+    record = {"run_id": run_id, "checked_at": datetime.now(KST).isoformat(timespec="seconds"),
+              "mode": mode, "agents": status,
+              "independent_cross_review": mode == "collab"}
+    write_json(discussion / AGENT_STATUS_FILE, record)
+    for name in ("claude", "codex"):
+        if not status[name]["available"]:
+            print(f"Agent unavailable: {AGENT_NAMES[name]} ({status[name]['error']})", file=sys.stderr, flush=True)
+    if mode == "none":
+        raise RuntimeError("Both agents unavailable: " + "; ".join(
+            f"{AGENT_NAMES[n]} {status[n]['error']}" for n in status))
+    if mode != "collab":
+        print(f"Solo mode: {AGENT_NAMES[up[0]]} only. {NO_CROSS_REVIEW}", flush=True)
+    return record
+
+
+def solo_note(author, reviewer):
+    if author != reviewer:
+        return ""
+    other = AGENT_NAMES["codex" if author == "claude" else "claude"]
+    return (f"[단독 운영] 이번 회차는 {other}가 응답하지 않아 {AGENT_NAMES[author]}가 작성과 검토를 별도 세션으로 "
+            "나눠 진행합니다. 독립 교차 검토가 아니므로 작성자 논리를 그대로 믿지 말고 수치로 다시 확인해 더 엄격하게 "
+            "판단하세요. 아래 지시문에서 Claude/GPT는 각각 작성 세션/검토 세션을 뜻합니다. ")
 
 
 def executable(name):
@@ -289,7 +337,7 @@ def publish_files(root, files, message, expected=None):
     return commit
 
 
-def apply_code_change(root, run_id, target, plan):
+def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER):
     if target not in CODE_TARGETS:
         raise ValueError("Code target is outside the approved file list")
     path = root / target
@@ -304,18 +352,20 @@ def apply_code_change(root, run_id, target, plan):
         candidate.write_text(before, encoding="utf-8")
         # [2026-12-08 사용자 요청] 검토자가 거부만 하지 말고 대안·해결책을 내게 하고, 작성자가 그 해결책으로 한 번 더 고쳐 재검토
         # [2026-12-08 사용자 요청] 역할 교대: 코드 작성 CODE_EDITOR(GPT), diff 검토 CODE_REVIEWER(Claude)
-        editor, reviewer = AGENT_NAMES[CODE_EDITOR], AGENT_NAMES[CODE_REVIEWER]
-        edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if CODE_EDITOR == "claude" else
+        # [2026-12-09 사용자 요청] 단독 운영이면 editor_name == reviewer_name (별도 세션: 호출마다 새 세션)
+        editor, reviewer = AGENT_NAMES[editor_name], AGENT_NAMES[reviewer_name]
+        note = solo_note(editor_name, reviewer_name)
+        edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if editor_name == "claude" else
                      "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
                      "서비스 실행이나 재시작 명령은 쓰지 마세요.")
         feedback = None
         for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
             if feedback is None:
-                ask(CODE_EDITOR, "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule,
+                ask(editor_name, note + "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
                     {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             else:
-                ask(CODE_EDITOR, f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
+                ask(editor_name, note + f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
                     "(이미 직전 수정이 들어 있음)을 그 fix대로 고쳐 거부 사유를 모두 해소하세요. 합의안의 목적은 유지하세요. "
                     + edit_rule,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
@@ -330,7 +380,7 @@ def apply_code_change(root, run_id, target, plan):
             if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
                 raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
             compile(after.lstrip("\ufeff"), target, "exec")
-            verdict = ask(CODE_REVIEWER, f"{editor}가 작성한 diff를 합의안과 대조해 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
+            verdict = ask(reviewer_name, note + f"{editor}가 작성한 diff를 합의안과 대조해 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
                           "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
                           "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요. "
                           "[2026-12-08 사용자 결정] 여기서 '실제 거래'는 live_trader*.py·binance_executor.py의 실제 돈 주문만 뜻합니다. "
@@ -354,7 +404,8 @@ def apply_code_change(root, run_id, target, plan):
         raise ValueError(f"Published {commit}, but local source changed during publication")
     write_text(path, after)
     return {"file": target, "commit": commit, "changed_lines": changed_lines, "editor": editor, "reviewer": reviewer,
-            "review": verdict["reason"], "review_rounds": attempt}
+            "review": verdict["reason"], "review_rounds": attempt,
+            "independent_cross_review": editor_name != reviewer_name}
 
 
 def apply_pending(root, strategy_path, pending_path):
@@ -448,6 +499,12 @@ def review(root, result, strategy_path, pending_path):
         or previous.get("entry_rule", DEFAULT_RULE) != active_rule
     ):
         return
+    # [2026-12-09 사용자 요청] 회차마다 양쪽 참여 확인 → 둘 다 되면 기존 협업, 한쪽만 되면 단독 운영
+    status = probe_agents(discussion, run_id)
+    solo = status["mode"] != "collab"
+    author = status["mode"].split(":", 1)[1] if solo else "claude"
+    critic = author if solo else "codex"
+    note = solo_note(author, critic)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
             or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()):
@@ -455,8 +512,8 @@ def review(root, result, strategy_path, pending_path):
         prior_breaches = read_json(breach_path) if breach_path.exists() else []
         loss_evidence, breaches = collect_auto_entry_losses(root, datetime.now(KST), prior_breaches)
         write_json(breach_path, breaches)
-        proposal = ask("claude",
-                       "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
+        proposal = ask(author,
+                       note + "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
                        "metrics의 pnl, h1, h2, worst는 달러 손익(총합, 전반기, 후반기, 최악월), "
                        "n은 거래 수, roi와 liqp는 각각 건당 수익률과 청산율(%)입니다. "
@@ -474,7 +531,8 @@ def review(root, result, strategy_path, pending_path):
                         "cut": "number", "entry_rule": "string"})
         if proposal["cut"] not in candidates:
             raise ValueError("Claude proposed a cut outside the simulation candidates")
-        proposal = {"date": date, "run_id": run_id, **proposal, "auto_entry_losses": loss_evidence}
+        proposal = {"date": date, "run_id": run_id, **proposal, "auto_entry_losses": loss_evidence,
+                    "author": AGENT_NAMES[author], "mode": status["mode"]}
         try:
             proposal["entry_rule"] = normalize_rule(proposal["entry_rule"])
         except ValueError as error:
@@ -498,8 +556,8 @@ def review(root, result, strategy_path, pending_path):
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
             or "loss_review" not in reply or not reply.get("includes_account_losses")):
-        reply = ask("codex",
-                    "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
+        reply = ask(critic,
+                    note + "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
                     "승인할 cut을 실험 후보에서 하나 고르세요. 변경을 승인하지 않으면 "
                     "첫 후보의 cut을 반환하세요. 새 entry_rule은 rule_trial의 eligible이 true(손실 대책 자동 기준 "
@@ -522,12 +580,14 @@ def review(root, result, strategy_path, pending_path):
                      "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
             raise ValueError("Codex selected a cut outside the simulation candidates")
-        reply = {"date": date, "run_id": run_id, **reply, "includes_account_losses": True}
+        reply = {"date": date, "run_id": run_id, **reply, "includes_account_losses": True,
+                 "author": AGENT_NAMES[critic], "mode": status["mode"],
+                 "independent_cross_review": not solo}
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
-    final = ask("claude",
-                "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
+    final = ask(author,
+                note + "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
                 "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
                 "그 외에는 현재 entry_rule을 반환하세요. "
@@ -558,7 +618,10 @@ def review(root, result, strategy_path, pending_path):
     rule = final["entry_rule"] if rule_agreed else active_rule
     strategy = {"source_date": date, "source_run": run_id, "server_profile": profile,
                 "cut": cut, "entry_rule": rule, "rationale": final["rationale"],
-                "loss_plan": final["loss_plan"], "code_change": final["code_change"]}
+                "loss_plan": final["loss_plan"], "code_change": final["code_change"],
+                "review_mode": status["mode"], "independent_cross_review": not solo}
+    if solo:
+        strategy["rationale"] = f"[{NO_CROSS_REVIEW}] " + strategy["rationale"]
     if (cut, rule) != (final["cut"], final["entry_rule"]):
         strategy["rationale"] = "요청된 변경 일부가 합의 또는 시험 조건을 충족하지 못했습니다. " + strategy["rationale"]
     if (cut, rule) != (active_cut, active_rule):
@@ -575,12 +638,18 @@ def review(root, result, strategy_path, pending_path):
     if target != "없음" and final["code_change"].strip() != "없음":
         outcome = {"run_id": run_id, "file": target, "plan": final["code_change"]}
         try:
-            outcome.update(status="pushed", **apply_code_change(root, run_id, target, final["code_change"]))
+            outcome.update(status="pushed", **apply_code_change(
+                root, run_id, target, final["code_change"],
+                editor_name=author if solo else CODE_EDITOR, reviewer_name=author if solo else CODE_REVIEWER))
         except Exception as error:
             outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
             print(f"Code change not applied: {outcome['error']}", file=sys.stderr, flush=True)
         else:
             print(f"Code change published: {target} {outcome.get('commit')}", flush=True)
+        if solo:
+            outcome["review_mode"] = status["mode"]
+            outcome["independent_cross_review"] = False
+            print(f"Code change review: {NO_CROSS_REVIEW}", flush=True)
         write_json(discussion / "code_change.json", outcome)
         archive_discussion(discussion, "code_change", outcome)
 
@@ -704,6 +773,7 @@ def export_summary(root, now):
             "gpt_loss_review": _clip(reply.get("loss_review")),
             "loss_plan": _clip(strategy.get("loss_plan")),
             "code_change": _clip(strategy.get("code_change")),
+            "review_mode": strategy.get("review_mode", "collab"),
         }
     decision_rows = [decisions[key] for key in sorted(decisions)][-SUMMARY_DAYS * 24 // INTERVAL_HOURS:]
     write_json(out / "runs.json", run_rows)
