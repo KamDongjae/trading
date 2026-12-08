@@ -798,6 +798,23 @@ def _maybe_background_jobs(force=False):
                         pm.train(profile='binance_v3')
             except Exception as e:
                 print(f"⚠️ 바이낸스 history/모델 작업 실패: {e}")
+            # [2026-12-09 사용자 요청] 예측 탭(chart_forecast) 모델도 20시간마다 재학습. 위 바이낸스 1시간봉 이어받기 뒤라 최신 데이터 사용.
+            # 메모리를 많이 써서(수 GB) 별도 프로세스로 돌림 → 끝나면 메모리 반환. 결과 models/chart_forecast*.pkl/json, 로그 reports/chart_forecast_train_log.txt
+            try:
+                # 로그 파일 시각 기준 = 실패해도 20시간 동안 재시도 안 함(메모리 많이 쓰는 학습을 매시간 반복하지 않게)
+                cf_path = os.path.join(SCRIPT_DIR, "reports", "chart_forecast_train_log.txt")
+                age_h = (time.time() - os.path.getmtime(cf_path)) / 3600 if os.path.exists(cf_path) else 999
+                if age_h >= 20 and _ensure_sklearn():
+                    import subprocess
+                    print("🧠 예측 탭(chart_forecast) 모델 학습 시작")
+                    with open(os.path.join(SCRIPT_DIR, "reports", "chart_forecast_train_log.txt"), "w", encoding="utf-8") as lf:
+                        res = subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "chart_forecast.py")], cwd=SCRIPT_DIR,
+                                             stdout=lf, stderr=subprocess.STDOUT, timeout=7200,
+                                             env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    print(f"🧠 예측 탭 모델 학습 {'완료' if res.returncode == 0 else f'실패(코드 {res.returncode}) — 로그 확인'}")
+            except Exception as e:
+                print(f"⚠️ 예측 탭 모델 학습 실패: {e}")
         finally:
             _bg_state["running"] = False
     threading.Thread(target=_job, daemon=True).start()
