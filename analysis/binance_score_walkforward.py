@@ -1,9 +1,10 @@
-"""Compare Binance collector rankings on chronological, common candidate sets."""
+"""Compare collector rankings on chronological, common candidate sets."""
 import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
@@ -11,40 +12,54 @@ from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = "long_score short_score atr_pct vol_z cvd_1h rsi rsi_delta bb_percent ls_ratio oi_change_pct funding chg_30m_pct ema_gap trend".split()
+REPLACEMENT_FEATURES = [name for name in FEATURES if name not in ("long_score", "short_score")]
 COSTS = (0.30, 0.45, 0.50)
 
 
-def load_data(as_of):
+def load_data(as_of, exchange="binance"):
     columns = set(FEATURES) - {"ema_gap", "trend"}
-    columns.update("timestamp ticker interval price_usd ema20 ema60 verdict exp4".split())
-    paths = sorted(ROOT.glob("market_data_log_binance_??????.csv"))
-    market = pd.concat([pd.read_csv(p, usecols=list(columns), low_memory=False) for p in paths])
-    market = market[market.interval.eq("1h") & market.price_usd.gt(0)].copy()
+    columns.update("timestamp ticker interval ema20 ema60 verdict exp4".split())
+    pattern, price_column = {
+        "binance": ("market_data_log_binance_??????.csv", "price_usd"),
+        "bithumb": ("market_data_log_v3_????????_????????.csv", "price_krw"),
+        "upbit": ("claude_view/upbit_market_log_??????.csv", "price"),
+    }[exchange]
+    aliases = {"cvd_diff": "cvd_1h", "chg_30m": "chg_30m_pct"} if exchange == "upbit" else {}
+    fields = columns | {price_column} | aliases.keys()
+    paths = sorted(ROOT.glob(pattern))
+    market = pd.concat([pd.read_csv(p, usecols=lambda col: col in fields, low_memory=False) for p in paths])
+    market = market.rename(columns={source: dest for source, dest in aliases.items() if dest not in market})
+    market["quote_price"] = market[price_column]
+    if "interval" in market:
+        market = market[market.interval.eq("1h")]
+    market = market[market.quote_price.gt(0)].copy()
+    for column in columns - set(market):
+        market[column] = np.nan
     market.timestamp = pd.to_datetime(market.timestamp)
     if as_of is not None:
         market = market[market.timestamp.le(as_of)]
     if market.empty:
         raise ValueError("No market snapshots before --as-of")
-    market = market.sort_values("timestamp").drop_duplicates(["timestamp", "ticker"], keep="last")
+    market = market.sort_values("timestamp").drop_duplicates(
+        ["timestamp", "ticker"], keep="last"
+    ).reset_index(drop=True)
     stamps = market.timestamp.drop_duplicates()
     stamps = stamps[~stamps.dt.floor("h").duplicated()]
     mature = market.timestamp.le(market.timestamp.max() - pd.Timedelta(hours=4, minutes=7))
     data = market[mature & market.timestamp.isin(stamps)].copy()
-    quotes = market[["timestamp", "ticker", "price_usd"]].rename(
-        columns={"timestamp": "quote_time", "price_usd": "quote_price"}
-    )
+    quotes = market[["timestamp", "ticker", "quote_price"]].rename(columns={"timestamp": "quote_time"})
     for minutes in (30, 60, 90, 120, 150, 180, 210, 240):
         target = data[["timestamp", "ticker"]].assign(
             target=data.timestamp + pd.Timedelta(minutes=minutes)
         )
         match = pd.merge_asof(target, quotes, left_on="target", right_on="quote_time",
                               by="ticker", direction="nearest", tolerance=pd.Timedelta(minutes=7))
-        data[f"r{minutes}"] = 100 * (match.quote_price.to_numpy() / data.price_usd.to_numpy() - 1)
+        data[f"r{minutes}"] = 100 * (match.quote_price.to_numpy() / data.quote_price.to_numpy() - 1)
         if minutes == 240:
             data["exit"] = match.quote_time.to_numpy()
     path_returns = data[[f"r{m}" for m in range(30, 241, 30)]]
     data["short_mae"] = path_returns.max(axis=1, skipna=False).clip(lower=0)
-    data["ema_gap"] = 100 * (data.price_usd / data.ema20 - 1)
+    data["ema_gap"] = 100 * (data.quote_price / data.ema20 - 1)
     data["trend"] = 100 * (data.ema20 / data.ema60 - 1)
     valid_atr = data.atr_pct.where(data.atr_pct.gt(0))
     data["ema_raw"] = -data.ema_gap / valid_atr
@@ -54,7 +69,7 @@ def load_data(as_of):
     diagnostics = sorted(ROOT.glob("binance_score_diagnostics_??????.csv"))
     diagnostics += sorted(ROOT.glob("binance_score_diagnostics_v2_??????.csv"))
     data["exp4_krw"] = np.nan
-    if diagnostics:
+    if diagnostics and exchange == "binance":
         krw = pd.concat([pd.read_csv(p, usecols=["timestamp", "ticker", "exp4_krw"])
                          for p in diagnostics])
         krw.timestamp = pd.to_datetime(krw.timestamp)
@@ -99,21 +114,107 @@ def compare(label, data, scores, side):
         print(f"    {score:>12} IC={ic:+.3f} {' '.join(values)} P10={tail:+.2f}{risk}")
 
 
+def report_score_bands(sample, scores, side):
+    # Keep the existing score scale. Put replacement scores on a within-snapshot
+    # percentile scale so the bands have a consistent interpretation across folds.
+    baseline, *replacements = scores
+    bands_data = sample[["timestamp", "r240", *scores]].copy()
+    bands_data[replacements] = 100 * bands_data.groupby("timestamp")[replacements].rank(pct=True)
+    bands_data = bands_data.dropna(subset=["r240", *scores])
+    bands_data["outcome"] = side * bands_data.r240
+    for score in [baseline, *replacements]:
+        band = (bands_data[score].clip(0, 99.999) // 10).astype(int)
+        stats = bands_data.groupby(band).outcome.agg(["size", "mean", "median"])
+        comparisons = stats["mean"].diff()
+        adjacent = comparisons[stats.index.to_series().diff().eq(1)]
+        rank_corr = stats.index.to_series().corr(stats["mean"], method="spearman") if len(stats) > 1 else np.nan
+        delta = stats.at[5, "mean"] - stats.at[3, "mean"] if {3, 5} <= set(stats.index) else np.nan
+        print(f"    {score} band Spearman={rank_corr:+.3f} rising={adjacent.gt(0).sum()}/{len(adjacent)}"
+              f" 50s-minus-30s={delta:+.2f} pp")
+        print("      " + " | ".join(
+            f"{index * 10}s n={int(row['size'])} avg={row['mean']:+.2f}% med={row['median']:+.2f}%"
+            for index, row in stats.iterrows()
+        ))
+
+
+def compare_replacement_scores(data, start, end, risk_adjusted, rank_target):
+    train = data[data.exit.lt(start)]
+    sample = data[data.timestamp.between(start, end, inclusive="left")].copy()
+    if train.empty or sample.empty:
+        return
+
+    # Equal weight per snapshot, so snapshots with more listed coins do not dominate.
+    groups = train.groupby("timestamp").r240
+    weights = 1 / groups.transform("size")
+    relative_return = (train.r240 - groups.transform("median")).clip(-10, 10)
+    weights /= weights.mean()
+    features = train[REPLACEMENT_FEATURES]
+    candidates = sample[REPLACEMENT_FEATURES]
+    linear = make_pipeline(SimpleImputer(), StandardScaler(), Ridge(alpha=500))
+    linear.fit(features, relative_return, ridge__sample_weight=weights)
+    nonlinear = HistGradientBoostingRegressor(
+        max_iter=60, max_leaf_nodes=7, min_samples_leaf=200, l2_regularization=10,
+        early_stopping=False, random_state=0,
+    )
+    nonlinear.fit(features, relative_return, sample_weight=weights)
+    for label, model in (("new_linear", linear), ("new_nonlinear", nonlinear)):
+        sample[label] = model.predict(candidates)
+
+    raw_scores = ["new_linear", "new_nonlinear"]
+    if rank_target:
+        # Predict the realized position within the market, reducing the influence
+        # of isolated large returns on how the model orders the rest of the coins.
+        target_rank = groups.rank(pct=True) - 0.5
+        nonlinear.fit(features, target_rank, sample_weight=weights)
+        sample["new_rank"] = nonlinear.predict(candidates)
+        raw_scores.append("new_rank")
+
+    print(f"{start:%m-%d} to {end:%m-%d} (exclusive) | train={len(train)}")
+    for label, side in (("long", 1), ("short", -1)):
+        if side == -1:
+            sample[raw_scores] *= -1
+        scores = raw_scores.copy()
+        if risk_adjusted:
+            path = train[[f"r{minutes}" for minutes in range(30, 241, 30)]]
+            adverse_move = (-side * path).max(axis=1, skipna=False).clip(lower=0)
+            utility = (side * train.r240 - 0.25 * adverse_move).dropna()
+            if not utility.empty:
+                target = (utility - utility.groupby(train.timestamp).transform("median")).clip(-10, 10)
+                nonlinear.fit(features.loc[utility.index], target, sample_weight=weights.loc[utility.index])
+                sample["new_risk"] = nonlinear.predict(candidates)
+                scores.append("new_risk")
+        print(f"  {label} score bands (4h direction return)")
+        report_score_bands(sample, [f"{label}_score", *scores], side)
+        compare(f"{label} all", sample, [f"{label}_score", *scores], side)
+        if side == -1:
+            compare("final SHORT", sample[sample.verdict.eq("SHORT")], ["v3_short", *scores], side)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", default="2026-11-27")
     parser.add_argument("--days", type=int, default=3)
     parser.add_argument("--as-of", type=pd.Timestamp, help="Latest allowed KST quote timestamp")
+    parser.add_argument("--exchange", choices=("binance", "bithumb", "upbit"), default="binance")
+    parser.add_argument("--replacement", action="store_true",
+                        help="Compare new scores on the same candidate sets and basket sizes")
+    parser.add_argument("--risk-adjusted", action="store_true",
+                        help="Also compare direction-specific scores penalizing adverse moves")
+    parser.add_argument("--rank-target", action="store_true",
+                        help="Also train on the realized cross-sectional return rank")
     args = parser.parse_args()
     if args.days <= 0:
         parser.error("--days must be positive")
-    data = load_data(args.as_of)
+    data = load_data(args.as_of, args.exchange)
     if data.empty:
         parser.error("No mature four-hour observations")
     print(f"{data.timestamp.min()} to {data.timestamp.max()} | {len(data)} observations")
     print("Net return costs: 0.30 / 0.45 / 0.50 percentage points. MAE uses 30-minute marks.")
     for start in pd.date_range(args.start, data.timestamp.max(), freq=f"{args.days}D"):
         end = start + pd.Timedelta(days=args.days)
+        if args.replacement or args.risk_adjusted or args.rank_target:
+            compare_replacement_scores(data, start, end, args.risk_adjusted, args.rank_target)
+            continue
         train = data[data.exit.lt(start)]
         sample = data[data.timestamp.between(start, end, inclusive="left")].copy()
         print(f"{start:%m-%d} to {end:%m-%d} (exclusive)")
