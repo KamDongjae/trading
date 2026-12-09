@@ -10,6 +10,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from score_entry_context import five_regimes, new_entry_signals
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = "long_score short_score atr_pct vol_z cvd_1h rsi rsi_delta bb_percent ls_ratio oi_change_pct funding chg_30m_pct ema_gap trend".split()
@@ -22,7 +23,7 @@ COSTS = (0.30, 0.45, 0.50)
 def load_data(as_of, exchange="binance", include_pending=False, include_past_returns=False,
               return_quote_stream=False):
     columns = set(FEATURES) - {"ema_gap", "trend"}
-    columns.update("timestamp ticker interval ema20 ema60 verdict exp4".split())
+    columns.update("timestamp ticker interval ema20 ema60 verdict exp4 regime".split())
     pattern, price_column = {
         "binance": ("market_data_log_binance_??????.csv", "price_usd"),
         "bithumb": ("market_data_log_v3_????????_????????.csv", "price_krw"),
@@ -47,6 +48,8 @@ def load_data(as_of, exchange="binance", include_pending=False, include_past_ret
     market = market.sort_values("timestamp").drop_duplicates(
         ["timestamp", "ticker"], keep="last"
     ).reset_index(drop=True)
+    market["logged_entry_signal"] = new_entry_signals(market)
+    market["market_regime"] = five_regimes(market)
     stamps = market.timestamp.drop_duplicates()
     stamps = stamps[~stamps.dt.floor("h").duplicated()]
     selected = market.timestamp.isin(stamps)

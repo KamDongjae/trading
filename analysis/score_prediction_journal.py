@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS forecasts (
     short_score REAL,
     chg_30m_pct REAL,
     signed_move REAL NOT NULL,
+    logged_verdict TEXT,
+    logged_entry_signal INTEGER,
+    market_regime TEXT,
     exit TEXT,
     r240 REAL,
     PRIMARY KEY (exchange, model, timestamp, ticker)
@@ -25,10 +28,12 @@ CREATE TABLE IF NOT EXISTS forecasts (
 """
 HORIZON = pd.Timedelta(hours=4)
 MATCH_TOLERANCE = pd.Timedelta(minutes=7)
+ENTRY_COLUMNS = {"logged_verdict": "TEXT", "logged_entry_signal": "INTEGER", "market_regime": "TEXT"}
 
 
 def forecast_rows(exchange, data, latest_forecasts, observed_at, published_at, source_revision):
-    columns = ["timestamp", "ticker", "quote_price", "long_score", "short_score", "chg_30m_pct"]
+    columns = ["timestamp", "ticker", "quote_price", "long_score", "short_score", "chg_30m_pct",
+               "verdict", "logged_entry_signal", "market_regime"]
     recent = data.loc[data.timestamp.ge(published_at - HORIZON + MATCH_TOLERANCE), columns]
     quotes = recent.set_index(["timestamp", "ticker"])
     rows = []
@@ -45,6 +50,8 @@ def forecast_rows(exchange, data, latest_forecasts, observed_at, published_at, s
                 exchange, name, str(timestamp), ticker, str(published_at), source_revision,
                 float(source.quote_price), float(source.long_score), float(source.short_score),
                 float(source.chg_30m_pct), float(score["projected_move_pct"]),
+                source.verdict if pd.notna(source.verdict) else "",
+                int(source.logged_entry_signal), source.market_regime,
             ))
 
     return rows
@@ -57,11 +64,16 @@ def record_and_settle(path, exchange, data, market_quotes, latest_forecasts, obs
         connection.execute(SCHEMA)
         connection.execute("CREATE INDEX IF NOT EXISTS forecast_exchange_time ON forecasts (exchange, timestamp)")
         connection.execute("BEGIN IMMEDIATE")
+        present = {column[1] for column in connection.execute("PRAGMA table_info(forecasts)")}
+        for column, sql_type in ENTRY_COLUMNS.items():
+            if column not in present:
+                connection.execute(f"ALTER TABLE forecasts ADD COLUMN {column} {sql_type}")
         rows = forecast_rows(exchange, data, latest_forecasts, observed_at, publication_clock(), source_revision)
         connection.executemany(
             "INSERT INTO forecasts (exchange, model, timestamp, ticker, published_at, source_revision,"
-            " quote_price, long_score, short_score, chg_30m_pct, signed_move)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            " quote_price, long_score, short_score, chg_30m_pct, signed_move,"
+            " logged_verdict, logged_entry_signal, market_regime)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             rows,
         )
         bounds = "" if review_from is None else " AND timestamp >= ?"

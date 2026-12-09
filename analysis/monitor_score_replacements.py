@@ -583,13 +583,42 @@ def market_relative_forecasts(data, train, calibrate, future):
     }
 
 
+def multihorizon_forecasts(train, calibrate, future, calibration_4h, future_4h):
+    calibration_outputs = {"4h": calibration_4h}
+    future_outputs = {"4h": future_4h}
+    for horizon in ("r60", "r120"):
+        known = train.dropna(subset=[horizon])
+        if known.timestamp.nunique() < MIN_DIRECTION_SNAPSHOTS:
+            continue
+        model = replacement_model(nonlinear=False)
+        weights = 1 / known.groupby("timestamp")[horizon].transform("size")
+        model.fit(known[REPLACEMENT_FEATURES], known[horizon].clip(-10, 10),
+                  ridge__sample_weight=weights / weights.mean())
+        calibration_outputs[horizon] = model.predict(calibrate[REPLACEMENT_FEATURES])
+        future_outputs[horizon] = model.predict(future[REPLACEMENT_FEATURES])
+    labels = calibrate.r240.gt(0)
+    if len(calibration_outputs) == 1 or labels.nunique() < 2:
+        return {}
+    weights = 1 / calibrate.groupby("timestamp").r240.transform("size")
+    model = make_pipeline(StandardScaler(), LogisticRegression(C=0.25, max_iter=200))
+    model.fit(pd.DataFrame(calibration_outputs), labels,
+              logisticregression__sample_weight=weights / weights.mean())
+    signals = model.predict_proba(pd.DataFrame(calibration_outputs))[:, 1]
+    expected = IsotonicRegression(out_of_bounds="clip").fit(signals, calibrate.r240, sample_weight=weights)
+    predicted = expected.predict(model.predict_proba(pd.DataFrame(future_outputs))[:, 1])
+    return {
+        "multihorizon": predicted,
+        "multihorizon_8h": predicted + recent_bias(calibrate, expected.predict(signals), future, predicted, 8),
+    }
+
+
 def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(),
                      strength=False, robust=(), classify=False, score_context=False,
                      market_context=False, regime_bias=False, tree_direction=False,
                      observed_through=None, error_direction=False, price_path=False, trend_agreement=False,
                      recent_training=False, probability_score=False, relative_context=False, consensus=False,
                      disagreement_model=False, peer_context=False, market_relative=False,
-                     side_value=False, ticker_residual=False, seasonal_context=False):
+                     side_value=False, ticker_residual=False, seasonal_context=False, multihorizon=False):
     market_columns = ["chg_30m_pct", "ema_gap", "trend", "atr_pct"]
     market_features = []
     if any((market_context, tree_direction, error_direction, price_path, probability_score, relative_context,
@@ -781,6 +810,13 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
             forecasts[f"{name}_blend"] = (fallback + corrected) / 2
     if market_relative:
         forecasts.update(market_relative_forecasts(data, train, calibrate, future))
+    if multihorizon:
+        horizon_forecasts = multihorizon_forecasts(
+            train, calibrate, future, signals, model.predict(future[REPLACEMENT_FEATURES]),
+        )
+        forecasts.update(horizon_forecasts)
+        if "recent_bias_8h" in forecasts and "multihorizon_8h" in horizon_forecasts:
+            forecasts["multihorizon_blend"] = (forecasts["recent_bias_8h"] + horizon_forecasts["multihorizon_8h"]) / 2
     if side_value:
         fallback = forecasts.get("recent_bias_8h")
         if fallback is None:
@@ -799,7 +835,8 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
     for name, moves in forecasts.items():
         summary = summarize_directions(future, moves)
         if (name in ("adaptive_consensus", "side_value")
-                or name.startswith(("disagreement_", "market_relative", "ticker_residual_", "seasonal_context"))) and "recent_bias_8h" in forecasts:
+                or name.startswith(("disagreement_", "market_relative", "ticker_residual_", "seasonal_context",
+                                    "multihorizon"))) and "recent_bias_8h" in forecasts:
             summary["disagreement_vs_8h"] = forecast_disagreement(future, forecasts["recent_bias_8h"], moves)
         if name == "incumbent_error_peer_context" and "incumbent_error_price_path" in forecasts:
             summary["disagreement_vs_price_path"] = forecast_disagreement(
@@ -834,6 +871,7 @@ def rolling_direction_research(data, models):
             trend_agreement=any(name.startswith("trend_agreement_") for name in models),
             probability_score=any(name.endswith("_probability") for name in models),
             consensus="adaptive_consensus" in models,
+            multihorizon=any(name.startswith("multihorizon") for name in models),
         )
         for name, periods in research.items():
             summary = report.get(name, {})
