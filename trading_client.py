@@ -18,7 +18,7 @@ import requests
 import threading
 import hashlib
 from pathlib import Path
-from strategy_rules import BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT, BINANCE_V3_SHORT_TAKE_PROFIT_PCT
+from strategy_rules import BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT, short_tuning
 
 CLIENT_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 from collections import deque
@@ -4141,6 +4141,7 @@ class TradingClient:
             return
         pos_map = {p['ticker']: p for p in self._account[2]}
         changed = False
+        take_profit_pct = short_tuning(_fallback_dir)[1]
         for t, info in list(self._auto_pos.items()):
             p = pos_map.get(t)
             if t in self._auto_closing or not p or not self._auto_pos_matches(p, info):
@@ -4151,13 +4152,13 @@ class TradingClient:
             h = float(info.get('hold_h', 0) or 0)
             price, mark, leverage = p.get('entry_price', 0), p.get('current_price', 0), p.get('leverage', 0)
             exit_hit = False
-            if (info.get('ex') == 'binance' and info.get('side') == 'short'
+            if (take_profit_pct > 0 and info.get('ex') == 'binance' and info.get('side') == 'short'
                     and p.get('entry_source') != 'manual'
                     and all(isfinite(value) and value > 0 for value in (price, mark, leverage))):
                 net_roi = ((price - mark) / price * 100 - BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT) * leverage
-                if net_roi >= BINANCE_V3_SHORT_TAKE_PROFIT_PCT - 1e-9:
+                if net_roi >= take_profit_pct - 1e-9:
                     exit_hit = True
-                    info['close_reason'] = f"순익절({net_roi:.1f}%, 목표 {BINANCE_V3_SHORT_TAKE_PROFIT_PCT:g}%)"
+                    info['close_reason'] = f"순익절({net_roi:.1f}%, 목표 {take_profit_pct:g}%)"
             # [2026-11-26 수동, 사용자 요청] 수익 유지 컷 — 최대 이익(best, 가격 %)을 기억했다가 GIVE%p 되돌리면 정리
             if not exit_hit and AUTO_TRAIL_ON:
                 p = pos_map.get(t)

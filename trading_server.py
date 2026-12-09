@@ -19,7 +19,7 @@ import json
 import io
 import hashlib
 from pathlib import Path
-from strategy_rules import BINANCE_V3_SHORT_PUP_MAX
+from strategy_rules import short_tuning
 
 SERVER_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 import matplotlib
@@ -3947,6 +3947,8 @@ def _regime_of(exchange):
 def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy=None):
     """results 전체에 p_up을 채우고, 확률이 판정 방향과 안 맞으면 판정을 대기로 내린다."""
     skipped = {r['ticker'] for r in results if r.get('_entry_age_blocked')}
+    short_p_up_max = (short_tuning(_fallback_dir)[0] if exchange == 'binance'
+                      and BINANCE_UNIVERSE == 'v3' else V2_SHORT_PUP_MAX)
     prediction_args = {'eligible_tickers': {r['ticker'] for r in results} - skipped} if skipped else {}
     try:
         if prob_model is not None and len(skipped) < len(results):
@@ -4009,7 +4011,6 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
         e4 = r.get('exp4')
         if VERDICT_V2 and e4 is not None:
             _s_cut = v3_strategy[0] if v3_strategy is not None else V2_SHORT_EXP4_MAX
-            _s_pup_max = BINANCE_V3_SHORT_PUP_MAX if exchange == 'binance' and BINANCE_UNIVERSE == 'v3' else V2_SHORT_PUP_MAX
             reg = r.get('regime') or _regime_of(exchange)  # [2026-11-23] 거래소별 자기 레짐(업비트도 빗썸 레짐 말고 업비트 레짐)
             if v == 'LONG':
                 _mtag = ''
@@ -4030,15 +4031,15 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
                     r['verdict'], r['verdict_reason'] = '', f"롱후보({why}) 하락장 대기 · {_mtag}4h예상 {e4:+.2f}%"
                 else:
                     r['verdict_reason'] = f"{why} · {_mtag}4h예상 {e4:+.2f}% · 확률 {p:.2f}"
-            elif e4 < _s_cut and p < _s_pup_max and mkt_r4 is not None and mkt_r4 >= V2_SHORT_BLOCK_MKT_R4:
+            elif e4 < _s_cut and p < short_p_up_max and mkt_r4 is not None and mkt_r4 >= V2_SHORT_BLOCK_MKT_R4:
                 rejects[ticker] = 'REGIME_BLOCK'
                 r['verdict'], r['verdict_reason'] = '', f"숏후보 시장 반등 중(4h {mkt_r4:+.1f}%) 대기 · 4h예상 {e4:+.2f}%"
-            elif (e4 < _s_cut and p < _s_pup_max and V2_SHORT_RSI_MIN
+            elif (e4 < _s_cut and p < short_p_up_max and V2_SHORT_RSI_MIN
                   and not (exchange == 'binance' and BINANCE_UNIVERSE == 'v3')
                   and r.get('rsi') is not None and float(r.get('rsi') or 0) < V2_SHORT_RSI_MIN):
                 # [2026-11-25 수동, 사용자 승인] RSI 낮은(이미 많이 빠진) 코인 모델 숏 대기
                 r['verdict'], r['verdict_reason'] = '', f"숏후보 RSI {float(r.get('rsi') or 0):.0f}<{V2_SHORT_RSI_MIN:g} 대기 · 4h예상 {e4:+.2f}%"
-            elif e4 < _s_cut and p < _s_pup_max:
+            elif e4 < _s_cut and p < short_p_up_max:
                 r['verdict'] = 'SHORT'
                 r['verdict_reason'] = f"모델 숏 · 4h예상 {e4:+.2f}% · 확률 {p:.2f}" + (f" ({why})" if v == 'SHORT' else "")
             elif v == 'SHORT':

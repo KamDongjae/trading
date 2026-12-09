@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from auto_entry_loss_review import collect_auto_entry_losses
 from strategy_rules import DEFAULT_RULE, FEATURES, RULE_PATH, normalize_rule, read_rule, rule_source
+from strategy_rules import SHORT_TUNING_PATH, short_tuning
 
 ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
@@ -435,15 +436,55 @@ def apply_pending(root, strategy_path, pending_path):
     print(f"Published {STRATEGY_FILE} to {PUBLISH_REF} at {commit}", flush=True)
 
 
-def simulate(root, output, profile, cuts, entry_rule, timeout):
+def simulate(root, output, profile, cuts, entry_rule, timeout, *, daily_tuning=False):
     subprocess.run(
         [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
          "--result-json", str(output), "--min-listing-days", str(profile["min_listing_days"]),
          "--atr-max", str(profile["atr_max"]), "--server-baseline-cut", str(profile["baseline_cut"]),
-         "--entry-rule", entry_rule, "--cuts", *map(str, cuts)],
+         "--entry-rule", entry_rule, "--cuts", *map(str, cuts),
+         *(["--daily-tuning"] if daily_tuning else [])],
         cwd=root, check=True, timeout=timeout,
     )
     return read_json(output)
+
+
+def review_daily_short_tuning(root, now, result):
+    day = now.date().isoformat()
+    report_path = root / "results" / f"short-tuning-{day}.json"
+    config_path = root / SHORT_TUNING_PATH
+    if report_path.exists():
+        report = read_json(report_path)
+        if report["status"] != "measured":
+            return
+    else:
+        source_end = datetime.fromisoformat(result["data_end"]).replace(tzinfo=KST)
+        if not result.get("server_profile") or now - source_end > timedelta(days=1):
+            return
+        slot_rule = result.get("entry_rule", DEFAULT_RULE)
+        report = simulate(root, report_path, result["server_profile"],
+                          [result["candidates"][0]["cut"]], slot_rule, timeout=2700,
+                          daily_tuning=True)
+    if not report["approved"]:
+        report["status"] = "keep"
+    elif tuple(report["current"]) != short_tuning(root):
+        report["status"] = "superseded"
+    else:
+        probability, target = report["approved"]
+        config = {"p_up_max": probability, "take_profit_pct": target, "review_date": day,
+                  "data_end": report["data_end"]}
+        content = json.dumps(config, indent=2) + "\n"
+        expected = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+        if expected == content:
+            report["status"] = "applied"
+        else:
+            report["git_commit"] = publish_files(
+                root, {SHORT_TUNING_PATH: content}, f"Apply daily Binance short tuning ({day})",
+                expected=expected,
+            )
+            write_text(config_path, content)
+            report["status"] = "applied"
+    write_json(report_path, report)
+    print(f"Daily Binance short tuning {day}: {report['status']}", flush=True)
 
 
 def _loss_brief(loss):
@@ -720,7 +761,14 @@ def run(root, now, simulate_only):
         finally:
             pending.unlink(missing_ok=True)
     if not simulate_only and not publish_deferred:
-        review(root, daily["runs"][run_id], strategy_path, pending_path)
+        result = daily["runs"][run_id]
+        try:
+            review(root, result, strategy_path, pending_path)
+        finally:
+            try:
+                review_daily_short_tuning(root, now, result)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"Daily Binance short tuning will retry: {error}", file=sys.stderr, flush=True)
 
 
 def _clip(text, limit=600):

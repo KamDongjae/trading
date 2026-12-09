@@ -18,7 +18,7 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
-from strategy_rules import BINANCE_V3_SHORT_PUP_MAX, BINANCE_V3_SHORT_TAKE_PROFIT_PCT
+from strategy_rules import short_tuning
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -46,6 +46,7 @@ def main():
     ap.add_argument('--server-baseline-cut', type=float)
     ap.add_argument('--entry-rule', default='True')
     ap.add_argument('--p-up-max', type=float)
+    ap.add_argument('--daily-tuning', action='store_true')
     ap.add_argument('--take-profit-pct', type=float,
                     help='Net margin ROI target, 0 disables early take-profit')
     ap.add_argument('--test-end', type=date.fromisoformat,
@@ -53,14 +54,17 @@ def main():
     a = ap.parse_args()
     if a.test_end and not a.result_json:
         ap.error('--test-end requires --result-json')
+    if a.daily_tuning and (not a.result_json or len(a.cuts) != 1):
+        ap.error('--daily-tuning requires a JSON output and one fixed exp4 cut')
+    configured_p_up, configured_tp = short_tuning(Path(__file__).resolve().parent)
     p_up_max = a.p_up_max
     if p_up_max is None:
-        p_up_max = BINANCE_V3_SHORT_PUP_MAX if a.result_json else b3.PUP_MAX
+        p_up_max = configured_p_up if a.result_json else b3.PUP_MAX
     if not 0 < p_up_max <= 1:
         ap.error('--p-up-max must be greater than 0 and at most 1')
     take_profit_pct = a.take_profit_pct
     if take_profit_pct is None:
-        take_profit_pct = BINANCE_V3_SHORT_TAKE_PROFIT_PCT if a.result_json else 0
+        take_profit_pct = configured_tp if a.result_json else 0
     if not 0 <= take_profit_pct < float('inf'):
         ap.error('--take-profit-pct must be finite and non-negative')
     t0 = time.time()
@@ -106,6 +110,15 @@ def main():
     if a.test_end and P.empty:
         ap.error('No predictions in the historical validation window')
     orig = b3.EXP4_MAX
+    if a.daily_tuning:
+        from short_daily_tuning import evaluate
+
+        b3.EXP4_MAX = a.cuts[0]
+        report = evaluate(P, bf, test_start, end, a.min_listing_days, a.atr_max, a.entry_rule,
+                          (p_up_max, take_profit_pct), EXIT_PCT)
+        b3.EXP4_MAX = orig
+        write_json(a.result_json, {"status": "measured", "cut": a.cuts[0], **report})
+        return 0
     runs = []
     for c in a.cuts:
         b3.EXP4_MAX = c

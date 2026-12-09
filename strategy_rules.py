@@ -1,7 +1,9 @@
 """Validate and evaluate small Python entry rules without importing model code."""
 
 import ast
+import json
 import operator
+from pathlib import Path
 
 
 RULE_PATH = "strategies/binance_v3_short_entry.py"
@@ -9,12 +11,27 @@ DEFAULT_RULE = "True"
 BINANCE_V3_SHORT_PUP_MAX = 0.50
 BINANCE_V3_SHORT_TAKE_PROFIT_PCT = 48.0
 BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT = 1.4
+SHORT_TUNING_PATH = "strategies/binance_v3_short_tuning.json"
+SHORT_PUP_CANDIDATES = (0.45, 0.47, 0.50)
+SHORT_TAKE_PROFIT_CANDIDATES = (0.0, 41.0, 48.0, 49.0)
 FEATURES = ("rsi", "atr_pct", "r24", "r168", "mkt_r4", "mkt_r24", "p_up", "exp4", "age_d")
 COMPARISONS = {
     ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt,
     ast.GtE: operator.ge, ast.Eq: operator.eq, ast.NotEq: operator.ne,
 }
 COMBINATIONS = {ast.BitAnd: operator.and_, ast.BitOr: operator.or_}
+
+
+def short_tuning(root):
+    try:
+        data = json.loads((Path(root) / SHORT_TUNING_PATH).read_text(encoding="utf-8"))
+        probability, target = data["p_up_max"], data["take_profit_pct"]
+        if (type(probability) in (int, float) and probability in SHORT_PUP_CANDIDATES
+                and type(target) in (int, float) and target in SHORT_TAKE_PROFIT_CANDIDATES):
+            return probability, target
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return BINANCE_V3_SHORT_PUP_MAX, BINANCE_V3_SHORT_TAKE_PROFIT_PCT
 
 
 def _ast(expression):
