@@ -4219,6 +4219,33 @@ def _binance_v3_guard(results, feats, rejects=None):
             r['verdict_reason_raw'] = ''
 
 
+def _binance_v3_long_filters(results, features, rejects=None):
+    """Apply the USD long entry filters using closed hourly model features."""
+    market_returns = [f['r4'] for f in features.values()
+                      if f.get('r4') is not None and math.isfinite(f['r4'])]
+    market_r4 = sum(market_returns) / len(market_returns) if market_returns else None
+    for row in results:
+        if 'LONG' not in (row.get('verdict'), row.get('verdict_raw')):
+            continue
+        ticker = row['ticker']
+        f = features.get(ticker, {})
+        r24, bb, atr = f.get('r24'), f.get('bb_percent'), f.get('atr_pct')
+        reason, code = '', ''
+        if not all(value is not None and math.isfinite(value) for value in (r24, bb)):
+            reason, code = '24h 등락률 또는 볼린저밴드 위치 없음', 'LONG_ENTRY_FEATURE_MISSING'
+        elif r24 < 4.0349 or bb < 85.5631:
+            reason, code = '24h +4.0349%·볼린저밴드 위치 85.5631% 기준 미달', 'LONG_STRENGTH_FILTER'
+        elif (row.get('regime') or _regime_of('binance')) == '횡보장':
+            if market_r4 is None or atr is None or not math.isfinite(atr):
+                reason, code = '횡보장 필터의 시장 4h 또는 ATR 없음', 'LONG_ENTRY_FEATURE_MISSING'
+            elif market_r4 > 1.5 or r24 > 8 or not 0.8 <= atr <= 2.2:
+                reason, code = '횡보장 과열·ATR 기준 미충족', 'LONG_SIDEWAYS_FILTER'
+        if reason:
+            _long_reject(row, reason)
+            if rejects is not None:
+                rejects.setdefault(ticker, code)
+
+
 def apply_prob_filter(results, exchange='bithumb', diagnostics=None):  # noqa: F811 — 판정 범위 가드를 덧붙이는 래퍼
     v3 = exchange == 'binance' and BINANCE_UNIVERSE == 'v3'
     strategy = _v3_strategy() if v3 else None
@@ -4259,6 +4286,8 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None):  # noqa: F
                         row[reason_key] = '4h 예상 순수익 기준 대기'
     before_long = {r['ticker'] for r in results if r.get('verdict') == 'LONG'} if diagnostics is not None else set()
     _long_apply(results, exchange)
+    if v3 and BINANCE_LONG_MODEL == 'v3':
+        _binance_v3_long_filters(results, pmf, rejects)
     if diagnostics is not None:
         for r in results:
             if r['ticker'] in before_long and r.get('verdict') != 'LONG':
