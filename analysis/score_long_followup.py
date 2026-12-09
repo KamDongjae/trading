@@ -206,12 +206,18 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
         longs.market_regime.isin(["down", "crash"]), delayed, axis=0)
     plans["down_12m_cost_gain_5pp"] = late_fallback.assign(execution_ticker=late_fallback.ticker)
     analog_rules = ("down_analog_median", "down_analog_rebound", "down_analog_rebound_with_downside",
-                    "down_analog_tail_with_net_edge")
+                    "down_analog_tail_with_net_edge", "down_analog_tail_win_advantage",
+                    "down_analog_tail_win_gain_5pp", "down_analog_tail_win_55",
+                    "down_analog_tail_model_win_advantage", "down_analog_tail_model_win_gain_5pp")
     for name in analog_rules:
         plans[name] = delayed.assign(execution_ticker=delayed.ticker)
     analog_funnel = dict.fromkeys(("tested_slots", "with_positive_median", "with_cost_covering_rebound",
                                   "with_rebound_and_downside_balance", "with_positive_tail",
-                                  "with_positive_tail_and_higher_mean", "with_tail_and_net_edge"), 0)
+                                  "with_positive_tail_and_higher_mean", "with_tail_and_net_edge",
+                                  "with_tail_and_win_advantage", "with_tail_and_win_gain_5pp",
+                                  "with_tail_and_win_55", "with_tail_and_model_win_advantage",
+                                  "with_tail_and_model_win_gain_5pp"), 0)
+    tail_cases = []
     diagnostics = dict.fromkeys(("down_slots", "with_model", "with_shortlist", "with_same_time_quote",
                                   "with_gain_5pp", "with_gain_10pp", "with_probability_55",
                                   "with_early_quote", "with_cost_qualified_early_quote",
@@ -240,7 +246,8 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
             analog_fields = ["entry_move", "relative_momentum", "rsi", "rsi_delta", "atr_pct",
                              "vol_z", "ema_gap", "relative_long_score"]
             analog_inputs = make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True), RobustScaler())
-            neighbors = NearestNeighbors(n_neighbors=120)
+            neighbor_count = 120
+            neighbors = NearestNeighbors(n_neighbors=neighbor_count)
             neighbors.fit(analog_inputs.fit_transform(past[analog_fields]))
             past_net = past.realized_net.to_numpy()
             block = slots[slots.timestamp.between(begin, begin + pd.Timedelta(days=7), inclusive="left")]
@@ -268,15 +275,33 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                     downside, median, rebound, tail = np.quantile(realized, [.25, .50, .65, .80], axis=1)
                     rows = rows.assign(analog_median=median, analog_rebound=rebound, analog_downside=downside,
                                        analog_tail=tail, analog_mean=np.clip(realized, -8, 8).mean(axis=1),
-                                       analog_win=(realized > 0).mean(axis=1))
+                                       analog_wins=(realized > 0).sum(axis=1))
                     analogs = rows.drop(slot.ticker)
                     if not analogs.empty:
                         analog_funnel["tested_slots"] += 1
                         original = rows.loc[slot.ticker]
                         positive_tail = analogs.analog_tail.gt(.10)
                         higher_mean = analogs.analog_mean.ge(original.analog_mean + .25)
+                        win_gain = analogs.analog_wins - original.analog_wins
+                        wins_up_5pp = 20 * win_gain >= neighbor_count
+                        wins_at_least_55 = 20 * analogs.analog_wins >= 11 * neighbor_count
+                        model_gain = analogs.win_probability - original.win_probability
                         analog_funnel["with_positive_tail"] += int(positive_tail.any())
                         analog_funnel["with_positive_tail_and_higher_mean"] += int((positive_tail & higher_mean).any())
+                        for ticker, candidate in analogs.loc[positive_tail].iterrows():
+                            tail_cases.append({
+                                "signal_at_kst": str(timestamp), "fill_at_kst": str(slot.fill_time),
+                                "original": slot.ticker, "alternative": ticker,
+                                "alternative_tail_net_pct": float(candidate.analog_tail),
+                                "original_mean_net_pct": float(original.analog_mean),
+                                "alternative_mean_net_pct": float(candidate.analog_mean),
+                                "mean_net_gain_pp": float(candidate.analog_mean - original.analog_mean),
+                                "original_win_pct": float(100 * original.analog_wins / neighbor_count),
+                                "alternative_win_pct": float(100 * candidate.analog_wins / neighbor_count),
+                                "win_gain_pp": float(100 * win_gain[ticker] / neighbor_count),
+                                "original_model_win_pct": float(100 * original.win_probability),
+                                "alternative_model_win_pct": float(100 * candidate.win_probability),
+                            })
                         for name, field, allowed, counter in (
                             ("down_analog_median", "analog_median", analogs.analog_median.gt(.10),
                              "with_positive_median"),
@@ -286,8 +311,19 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                              analogs.analog_rebound.gt(.10) & analogs.analog_downside.ge(original.analog_downside),
                              "with_rebound_and_downside_balance"),
                             ("down_analog_tail_with_net_edge", "analog_mean",
-                             positive_tail & higher_mean & analogs.analog_win.ge(original.analog_win + .05),
+                             positive_tail & higher_mean & wins_up_5pp,
                              "with_tail_and_net_edge"),
+                            ("down_analog_tail_win_advantage", "analog_wins",
+                             positive_tail & win_gain.gt(0), "with_tail_and_win_advantage"),
+                            ("down_analog_tail_win_gain_5pp", "analog_wins",
+                             positive_tail & wins_up_5pp, "with_tail_and_win_gain_5pp"),
+                            ("down_analog_tail_win_55", "analog_wins",
+                             positive_tail & win_gain.gt(0) & wins_at_least_55,
+                             "with_tail_and_win_55"),
+                            ("down_analog_tail_model_win_advantage", "win_probability",
+                             positive_tail & model_gain.gt(0), "with_tail_and_model_win_advantage"),
+                            ("down_analog_tail_model_win_gain_5pp", "win_probability",
+                             positive_tail & model_gain.ge(.05), "with_tail_and_model_win_gain_5pp"),
                         ):
                             eligible_analogs = analogs.loc[allowed & analogs[field].gt(original[field])].sort_values(
                                 [field, "analog_downside"], ascending=False)
@@ -351,6 +387,7 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
         outputs[name] = {**compare(longs, measured), "against_wait_control": compare(control, measured),
                          "down_regimes": compare(control.loc[down], measured.loc[down]),
                          "funnel": analog_funnel if name in analog_rules else diagnostics}
+    outputs["down_analog_tail_with_net_edge"]["tail_cases"] = tail_cases
     return outputs
 
 
