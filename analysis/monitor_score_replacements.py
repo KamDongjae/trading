@@ -20,6 +20,7 @@ from sklearn.preprocessing import StandardScaler
 
 from binance_score_walkforward import PAST_RETURN_FEATURES, REPLACEMENT_FEATURES, ROOT, load_data, replacement_model
 from score_prediction_journal import prospective_entry_statistics, record_and_settle, recover_upbit_exits
+from score_long_followup import revalidate_journal
 
 
 SELECTION_CUTOFF = pd.Timestamp("2026-12-09 14:55")
@@ -1026,6 +1027,11 @@ def write_report(path):
         previous_report = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         previous_report = {}
+    previous_longs = previous_report.get("long_revalidation") if isinstance(previous_report, dict) else None
+    try:
+        long_revalidation = revalidate_journal(journal_path, cutoff, previous_longs)
+    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        long_revalidation = {**(previous_longs or {}), "error": str(exc)}
     if (isinstance(previous_report, dict)
             and previous_report.get("direction_accuracy_target") == DIRECTION_ACCURACY_TARGET
             and previous_report.get("prospective_journal") == journal_path.name):
@@ -1057,6 +1063,7 @@ def write_report(path):
             "historical_entry_replay": "score_entry_signals_walkforward.json",
         },
         "prospective_journal": journal_path.name,
+        "long_revalidation": long_revalidation,
         "exchanges": exchanges,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
