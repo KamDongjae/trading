@@ -5212,6 +5212,9 @@ def price_updater_binance(tickers_ref):
                 want = set(tickers_ref[0] or [])
                 with data_lock:
                     want |= {t for t, p in positions.items() if p.get('exchange') == 'binance'}
+                    # [2026-12-09 수정, 사용자 요청] 빗썸·업비트 탭에서 연 usd 포지션도 갱신 — 대상 목록에서 빠지면
+                    # 현재가가 진입가/옛 값에 멈춰 손익 0으로 보이고, 청산 때 '가격 없음'으로 원금 환불되던 문제
+                    want |= {t for t, p in positions.items() if p.get('price_currency') != 'krw'}
                     latest_prices_binance.update(updates)
                     latest_prices_usd.update({t: updates[t] for t in want if updates.get(t)})
                 record_price_history({t: updates[t] for t in want if t in updates}, exchange='binance')
@@ -6707,7 +6710,22 @@ def _pos_current_price(t, pos):
             if pos.get('exchange') == 'upbit':
                 return latest_prices_upbit.get(t, 0)
             return latest_prices.get(t, 0)
-        return latest_prices_usd.get(t, 0)
+        # [2026-12-09 수정] latest_prices_usd에 없으면 바이낸스 전 종목 시세(latest_prices_binance)로 보충
+        return latest_prices_usd.get(t, 0) or latest_prices_binance.get(t, 0)
+
+
+def _fetch_binance_price_direct(t):
+    """[2026-12-09 추가] 캐시에 가격이 없을 때 바이낸스 선물 현재가를 직접 한 번 조회(청산 경로 전용)."""
+    try:
+        data = _binance_get("/fapi/v1/ticker/price", params={"symbol": _binance_symbol(t)}, timeout=5, retries=1)
+        p = float((data or {}).get("price") or 0) if isinstance(data, dict) else 0.0
+    except Exception:
+        p = 0.0
+    if p > 0:
+        with data_lock:
+            latest_prices_usd[t] = p
+            latest_prices_binance[t] = p
+    return p
 
 
 def _pos_current_price_with_fallback(t, pos):
@@ -6722,6 +6740,11 @@ def _pos_current_price_with_fallback(t, pos):
     if price and price > 0:
         return price, False
     was_krw = pos.get('price_currency') == 'krw'
+    if not was_krw:
+        # [2026-12-09 추가] usd 포지션은 통화 교정 전에 바이낸스 현재가를 직접 조회해 본다
+        price = _fetch_binance_price_direct(t)
+        if price > 0:
+            return price, False
     with data_lock:
         if was_krw:
             fallback = latest_prices_usd.get(t, 0)
