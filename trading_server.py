@@ -2950,7 +2950,7 @@ def fetch_candlestick(order_currency, payment_currency="KRW", chart_intervals=No
 #   무관하게 그대로 공유된다 — 여기서 건드리는 건 오직 "시세/지표 조회처"뿐.
 # ============================================================
 UPBIT_MARKET_ALL_URL = "https://api.upbit.com/v1/market/all?isDetails=false"
-UPBIT_TICKER_URL = "https://api.upbit.com/v1/ticker"
+UPBIT_TICKER_ALL_URL = "https://api.upbit.com/v1/ticker/all"
 UPBIT_CANDLE_MINUTE_URL = "https://api.upbit.com/v1/candles/minutes/{unit}"
 UPBIT_NATIVE_MINUTE_UNITS = {"10m": 10, "30m": 30, "1h": 60}  # 업비트가 분캔들로 직접 지원하는 것만
 _upbit_market_list_cache = {"tickers": [], "ts": 0}
@@ -3012,16 +3012,12 @@ def get_upbit_tickers(limit=None):
         return _upbit_market_list_cache["tickers"]
     try:
         resp = requests.get(UPBIT_MARKET_ALL_URL, timeout=10)
+        resp.raise_for_status()
         markets = [m["market"] for m in resp.json() if m.get("market", "").startswith("KRW-")]
         if not markets:
             return _upbit_market_list_cache["tickers"] or []
-        # 한 번에 최대 100개까지 markets 파라미터로 묶어 조회 가능(문서 기준 넉넉히 잡음)
-        vol_map = {}
-        for i in range(0, len(markets), 100):
-            chunk = markets[i:i + 100]
-            r = requests.get(UPBIT_TICKER_URL, params={"markets": ",".join(chunk)}, timeout=10)
-            for row in r.json():
-                vol_map[row["market"]] = row.get("acc_trade_price_24h", 0) or 0
+        snapshot = _fetch_upbit_ticker_snapshot("KRW")
+        vol_map = {market: row.get("acc_trade_price_24h", 0) or 0 for market, row in snapshot.items()}
         markets.sort(key=lambda m: vol_map.get(m, 0), reverse=True)
         tickers = [m.replace("KRW-", "") for m in markets]
         if limit:
@@ -3033,18 +3029,26 @@ def get_upbit_tickers(limit=None):
         print(f"업비트 마켓 목록 조회 실패: {e}")
         return _upbit_market_list_cache["tickers"] or []
 
+def _fetch_upbit_ticker_snapshot(quote_currencies):
+    response = requests.get(UPBIT_TICKER_ALL_URL, params={"quote_currencies": quote_currencies}, timeout=10)
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise ValueError(f"현재가 응답 형식 오류 ({type(rows).__name__})")
+    return {row["market"]: row for row in rows if isinstance(row, dict) and isinstance(row.get("market"), str)}
+
+
 def fetch_upbit_ticker_bulk(markets):
-    """markets(["KRW-BTC",...]) 현재가/24h 거래대금을 한 번에 조회. 100개씩 나눠 호출."""
-    out = {}
+    """호가 통화별 시세를 한 번에 받고 요청한 종목만 반환한다."""
+    if not markets:
+        return {}
+    quote_currencies = ",".join(sorted({market.split("-", 1)[0] for market in markets}))
     try:
-        for i in range(0, len(markets), 100):
-            chunk = markets[i:i + 100]
-            r = requests.get(UPBIT_TICKER_URL, params={"markets": ",".join(chunk)}, timeout=10)
-            for row in r.json():
-                out[row["market"]] = row
-    except Exception as e:
+        snapshot = _fetch_upbit_ticker_snapshot(quote_currencies)
+        return {market: snapshot[market] for market in markets if market in snapshot}
+    except (requests.RequestException, ValueError) as e:
         print(f"업비트 현재가 일괄조회 실패: {e}")
-    return out
+        return {}
 
 
 # [2026-10-11 추가] 빗썸 전체시세(ALL) 짧은 캐시. process_ticker가 티커마다
