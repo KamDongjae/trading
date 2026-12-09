@@ -180,7 +180,7 @@ def _sample_hours(hours, day_of_year, stride=TRAIN_STRIDE):
 
 
 def build_dataset(*, history_dir=None, context=False, dense_days=HOLDOUT_DAYS, stride=TRAIN_STRIDE,
-                  days=pm.BINANCE_TRAIN_DAYS):
+                  days=pm.BINANCE_TRAIN_DAYS, data_end=None):
     history = Path(history_dir or pm.BINANCE_HISTORY_DIR)
     subtype_file = history / '_subtypes.json'
     types = json.loads(subtype_file.read_text(encoding='utf-8')) if subtype_file.exists() else {}
@@ -191,6 +191,8 @@ def build_dataset(*, history_dir=None, context=False, dense_days=HOLDOUT_DAYS, s
             continue
         try:
             d = pd.read_csv(path, usecols=lambda c: c == 'ts_kst' or c in BAR_COLUMNS, parse_dates=['ts_kst'])
+            if data_end is not None:
+                d = d.loc[d['ts_kst'].le(data_end)]
             if len(d) > MIN_LISTING_HOURS:
                 frames[tk] = _hourly_bars(d.set_index('ts_kst').astype(float))
         except (OSError, ValueError) as exc:

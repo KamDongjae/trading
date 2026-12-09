@@ -55,6 +55,20 @@ def switched_trade_outcomes(control, measured):
     return json.loads(paired.to_json(orient="records", date_format="iso"))
 
 
+def regime_win_flips(control, measured):
+    keys = ["timestamp", "ticker"]
+    paired = control[[*keys, "market_regime", "net_pct"]].merge(
+        measured[[*keys, "net_pct"]], on=keys, suffixes=("_control", "_candidate"), validate="one_to_one",
+    ).dropna(subset=["net_pct_control", "net_pct_candidate"])
+    paired["loss_to_win"] = paired.net_pct_control.le(0) & paired.net_pct_candidate.gt(0)
+    paired["win_to_loss"] = paired.net_pct_control.gt(0) & paired.net_pct_candidate.le(0)
+    return {
+        str(regime): {"paired": len(rows), "loss_to_win": int(rows.loss_to_win.sum()),
+                      "win_to_loss": int(rows.win_to_loss.sum())}
+        for regime, rows in paired.groupby("market_regime")
+    }
+
+
 def winning_overlap(candidates):
     ledgers = {name: {(row["timestamp"], row["ticker"]): row for row in report["trades_by_signal"]}
                for name, report in candidates.items()}
@@ -116,6 +130,7 @@ def combine_bithumb_regimes(longs, market, as_of, reports, routes):
         "baseline_7m": breakdown(control),
         "against_7m_control": compare(control, measured),
         "switch_outcomes": switched_trade_outcomes(control, measured),
+        "win_flips_by_regime": regime_win_flips(control, measured),
         "by_regime": {str(state): compare(control.loc[control.market_regime.eq(state)], group)
                       for state, group in measured.groupby("market_regime")},
     }
