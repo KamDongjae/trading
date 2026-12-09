@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from sklearn.isotonic import IsotonicRegression
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
@@ -285,6 +285,37 @@ def recent_strength(calibrate, calibrated, future, predicted):
     return (predicted - center.to_numpy()) * (future.timestamp.map(strength).to_numpy() - 1)
 
 
+def ticker_residual_corrections(calibrate, calibrated, future, predicted):
+    rows = pd.concat([
+        calibrate[["timestamp", "ticker", "exit", "r240"]].assign(prediction=calibrated),
+        future[["timestamp", "ticker", "exit", "r240"]].assign(prediction=predicted),
+    ]).dropna(subset=["exit", "r240"])
+    by_snapshot = rows.groupby("timestamp")
+    residual = rows.r240 - rows.prediction
+    market_residual = residual.groupby(rows.timestamp).transform("median")
+    history = rows.assign(available=by_snapshot.exit.transform("max"),
+                          residual=(residual - market_residual).clip(-8, 8))
+    history = history.groupby(["available", "ticker"], as_index=False).residual.agg(["sum", "count"])
+    history = history.sort_values("available")
+    history[["sum", "count"]] = history.groupby("ticker")[["sum", "count"]].cumsum()
+    anchors = future[["timestamp", "ticker"]].assign(position=np.arange(len(future)))
+
+    def totals(when):
+        lookup = anchors.assign(query_time=when).sort_values("query_time")
+        known = pd.merge_asof(
+            lookup, history, left_on="query_time", right_on="available", by="ticker",
+            direction="backward", allow_exact_matches=False,
+        )
+        return known.sort_values("position")[["sum", "count"]].fillna(0).to_numpy()
+
+    newest = totals(anchors.timestamp)
+    corrections = {}
+    for hours in (48, 96):
+        rolling = newest - totals(anchors.timestamp - pd.Timedelta(hours=hours))
+        corrections[hours] = rolling[:, 0] / (rolling[:, 1] + 12)
+    return corrections
+
+
 def momentum_conditioned_bias(calibrate, calibrated, future, predicted, lookback_hours=48):
     rows = pd.concat([
         calibrate[["timestamp", "exit", "r240", "chg_30m_pct"]].assign(prediction=calibrated),
@@ -316,11 +347,11 @@ def trend_consistent_scores(future, adaptive, weight):
 
 
 def incumbent_error_forecast(train, calibrate, future, market_features, fallback,
-                             price_path=False, probability_score=False, rank_columns=()):
+                             price_path=False, probability_score=False, extra_features=()):
     def features(frame):
         original = frame.long_score - frame.short_score
         side = np.sign(original).fillna(0)
-        columns = [*REPLACEMENT_FEATURES, *market_features, *rank_columns]
+        columns = [*REPLACEMENT_FEATURES, *market_features, *extra_features]
         if price_path:
             columns += PAST_RETURN_FEATURES
         values = frame[columns].copy()
@@ -414,18 +445,26 @@ def forecast_disagreement(future, reference, challenger):
     }
 
 
-def disagreement_forecasts(calibrate, signals, future, fallback):
+def causal_calibration_snapshot(calibrate, signals):
     split = calibrate.timestamp.min() + (calibrate.timestamp.max() - calibrate.timestamp.min()) / 2
     early = calibrate.exit.lt(split)
     late = calibrate.timestamp.ge(split)
     if early.sum() < MIN_BAND_COUNT or late.sum() < MIN_BAND_COUNT:
-        return {}
+        return None
     calibrator = IsotonicRegression(out_of_bounds="clip").fit(signals[early], calibrate.loc[early, "r240"])
     validation = calibrate[late]
     fixed_anchor = calibrator.predict(signals[late])
     anchor = fixed_anchor + recent_bias(
         calibrate[early], calibrator.predict(signals[early]), validation, fixed_anchor, 8,
     )
+    return validation, anchor
+
+
+def disagreement_forecasts(calibrate, signals, future, fallback):
+    anchor_sample = causal_calibration_snapshot(calibrate, signals)
+    if anchor_sample is None:
+        return {}
+    validation, anchor = anchor_sample
 
     def features(frame, projection):
         gap = frame.long_score - frame.short_score
@@ -467,18 +506,108 @@ def disagreement_forecasts(calibrate, signals, future, fallback):
     return forecasts
 
 
+def side_value_forecast(calibrate, signals, fallback):
+    anchor_sample = causal_calibration_snapshot(calibrate, signals)
+    if anchor_sample is None:
+        return None
+    validation, anchor = anchor_sample
+    sign = np.sign(anchor)
+    applicable = sign != 0
+    if min((sign == 1).sum(), (sign == -1).sum()) < MIN_BAND_COUNT:
+        return None
+    actual = validation.r240.to_numpy() * sign
+    weights = (1 / validation.groupby("timestamp").r240.transform("size")).to_numpy()
+    margin = np.abs(anchor)
+    pooled = IsotonicRegression(out_of_bounds="clip").fit(
+        margin[applicable], actual[applicable], sample_weight=weights[applicable],
+    )
+    forecast_sign = np.sign(fallback)
+    revised = fallback.copy()
+    for side in (1, -1):
+        historical = sign == side
+        targets = forecast_sign == side
+        if not targets.any():
+            continue
+        fit = IsotonicRegression(out_of_bounds="clip").fit(
+            margin[historical], actual[historical], sample_weight=weights[historical],
+        )
+        snapshots = validation.timestamp[historical].nunique()
+        share = snapshots / (snapshots + 24)
+        strength = np.abs(fallback[targets])
+        revised[targets] = side * (share * fit.predict(strength) + (1 - share) * pooled.predict(strength))
+    return revised
+
+
+def market_relative_forecasts(data, train, calibrate, future):
+    market_indicators = ["chg_30m_pct", "ema_gap", "trend", "atr_pct", *PAST_RETURN_FEATURES]
+    indicators = data[["timestamp", *market_indicators]].copy()
+    indicators["price_breadth_4h"] = data.past_4h.gt(0).where(data.past_4h.notna()).astype(float)
+    indicators["current_long_breadth"] = data.long_score.gt(data.short_score).where(
+        data.long_score.notna() & data.short_score.notna()
+    ).astype(float)
+    market = indicators.groupby("timestamp").median()
+    groups = train.groupby("timestamp").r240
+    snapshot_outcomes = groups.median()
+    available_market = market.loc[snapshot_outcomes.index].notna().any()
+    market = market.loc[:, available_market]
+    market_regressor = make_pipeline(SimpleImputer(), StandardScaler(), Ridge(alpha=20))
+    market_regressor.fit(market.loc[snapshot_outcomes.index], snapshot_outcomes.clip(-6, 6))
+    calibration_market = calibrate.groupby("timestamp").r240.median()
+    calibration_market_signal = market_regressor.predict(market.loc[calibration_market.index])
+    market_calibrator = IsotonicRegression(out_of_bounds="clip").fit(
+        calibration_market_signal, calibration_market,
+    )
+    market_moves = pd.Series(market_calibrator.predict(market_regressor.predict(market)), index=market.index)
+
+    coin_features = [*REPLACEMENT_FEATURES, *PAST_RETURN_FEATURES, "long_score", "short_score"]
+    available_coin = train[coin_features].notna().any()
+    coin_features = available_coin.index[available_coin].tolist()
+    coin_regressor = replacement_model(nonlinear=False)
+    weights = 1 / groups.transform("size")
+    relative_target = (train.r240 - groups.transform("median")).clip(-10, 10)
+    coin_regressor.fit(train[coin_features], relative_target, ridge__sample_weight=weights / weights.mean())
+    anchor = coin_regressor.predict(calibrate[coin_features])
+    calibration_weights = 1 / calibrate.groupby("timestamp").r240.transform("size")
+    relative_calibrator = IsotonicRegression(out_of_bounds="clip").fit(
+        anchor, calibrate.r240 - calibrate.timestamp.map(calibration_market),
+        sample_weight=calibration_weights,
+    )
+
+    calibrated = calibrate.timestamp.map(market_moves).to_numpy() + relative_calibrator.predict(anchor)
+    prediction = future.timestamp.map(market_moves).to_numpy() + relative_calibrator.predict(
+        coin_regressor.predict(future[coin_features])
+    )
+    return {
+        "market_relative": prediction,
+        "market_relative_8h": prediction + recent_bias(calibrate, calibrated, future, prediction, 8),
+    }
+
+
 def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(),
                      strength=False, robust=(), classify=False, score_context=False,
                      market_context=False, regime_bias=False, tree_direction=False,
                      observed_through=None, error_direction=False, price_path=False, trend_agreement=False,
                      recent_training=False, probability_score=False, relative_context=False, consensus=False,
-                     disagreement_model=False):
+                     disagreement_model=False, peer_context=False, market_relative=False,
+                     side_value=False, ticker_residual=False, seasonal_context=False):
     market_columns = ["chg_30m_pct", "ema_gap", "trend", "atr_pct"]
     market_features = []
-    if market_context or tree_direction or error_direction or price_path or probability_score or relative_context:
+    if any((market_context, tree_direction, error_direction, price_path, probability_score, relative_context,
+            peer_context)):
         context = data.groupby("timestamp")[market_columns].transform("median").add_prefix("market_")
         market_features = list(context.columns)
         data = data.join(context)
+    seasonal_features = []
+    if seasonal_context:
+        local_hour = data.timestamp.dt.hour.to_numpy() + data.timestamp.dt.minute.to_numpy() / 60
+        phase = 2 * np.pi * local_hour / 24
+        seasonality = pd.DataFrame({
+            "hour_sin": np.sin(phase), "hour_cos": np.cos(phase),
+            "session_sin": np.sin(3 * phase), "session_cos": np.cos(3 * phase),
+            "weekend": (data.timestamp.dt.dayofweek >= 5).astype(float),
+        }, index=data.index)
+        seasonal_features = list(seasonality.columns)
+        data = data.join(seasonality)
     rank_columns = []
     if relative_context:
         selected = ["chg_30m_pct", "rsi_delta", "ema_gap", "atr_pct", "vol_z"]
@@ -603,16 +732,24 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
             forecasts["incumbent_error_probability"] = error_probability
     if relative_context:
         relative_move = incumbent_error_forecast(
-            train, calibrate, future, market_features, predicted, rank_columns=rank_columns,
+            train, calibrate, future, market_features, predicted, extra_features=rank_columns,
         )
         if relative_move is not None:
             forecasts["incumbent_error_relative_context"] = relative_move
+    if peer_context:
+        peer_features = [name for name in data.columns if name.startswith("peer_")]
+        peer_move = incumbent_error_forecast(train, calibrate, future, market_features, predicted,
+                                             price_path=True, extra_features=peer_features)
+        if peer_move is not None:
+            forecasts["incumbent_error_peer_context"] = peer_move
     context_models = {}
     if score_context:
         score_features = [*REPLACEMENT_FEATURES, "long_score", "short_score"]
         context_models["score_context"] = score_features
     if market_context:
         context_models["market_context"] = [*REPLACEMENT_FEATURES, *market_features]
+    if seasonal_context:
+        context_models["seasonal_context"] = [*REPLACEMENT_FEATURES, *seasonal_features]
     for name, score_features in context_models.items():
         contextual = replacement_model(nonlinear=False)
         contextual.fit(train[score_features], train.r240.clip(-10, 10),
@@ -638,12 +775,36 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
         fallback = forecasts.get("recent_bias_8h")
         if fallback is None:
             fallback = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
-        forecasts.update(disagreement_forecasts(calibrate, signals, future, fallback))
+        corrections = disagreement_forecasts(calibrate, signals, future, fallback)
+        for name, corrected in corrections.items():
+            forecasts[name] = corrected
+            forecasts[f"{name}_blend"] = (fallback + corrected) / 2
+    if market_relative:
+        forecasts.update(market_relative_forecasts(data, train, calibrate, future))
+    if side_value:
+        fallback = forecasts.get("recent_bias_8h")
+        if fallback is None:
+            fallback = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
+        revised = side_value_forecast(calibrate, signals, fallback)
+        if revised is not None:
+            forecasts["side_value"] = revised
+    if ticker_residual:
+        fallback = forecasts.get("recent_bias_8h")
+        if fallback is None:
+            fallback = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
+        for hours, adjustment in ticker_residual_corrections(
+                calibrate, fitted_calibration, future, predicted).items():
+            forecasts[f"ticker_residual_{hours}h"] = fallback + adjustment
     watermark = data.timestamp.max() if observed_through is None else observed_through
     for name, moves in forecasts.items():
         summary = summarize_directions(future, moves)
-        if name == "adaptive_consensus" and "recent_bias_8h" in forecasts:
+        if (name in ("adaptive_consensus", "side_value")
+                or name.startswith(("disagreement_", "market_relative", "ticker_residual_", "seasonal_context"))) and "recent_bias_8h" in forecasts:
             summary["disagreement_vs_8h"] = forecast_disagreement(future, forecasts["recent_bias_8h"], moves)
+        if name == "incumbent_error_peer_context" and "incumbent_error_price_path" in forecasts:
+            summary["disagreement_vs_price_path"] = forecast_disagreement(
+                future, forecasts["incumbent_error_price_path"], moves,
+            )
         blocks = parity_blocks(future, moves, selection_cutoff, watermark)
         summary["parity_blocks"] = blocks
         summary["parity_status"] = "collecting" if len(blocks) < REQUIRED_BLOCKS else (

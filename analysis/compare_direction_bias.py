@@ -7,6 +7,7 @@ import pandas as pd
 from monitor_score_replacements import (
     BLOCK, EXCHANGES, MIN_BAND_COUNT, QUOTE_LAG, ROOT, direction_report, load_data,
 )
+from score_peer_context import attach_peer_context
 
 
 def summarize_pairs(reference, challenger):
@@ -48,12 +49,26 @@ def main():
     parser.add_argument("--relative-context", action="store_true", help="Also test percentile features within a market snapshot")
     parser.add_argument("--consensus", action="store_true", help="Test an ensemble weighted by already realized direction accuracy")
     parser.add_argument("--disagreement-model", action="store_true", help="Fit on earlier conflicting direction choices")
+    parser.add_argument("--peer-context", action="store_true", help="Compare earlier same-symbol returns across exchanges")
+    parser.add_argument("--market-relative", action="store_true", help="Compare separately fitted market and relative coin returns")
+    parser.add_argument("--side-value", action="store_true", help="Calibrate indicated long and short strength on a common payoff scale")
+    parser.add_argument("--ticker-residual", action="store_true", help="Adapt to already settled coin-specific residuals")
+    parser.add_argument("--seasonal-context", action="store_true", help="Test historical intraday and weekend patterns")
     args = parser.parse_args()
     windows = (8, 48)
     reports = {}
+    peer_samples = {}
+    if args.peer_context:
+        peer_samples = {exchange: load_data(args.as_of, exchange, include_pending=True, include_past_returns=True)
+                        for exchange in EXCHANGES}
     for exchange in (args.exchange,) if args.exchange else EXCHANGES:
-        price_path = args.price_path or (args.consensus and exchange != "binance")
-        data = load_data(args.as_of, exchange, include_pending=True, include_past_returns=price_path)
+        price_path = args.price_path or args.peer_context or args.market_relative or (args.consensus and exchange != "binance")
+        if args.peer_context:
+            data = attach_peer_context(peer_samples[exchange], {
+                name: samples for name, samples in peer_samples.items() if name != exchange
+            })
+        else:
+            data = load_data(args.as_of, exchange, include_pending=True, include_past_returns=price_path)
         watermark = data.timestamp.max()
         periods = []
         for start in pd.date_range(args.start, watermark - BLOCK - QUOTE_LAG, freq=BLOCK):
@@ -62,18 +77,22 @@ def main():
             if any((args.decisions, args.classifier, args.score_context, args.market_context,
                     args.regime_bias, args.tree_direction, args.error_direction, args.price_path,
                     args.trend_agreement, args.recent_training, args.probability_score,
-                    args.relative_context, args.consensus, args.disagreement_model)):
+                    args.relative_context, args.consensus, args.disagreement_model, args.peer_context,
+                    args.market_relative, args.side_value, args.ticker_residual, args.seasonal_context)):
                 summary = direction_report(sample, start, (8,), classify=args.classifier,
                                            score_context=args.score_context, market_context=args.market_context,
                                            regime_bias=args.regime_bias or (args.consensus and exchange != "binance"),
                                            tree_direction=args.tree_direction or (args.consensus and exchange == "bithumb"),
                                            error_direction=args.error_direction or args.price_path,
-                                           price_path=price_path,
+                                           price_path=price_path and (args.price_path or args.peer_context or args.consensus),
                                            trend_agreement=args.trend_agreement or (args.consensus and exchange == "binance"),
                                            recent_training=args.recent_training,
                                            probability_score=args.probability_score,
                                            relative_context=args.relative_context, consensus=args.consensus,
-                                           disagreement_model=args.disagreement_model)
+                                           disagreement_model=args.disagreement_model, peer_context=args.peer_context,
+                                           market_relative=args.market_relative, side_value=args.side_value,
+                                           ticker_residual=args.ticker_residual,
+                                           seasonal_context=args.seasonal_context)
                 adaptive = summary.get("recent_bias_8h")
                 if adaptive is None:
                     continue
@@ -86,7 +105,10 @@ def main():
                              "trend_agreement_25", "trend_agreement_50", "recent_training_7d",
                              "direction_tree_probability", "incumbent_error_probability",
                              "incumbent_error_relative_context", "adaptive_consensus",
-                             "disagreement_return", "disagreement_probability"):
+                             "disagreement_return", "disagreement_probability",
+                             "disagreement_return_blend", "disagreement_probability_blend",
+                             "incumbent_error_peer_context", "market_relative", "market_relative_8h", "side_value",
+                             "ticker_residual_48h", "ticker_residual_96h", "seasonal_context", "seasonal_context_8h"):
                     if name in summary:
                         outcomes[name] = summary[name]["direction_choice_comparison"]
                 parity = {name: summarize_pairs(adaptive, summary[name])
@@ -96,7 +118,10 @@ def main():
                                 "disagreement_vs_8h": {
                                     name: summary[name]["disagreement_vs_8h"] for name in outcomes
                                     if "disagreement_vs_8h" in summary[name]
-                                }})
+                                },
+                                "disagreement_vs_price_path": summary.get(
+                                    "incumbent_error_peer_context", {}
+                                ).get("disagreement_vs_price_path")})
                 print(exchange, str(start.date()), {
                     label: result["opposite_choices"] for label, result in outcomes.items()
                 }, flush=True)
