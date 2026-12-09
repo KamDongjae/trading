@@ -1,6 +1,7 @@
 """Compare collector rankings on chronological, common candidate sets."""
 import argparse
 from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
@@ -16,7 +17,7 @@ REPLACEMENT_FEATURES = [name for name in FEATURES if name not in ("long_score", 
 COSTS = (0.30, 0.45, 0.50)
 
 
-def load_data(as_of, exchange="binance"):
+def load_data(as_of, exchange="binance", include_pending=False):
     columns = set(FEATURES) - {"ema_gap", "trend"}
     columns.update("timestamp ticker interval ema20 ema60 verdict exp4".split())
     pattern, price_column = {
@@ -45,8 +46,10 @@ def load_data(as_of, exchange="binance"):
     ).reset_index(drop=True)
     stamps = market.timestamp.drop_duplicates()
     stamps = stamps[~stamps.dt.floor("h").duplicated()]
-    mature = market.timestamp.le(market.timestamp.max() - pd.Timedelta(hours=4, minutes=7))
-    data = market[mature & market.timestamp.isin(stamps)].copy()
+    selected = market.timestamp.isin(stamps)
+    if not include_pending:
+        selected &= market.timestamp.le(market.timestamp.max() - pd.Timedelta(hours=4, minutes=7))
+    data = market[selected].copy()
     quotes = market[["timestamp", "ticker", "quote_price"]].rename(columns={"timestamp": "quote_time"})
     for minutes in (30, 60, 90, 120, 150, 180, 210, 240):
         target = data[["timestamp", "ticker"]].assign(
@@ -137,7 +140,31 @@ def report_score_bands(sample, scores, side):
         ))
 
 
-def compare_replacement_scores(data, start, end, risk_adjusted, rank_target):
+def replacement_model(nonlinear):
+    if not nonlinear:
+        return make_pipeline(SimpleImputer(), StandardScaler(), Ridge(alpha=500))
+    return HistGradientBoostingRegressor(
+        max_iter=60, max_leaf_nodes=7, min_samples_leaf=200, l2_regularization=10,
+        early_stopping=False, random_state=0,
+    )
+
+
+def recalibrated_scores(train, sample, label, side):
+    """Rank existing score bands by their observed direction return with shrinkage."""
+    recent = train[train.timestamp.ge(sample.timestamp.min() - pd.Timedelta(days=14))]
+    score = f"{label}_score"
+    outcomes = side * recent.r240
+    centered = outcomes - outcomes.groupby(recent.timestamp).transform("median")
+    band = recent[score].clip(0, 99.999).floordiv(10)
+    stats = centered.groupby(band).agg(["sum", "count"])
+    # Higher bands can have only a few observations. Shrink toward the same
+    # snapshot's median instead of fitting those bands to isolated price moves.
+    estimates = stats["sum"] / (stats["count"] + 200)
+    return sample[score].clip(0, 99.999).floordiv(10).map(estimates).fillna(0)
+
+
+def compare_replacement_scores(data, start, end, risk_adjusted, rank_target, normalized=None,
+                               recalibrate=False):
     train = data[data.exit.lt(start)]
     sample = data[data.timestamp.between(start, end, inclusive="left")].copy()
     if train.empty or sample.empty:
@@ -150,17 +177,19 @@ def compare_replacement_scores(data, start, end, risk_adjusted, rank_target):
     weights /= weights.mean()
     features = train[REPLACEMENT_FEATURES]
     candidates = sample[REPLACEMENT_FEATURES]
-    linear = make_pipeline(SimpleImputer(), StandardScaler(), Ridge(alpha=500))
+    linear = replacement_model(nonlinear=False)
     linear.fit(features, relative_return, ridge__sample_weight=weights)
-    nonlinear = HistGradientBoostingRegressor(
-        max_iter=60, max_leaf_nodes=7, min_samples_leaf=200, l2_regularization=10,
-        early_stopping=False, random_state=0,
-    )
+    nonlinear = replacement_model(nonlinear=True)
     nonlinear.fit(features, relative_return, sample_weight=weights)
     for label, model in (("new_linear", linear), ("new_nonlinear", nonlinear)):
         sample[label] = model.predict(candidates)
 
     raw_scores = ["new_linear", "new_nonlinear"]
+    if normalized is not None:
+        model = Ridge(alpha=500)
+        model.fit(normalized.loc[train.index], groups.rank(pct=True) - 0.5, sample_weight=weights)
+        sample["market_rank"] = model.predict(normalized.loc[sample.index])
+        raw_scores.append("market_rank")
     if rank_target:
         # Predict the realized position within the market, reducing the influence
         # of isolated large returns on how the model orders the rest of the coins.
@@ -174,6 +203,9 @@ def compare_replacement_scores(data, start, end, risk_adjusted, rank_target):
         if side == -1:
             sample[raw_scores] *= -1
         scores = raw_scores.copy()
+        if recalibrate:
+            sample["recalibrated"] = recalibrated_scores(train, sample, label, side)
+            scores.append("recalibrated")
         if risk_adjusted:
             path = train[[f"r{minutes}" for minutes in range(30, 241, 30)]]
             adverse_move = (-side * path).max(axis=1, skipna=False).clip(lower=0)
@@ -202,6 +234,10 @@ def main():
                         help="Also compare direction-specific scores penalizing adverse moves")
     parser.add_argument("--rank-target", action="store_true",
                         help="Also train on the realized cross-sectional return rank")
+    parser.add_argument("--market-ranked-inputs", action="store_true",
+                        help="Compare within-snapshot ranked indicators against realized return rank")
+    parser.add_argument("--recalibrate", action="store_true",
+                        help="Compare score bands reordered by recent realized returns")
     args = parser.parse_args()
     if args.days <= 0:
         parser.error("--days must be positive")
@@ -210,10 +246,16 @@ def main():
         parser.error("No mature four-hour observations")
     print(f"{data.timestamp.min()} to {data.timestamp.max()} | {len(data)} observations")
     print("Net return costs: 0.30 / 0.45 / 0.50 percentage points. MAE uses 30-minute marks.")
+    normalized = None
+    if args.market_ranked_inputs:
+        sys.path.insert(0, str(ROOT))
+        from collector_score_features import make_features
+        normalized = make_features(data)
     for start in pd.date_range(args.start, data.timestamp.max(), freq=f"{args.days}D"):
         end = start + pd.Timedelta(days=args.days)
-        if args.replacement or args.risk_adjusted or args.rank_target:
-            compare_replacement_scores(data, start, end, args.risk_adjusted, args.rank_target)
+        if args.replacement or args.risk_adjusted or args.rank_target or args.market_ranked_inputs or args.recalibrate:
+            compare_replacement_scores(data, start, end, args.risk_adjusted, args.rank_target,
+                                       normalized, args.recalibrate)
             continue
         train = data[data.exit.lt(start)]
         sample = data[data.timestamp.between(start, end, inclusive="left")].copy()
