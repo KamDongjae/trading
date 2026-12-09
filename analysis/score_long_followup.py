@@ -43,7 +43,7 @@ def replacement(signals, market, forecast, gross_offset, momentum_floor, require
             if alternatives.empty:
                 continue
             # Lock one alternative at the signal. Keep the original only if
-            # no replacement fill occurs before its normal execution time.
+            # no replacement fill occurs by the original execution time.
             limit = slot.fill_time if wait_for_edge else timestamp + pd.Timedelta(minutes=15)
             alternative = alternatives.iloc[0]
             chosen = alternative.ticker
@@ -102,13 +102,15 @@ def audit(exchange, as_of):
     elif exchange == "bithumb":
         longs = longs[longs.timestamp.ge("2026-10-23")]
         report.update(baseline=breakdown(longs), candidates={})
-        for name, forecast, offset, require_score, wait in (
-            ("logged_net4", "long_net4", .20, True, False),
-            ("gross_exp4", "exp4", 0, True, False),
-            ("gross_exp4_without_score_gate", "exp4", 0, False, False),
-            ("gross_exp4_cost_at_fill", "exp4", 0, False, True),
+        delayed = replay(longs, market, 7)
+        for name, forecast, offset, require_score, wait, source in (
+            ("logged_net4", "long_net4", .20, True, False, longs),
+            ("gross_exp4", "exp4", 0, True, False, longs),
+            ("gross_exp4_without_score_gate", "exp4", 0, False, False, longs),
+            ("gross_exp4_cost_at_fill", "exp4", 0, False, True, longs),
+            ("gross_exp4_cost_with_7m_wait", "exp4", 0, False, True, delayed),
         ):
-            planned, counts = replacement(longs, market, forecast, offset, 0, require_score, wait)
+            planned, counts = replacement(source, market, forecast, offset, 0, require_score, wait)
             candidate = settle(planned, market, as_of)
             report["candidates"][name] = {**compare(longs, candidate), **counts,
                 "forecast_rows_at_signal_times": int(market.loc[market.timestamp.isin(longs.timestamp), forecast].notna().sum())}
