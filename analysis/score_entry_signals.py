@@ -15,15 +15,20 @@ QUOTE_TOLERANCE = pd.Timedelta(minutes=7)
 MIN_TRAIN_SIGNALS = 30
 
 
-def replay_entries(market, as_of):
+def replay_entries(market, as_of, delay_by_regime=None):
     events = market.loc[new_entry_signals(market)].copy()
     events["market_regime"] = five_regimes(market).loc[events.index]
     quotes = market[["timestamp", "ticker", "price"]].rename(
         columns={"timestamp": "fill_time", "price": "fill_price"}
     )
-    events = pd.merge_asof(events, quotes, left_on="timestamp", right_on="fill_time",
+    delays = events.market_regime.map(delay_by_regime or {}).fillna(0)
+    events["entry_after"] = events.timestamp + pd.to_timedelta(delays, unit="min")
+    events = pd.merge_asof(events.sort_values("entry_after"), quotes, left_on="entry_after", right_on="fill_time",
                            by="ticker", direction="forward", allow_exact_matches=False,
                            tolerance=pd.Timedelta(minutes=15))
+    late = events.fill_time.gt(events.timestamp + pd.Timedelta(minutes=15))
+    events.loc[late, "fill_time"] = pd.NaT
+    events.loc[late, "fill_price"] = float("nan")
     events["target"] = events.fill_time + HORIZON
     valid = events.target.notna() & events.target.le(as_of - QUOTE_TOLERANCE)
     exits = quotes.rename(columns={"fill_time": "exit_time", "fill_price": "exit_price"})

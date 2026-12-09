@@ -47,6 +47,7 @@ def main():
     ap.add_argument('--entry-rule', default='True')
     ap.add_argument('--p-up-max', type=float)
     ap.add_argument('--daily-tuning', action='store_true')
+    ap.add_argument('--tuning-holdout', nargs=2, type=float, metavar=('P_UP_MAX', 'TAKE_PROFIT_PCT'))
     ap.add_argument('--take-profit-pct', type=float,
                     help='Net margin ROI target, 0 disables early take-profit')
     ap.add_argument('--test-end', type=date.fromisoformat,
@@ -54,8 +55,10 @@ def main():
     a = ap.parse_args()
     if a.test_end and not a.result_json:
         ap.error('--test-end requires --result-json')
-    if a.daily_tuning and (not a.result_json or len(a.cuts) != 1):
-        ap.error('--daily-tuning requires a JSON output and one fixed exp4 cut')
+    if (a.daily_tuning or a.tuning_holdout) and (not a.result_json or len(a.cuts) != 1):
+        ap.error('Tuning requires a JSON output and one fixed exp4 cut')
+    if a.tuning_holdout and (a.daily_tuning or not a.test_end):
+        ap.error('--tuning-holdout requires --test-end and a fixed candidate')
     configured_p_up, configured_tp = short_tuning(Path(__file__).resolve().parent)
     p_up_max = a.p_up_max
     if p_up_max is None:
@@ -110,14 +113,17 @@ def main():
     if a.test_end and P.empty:
         ap.error('No predictions in the historical validation window')
     orig = b3.EXP4_MAX
-    if a.daily_tuning:
-        from short_daily_tuning import evaluate
+    if a.daily_tuning or a.tuning_holdout:
+        from short_daily_tuning import confirm, evaluate
 
         b3.EXP4_MAX = a.cuts[0]
-        report = evaluate(P, bf, test_start, end, a.min_listing_days, a.atr_max, a.entry_rule,
-                          (p_up_max, take_profit_pct), EXIT_PCT)
+        inputs = (P, bf, test_start, end, a.min_listing_days, a.atr_max, a.entry_rule,
+                  (p_up_max, take_profit_pct))
+        report = (evaluate(*inputs, EXIT_PCT) if a.daily_tuning
+                  else confirm(*inputs, a.tuning_holdout, EXIT_PCT))
         b3.EXP4_MAX = orig
-        write_json(a.result_json, {"status": "measured", "cut": a.cuts[0], **report})
+        write_json(a.result_json, {"status": "measured", "cut": a.cuts[0],
+                                  "entry_rule": a.entry_rule, **report})
         return 0
     runs = []
     for c in a.cuts:

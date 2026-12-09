@@ -470,6 +470,27 @@ def review_daily_short_tuning(root, now, result):
         report["status"] = "superseded"
     else:
         probability, target = report["approved"]
+        if "independent" not in report:
+            holdout = root / "results" / "independent-validation" / f"short-tuning-{day}.json"
+            profile = result["server_profile"]
+            current_probability, current_target = report["current"]
+            subprocess.run(
+                [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
+                 "--test-end", report["data_start"][:10], "--result-json", str(holdout),
+                 "--min-listing-days", str(profile["min_listing_days"]), "--atr-max", str(profile["atr_max"]),
+                 "--server-baseline-cut", str(profile["baseline_cut"]), "--cuts", str(report["cut"]),
+                 "--entry-rule", report.get("entry_rule", DEFAULT_RULE),
+                 "--p-up-max", str(current_probability), "--take-profit-pct", str(current_target),
+                 "--tuning-holdout", str(probability), str(target)],
+                cwd=root, check=True, timeout=2700,
+            )
+            report["independent"] = read_json(holdout)
+            write_json(report_path, report)
+        if not report["independent"]["approved"]:
+            report["status"] = "holdout_rejected"
+            write_json(report_path, report)
+            print(f"Daily Binance short tuning {day}: {report['status']}", flush=True)
+            return
         config = {"p_up_max": probability, "take_profit_pct": target, "review_date": day,
                   "data_end": report["data_end"]}
         content = json.dumps(config, indent=2) + "\n"
