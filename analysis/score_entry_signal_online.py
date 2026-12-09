@@ -1,0 +1,170 @@
+"""Publish frozen entry-signal scores before the next quote when possible."""
+import argparse
+import hashlib
+from io import BytesIO
+import os
+import time
+
+import joblib
+import pandas as pd
+
+from score_entry_context import five_regimes, new_entry_signals, snapshot_regimes
+from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_performance
+from score_entry_opportunity_audit import BITHUMB_BUNDLE, blend_movement, magnitude_features
+from score_entry_policy_shadow import save_and_settle, start_recording
+from score_entry_regime_audit import QUOTE_TOLERANCE, study_signals
+from score_entry_signal_model_audit import BUNDLE_PATH, FIELD_NAMES, blend, feature_rows
+from replay_collector_auto_entry import FIELDS
+from simulation_review import write_json
+
+REPORT = ROOT / "results/score_entry_signal_shadow_binance.json"
+LOOKBACK = pd.Timedelta(hours=12)
+PUBLICATION_WINDOW = pd.Timedelta(minutes=15)
+
+
+def recent_file(path, cutoff):
+    with path.open("rb") as stream:
+        header = stream.readline()
+        initial = os.fstat(stream.fileno())
+        if time.time() - initial.st_mtime < 2:
+            raise OSError("Collector is appending a snapshot")
+        size = initial.st_size
+        start_of_data = stream.tell()
+        block = 2**21
+        while True:
+            offset = max(start_of_data, size - block)
+            stream.seek(offset)
+            if offset > start_of_data:
+                stream.readline()
+            payload = stream.read(size - stream.tell())
+            first, _, _ = payload.partition(b"\n")
+            date = pd.to_datetime(first.split(b",", 1)[0].decode("ascii"), errors="coerce")
+            if offset == start_of_data or (pd.notna(date) and date <= cutoff):
+                break
+            block *= 2
+        if size != os.fstat(stream.fileno()).st_size or not payload.endswith(b"\n"):
+            raise OSError("Collector file changed during the snapshot read")
+    return pd.read_csv(BytesIO(header + payload), usecols=lambda c: c in FIELDS, low_memory=False)
+
+
+def recent_market(now, venue="binance"):
+    cutoff = now - LOOKBACK
+    months = pd.period_range(cutoff, now, freq="M")
+    if venue == "binance":
+        files = [ROOT / f"market_data_log_binance_{month.strftime('%Y%m')}.csv" for month in months]
+    elif venue == "upbit":
+        files = [ROOT / "claude_view" / f"upbit_market_log_{month.strftime('%Y%m')}.csv" for month in months]
+    else:
+        files = []
+        for path in sorted(ROOT.glob("market_data_log_v3_????????_????????.csv")):
+            first, last = path.stem.rsplit("_", 2)[-2:]
+            if first <= now.strftime("%Y%m%d") and last >= cutoff.strftime("%Y%m%d"):
+                files.append(path)
+    frames = [recent_file(path, cutoff) for path in files if path.is_file()]
+    if not frames:
+        raise FileNotFoundError("No collector file for the required period")
+    market = pd.concat(frames, ignore_index=True)
+    market.timestamp = pd.to_datetime(market.timestamp)
+    if venue == "upbit":
+        market = market.rename(columns={"price": "price_krw", "cvd_diff": "cvd_1h", "chg_30m": "chg_30m_pct"})
+    price_field = "price_usd" if venue == "binance" else "price_krw"
+    market = market.assign(price=market[price_field])
+    if "interval" in market:
+        market = market.loc[market.interval.eq("1h")]
+    market = market.loc[market.timestamp.between(cutoff, now) & market.price.gt(0)].copy()
+    for column in ("long_net4", "short_net4", "listing_days", "exp4"):
+        if column not in market:
+            market[column] = float("nan")
+    if venue == "bithumb":
+        paths = [ROOT / f"bithumb_auto_entry_inputs_{month.strftime('%Y%m')}.csv" for month in months]
+        fields = ["timestamp", "ticker", "listing_days", "long_net4", "short_net4"]
+        entries = [recent_file(path, cutoff)[fields] for path in paths if path.is_file()]
+        if entries:
+            inputs = pd.concat(entries, ignore_index=True)
+            inputs.timestamp = pd.to_datetime(inputs.timestamp)
+            inputs = inputs.drop_duplicates(["timestamp", "ticker"], keep="last")
+            market = market.merge(inputs, how="left", on=["timestamp", "ticker"], suffixes=("", "_logged"))
+            for name in fields[2:]:
+                market[name] = market.pop(f"{name}_logged").combine_first(market[name])
+    return market.sort_values(["timestamp", "ticker"]).drop_duplicates(["timestamp", "ticker"], keep="last")
+
+
+def proposed_rows(market, bundle, now, started):
+    agreed = new_entry_signals(market)
+    last_quote = market.ticker.map(market.groupby("ticker").timestamp.max())
+    new = market.loc[agreed & market.timestamp.eq(last_quote) &
+                     market.timestamp.ge(max(now - PUBLICATION_WINDOW, bundle["frozen_at"], started))].copy()
+    if new.empty:
+        return new
+    state = five_regimes(market).reindex(new.index)
+    movement_model = bundle.get("kind") == "movement_then_logged_side"
+    if movement_model:
+        state = state.where(state.ne("unknown"), snapshot_regimes(market).reindex(new.index))
+    new["market_regime"] = state
+    rows = feature_rows(bundle["venue"], market, new)
+    if movement_model:
+        rows = magnitude_features(rows)
+        score = blend_movement(bundle["pooled"], bundle["own"], bundle["own_count"], rows)
+        rows["probability"] = score[:, 0] * score[:, 1]
+        rows["expected_net"] = bundle["mean"].predict(rows[list(FIELD_NAMES)])
+    else:
+        rows[["probability", "expected_net"]] = blend(rows, bundle["pooled"], bundle["own"], bundle["own_count"])
+    required = {name: settings["cut"] for name, settings in bundle["criteria"].items()}
+    rows["empirical_required_probability"] = rows.market_regime.map(required)
+    fixed = rows.probability.ge(TARGET)
+    if not movement_model:
+        fixed &= rows.expected_net.gt(0)
+    return rows.assign(
+        required_probability=TARGET, model_direction=rows.verdict, fill_time=pd.NaT,
+        empirical=rows.probability.ge(rows.empirical_required_probability),
+        dynamic=fixed,
+    )
+
+
+def refresh(venue="binance"):
+    now = kst_now()
+    report_path = REPORT if venue == "binance" else ROOT / "results/score_entry_signal_shadow_bithumb.json"
+    journal = report_path.with_suffix(".sqlite")
+    bundle = joblib.load(BUNDLE_PATH if venue == "binance" else BITHUMB_BUNDLE)
+    if bundle["venue"] != venue or tuple(bundle["features"]) != tuple(FIELD_NAMES):
+        raise ValueError(f"{venue} candidate and live feature list differ")
+    if not bundle["last_known_outcome"] < bundle["block_start"] <= bundle["frozen_at"] <= now:
+        raise ValueError(f"{venue} model violates point-in-time constraints")
+    revision = bundle.get("revision") or joblib.hash({k: v for k, v in bundle.items() if k != "frozen_at"})
+    revision = hashlib.sha256((revision + f":{venue}_prefill_v1").encode()).hexdigest()
+    started = start_recording(journal, now)
+    market = recent_market(now, venue)
+    active = now < bundle["expires_at"]
+    scored = proposed_rows(market, bundle, now, started) if active else pd.DataFrame()
+    measured = study_signals(market, now).dropna(subset=["net_pct"])
+    measured = measured.assign(logged_signal=True, logged_net=measured.net_pct,
+                               complete_at=measured.target + QUOTE_TOLERANCE)
+    committed = kst_now()
+    if committed >= bundle["expires_at"]:
+        scored = pd.DataFrame()
+    if not scored.empty:
+        scored = scored.loc[scored.timestamp.ge(committed - PUBLICATION_WINDOW)]
+    evidence = save_and_settle(journal, venue, [scored], measured, committed, revision, HORIZON)
+    report = {
+        "published_at_kst": committed.isoformat(), "model_revision": revision,
+        "frozen_at_kst": bundle["frozen_at"].isoformat(), "expires_at_kst": bundle["expires_at"].isoformat(),
+        "market_last_observed_kst": market.timestamp.max().isoformat() if not market.empty else None,
+        "status": "shadow_only" if active else "expired_model_settlement_only",
+        "venue": venue, "criteria": bundle["criteria"], "prospective": shadow_performance(evidence),
+        "projected_regime_policy": "fixed_probability" if venue == "bithumb" else "fixed_probability_and_positive_forecast",
+    }
+    write_json(report_path, report)
+    print(report["published_at_kst"], report["status"], report["prospective"]["published"],
+          report["prospective"]["pre_entry_settled"], flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--venue", choices=("binance", "bithumb"), default="binance")
+    args = parser.parse_args()
+    try:
+        refresh(args.venue)
+    except OSError as error:
+        if "Collector" not in str(error):
+            raise
+        print(f"Skipping this poll: {error}", flush=True)

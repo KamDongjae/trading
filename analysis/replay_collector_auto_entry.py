@@ -22,7 +22,7 @@ EXCHANGES = ("binance", "bithumb", "upbit")
 FIELDS = set(("timestamp ticker interval price price_usd price_krw chg_30m_pct chg_30m "
               "cvd_1h cvd_diff long_score short_score prepump_score preshort_score "
               "vol_z rsi rsi_delta bb_percent ls_ratio atr_pct oi_change_pct funding "
-              "ema20 ema60 regime max_lev liq_risk verdict exp4 listing_days long_net4 short_net4 "
+              "ema20 ema60 ema120 regime max_lev liq_risk verdict exp4 listing_days long_net4 short_net4 "
               "recent_pct extension_pct vol_24h_m").split())
 MAINTENANCE = .005
 

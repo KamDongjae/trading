@@ -582,18 +582,24 @@ def validate(cache, *, volatility=False):
     baseline = pd.concat(by_rule[BASELINE.name], ignore_index=True)
     flat = add_funding(pd.concat([pd.concat(by_rule[rule.name]).assign(policy=rule.name)
                                   for rule in rules], ignore_index=True))
+    stressed = flat.assign(net=flat['net'] + flat['funding'].fillna(0) - .20)
+    stressed_base = stressed.loc[stressed['policy'].eq(BASELINE.name)]
     for rule in rules:
         fills = flat.loc[flat['policy'].eq(rule.name)]
+        stressed_fills = stressed.loc[stressed['policy'].eq(rule.name)]
         m = _metrics(fills)
         avg_ci, total_ci = _block_intervals(baseline, fills, dates)
-        stress = m['total'] - .20 * m['n']
+        stressed_avg_ci, stressed_total_ci = _block_intervals(stressed_base, stressed_fills, dates)
         suffix = 'volatility-validation' if volatility else 'validation'
         fills.to_pickle(cache / f'{rule.name}-{suffix}.pkl')
         print(f"{rule.name:24} n={m['n']:4} mean={m['avg']:+.3f}% sum={m['total']:+.2f} "
-              f"stopped={m['stopped']:.2%} sum_extra_cost_0.20={stress:+.2f} "
+              f"stopped={m['stopped']:.2%} sum_extra_cost_0.20={m['total']-.20*m['n']:+.2f} "
               f"mean_with_funding={(fills['net'] + fills['funding'].fillna(0)).mean():+.3f}% "
               f"funding_known={fills['funding'].notna().mean():.2%} "
               f"base_diff_mean_ci={avg_ci.round(3)} sum_per_day_diff_ci={total_ci.round(3)}", flush=True)
+        print(f"  funding_and_extra_cost mean={stressed_fills['net'].mean():+.3f}% "
+              f"sum={stressed_fills['net'].sum():+.2f} base_diff_mean_ci={stressed_avg_ci.round(3)} "
+              f"sum_per_day_diff_ci={stressed_total_ci.round(3)}", flush=True)
 
 
 def main():

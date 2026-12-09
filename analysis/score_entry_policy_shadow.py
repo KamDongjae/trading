@@ -20,6 +20,7 @@ def connect(path):
             verdict TEXT NOT NULL,
             regime TEXT NOT NULL,
             model_direction TEXT NOT NULL,
+            incumbent_score REAL,
             cost_win_probability REAL NOT NULL,
             expected_net REAL NOT NULL,
             empirical_cut REAL NOT NULL,
@@ -27,6 +28,7 @@ def connect(path):
             empirical_accepted INTEGER NOT NULL,
             projected_accepted INTEGER NOT NULL,
             model_revision TEXT NOT NULL,
+            fill_at TEXT,
             settled_at TEXT,
             outcome_known_at TEXT,
             net_pct REAL,
@@ -34,6 +36,10 @@ def connect(path):
         );
         """
     )
+    columns = {row[1] for row in database.execute("PRAGMA table_info(policy_signal)")}
+    for name, datatype in (("fill_at", "TEXT"), ("incumbent_score", "REAL")):
+        if name not in columns:
+            database.execute(f"ALTER TABLE policy_signal ADD COLUMN {name} {datatype}")
     return database
 
 
@@ -52,34 +58,38 @@ def save_and_settle(path, exchange, publications, settled, now, revision, horizo
         for row in frame.itertuples(index=False):
             if not row.timestamp <= now < row.timestamp + horizon:
                 continue
+            incumbent = getattr(row, "incumbent_score", None)
             published.append((
                 exchange, row.timestamp.isoformat(), row.ticker, now.isoformat(), row.verdict,
-                row.market_regime, row.model_direction, float(row.probability), float(row.expected_net),
+                row.market_regime, row.model_direction, float(incumbent) if pd.notna(incumbent) else None,
+                float(row.probability), float(row.expected_net),
                 float(row.empirical_required_probability), float(row.required_probability),
                 int(row.empirical), int(row.dynamic), revision,
+                row.fill_time.isoformat() if pd.notna(row.fill_time) else None,
             ))
     outcome = settled.loc[settled.logged_signal & settled.complete_at.le(now)]
     with closing(connect(path)) as database, database:
         database.executemany(
             """
             INSERT OR IGNORE INTO policy_signal (
-                exchange, signal_at, ticker, published_at, verdict, regime, model_direction, cost_win_probability,
-                expected_net, empirical_cut, projected_cut, empirical_accepted, projected_accepted, model_revision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                exchange, signal_at, ticker, published_at, verdict, regime, model_direction, incumbent_score, cost_win_probability,
+                expected_net, empirical_cut, projected_cut, empirical_accepted, projected_accepted, model_revision, fill_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             published,
         )
         database.executemany(
             """
-            UPDATE policy_signal SET settled_at=?, outcome_known_at=?, net_pct=?
+            UPDATE policy_signal SET fill_at=?, settled_at=?, outcome_known_at=?, net_pct=?
             WHERE exchange=? AND signal_at=? AND ticker=? AND settled_at IS NULL AND published_at < ?
             """,
-            [(row.exit_time.isoformat(), row.complete_at.isoformat(), float(row.logged_net), exchange,
+            [(row.fill_time.isoformat(), row.exit_time.isoformat(), row.complete_at.isoformat(), float(row.logged_net), exchange,
               row.timestamp.isoformat(), row.ticker, row.complete_at.isoformat())
              for row in outcome.itertuples(index=False)],
         )
         records = pd.read_sql_query(
-            "SELECT regime, empirical_accepted, projected_accepted, net_pct FROM policy_signal "
+            "SELECT signal_at, verdict, regime, incumbent_score, cost_win_probability, expected_net, "
+            "empirical_accepted, projected_accepted, net_pct, published_at, fill_at FROM policy_signal "
             "WHERE exchange=? AND model_revision=?",
             database, params=(exchange, revision),
         )

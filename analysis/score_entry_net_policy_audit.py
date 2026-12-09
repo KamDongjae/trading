@@ -1,6 +1,7 @@
 """Walk-forward research on 4h cost-aware entry scores and regime cuts."""
 import argparse
 import hashlib
+import math
 from pathlib import Path
 
 import numpy as np
@@ -73,6 +74,9 @@ def make_dataset(market, observed):
     settled[list(FEATURES)] = settled[list(FEATURES)].replace([np.inf, -np.inf], np.nan)
     matured_signals = data.loc[data.logged_signal & data.timestamp.le(observed - HORIZON - QUOTE_TOLERANCE - pd.Timedelta(minutes=15))]
     observed_signals = data.loc[data.logged_signal].copy()
+    observed_signals["incumbent_score"] = observed_signals.long_score.where(
+        observed_signals.verdict.eq("LONG"), observed_signals.short_score,
+    )
     observed_signals[list(FEATURES)] = observed_signals[list(FEATURES)].replace([np.inf, -np.inf], np.nan)
     return settled, matured_signals, observed_signals
 
@@ -215,13 +219,66 @@ def kst_now():
     return pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
 
 
+def observed_target(values):
+    item = performance(values)
+    n, wins = item["n"], item["wins"]
+    # Wilson interval records sample precision. It is not a deployment rule.
+    if n:
+        probability = wins / n
+        z = 1.96
+        denominator = 1 + z * z / n
+        center = (probability + z * z / (2 * n)) / denominator
+        half = z * math.sqrt(probability * (1 - probability) / n + z * z / (4 * n * n)) / denominator
+        bounds = [100 * max(0, center - half), 100 * min(1, center + half)]
+    else:
+        bounds = None
+    return {
+        **item,
+        "wilson_95_pct_unadjusted_for_time_dependence": bounds,
+        "meets_55_and_positive_net_in_this_sample": (
+            bool(wins / n >= TARGET and item["mean_net_pct"] > 0) if n else None
+        ),
+    }
+
+
+def prospective_score_readback(rows):
+    report = {}
+    for name, key, scale in (("incumbent", "incumbent_score", 1), ("candidate", "cost_win_probability", 100)):
+        values = rows[[key, "net_pct"]].dropna().copy()
+        values[key] = values[key].astype(float) * scale
+        rank = None
+        if len(values) >= 3 and values[key].nunique() > 1 and values.net_pct.nunique() > 1:
+            rank = float(values[key].corr(values.net_pct, method="spearman"))
+        buckets = values[key].clip(0, 99.999).floordiv(10).mul(10).astype(int)
+        report[name] = {"matched_score_outcomes": len(values), "spearman_score_to_net": rank,
+                        "bands": {str(band): observed_target(group.net_pct)
+                                  for band, group in values.groupby(buckets)}}
+    return report
+
+
 def shadow_performance(records):
-    result = {"published": len(records), "settled": int(records.net_pct.notna().sum())}
-    for name, sample in (("logged", records), ("empirical_regime", records.loc[records.empirical_accepted.eq(1)]),
-                         ("projected_regime", records.loc[records.projected_accepted.eq(1)])):
-        result[name] = {"all": performance(sample.net_pct.dropna()),
-                        "by_regime": {state: performance(rows.net_pct.dropna())
-                                      for state, rows in sample.groupby("regime")}}
+    published = pd.to_datetime(records.published_at, format="ISO8601")
+    fill = pd.to_datetime(records.fill_at, format="ISO8601")
+    settled = records.net_pct.notna()
+    pre_entry = records.loc[settled & published.lt(fill)]
+    result = {
+        "published": len(records), "settled": int(settled.sum()), "pre_entry_settled": len(pre_entry),
+        "after_entry_settled": int((settled & published.ge(fill)).sum()),
+        "unverified_fill_timing_settled": int((settled & fill.isna()).sum()),
+        "primary_sample": "Publication strictly precedes the first assumed fill quote.",
+        "score_to_outcome": prospective_score_readback(pre_entry),
+        "score_to_outcome_by_side": {
+            side: prospective_score_readback(pre_entry.loc[pre_entry.verdict.eq(side)])
+            for side in ("LONG", "SHORT")
+        },
+    }
+    for name, sample in (("logged", pre_entry),
+                         ("empirical_regime", pre_entry.loc[pre_entry.empirical_accepted.eq(1)]),
+                         ("projected_regime", pre_entry.loc[pre_entry.projected_accepted.eq(1)])):
+        result[name] = {
+            "all": observed_target(sample.net_pct),
+            "by_regime": {state: observed_target(sample.loc[sample.regime.eq(state), "net_pct"]) for state in STATES},
+        }
     return result
 
 

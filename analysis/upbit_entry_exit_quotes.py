@@ -38,6 +38,27 @@ def official_entry_exit(ticker, target, observed_at):
     return closest_trade(candles, ticker, target, observed_at)
 
 
+def recover_cached_exits(entries, observed_at, cache_dir):
+    verified = entries.copy()
+    notes = []
+    missing = entries.fill_time.notna() & entries.exit_time.isna()
+    missing &= entries.target.add(TOLERANCE).le(observed_at)
+    for row in entries.loc[missing].itertuples():
+        candle_file = cache_dir / f"upbit_missing_{row.ticker}.json"
+        exists = candle_file.is_file()
+        quote = (closest_trade(json.loads(candle_file.read_text(encoding="utf-8")), row.ticker, row.target, observed_at)
+                 if exists else None)
+        notes.append({"ticker": row.ticker, "target_kst": str(row.target),
+                      "official_exit_kst": str(quote[0]) if quote else None, "source_available": exists})
+        if quote:
+            exit_time, price = quote
+            gross, net = entry_returns(pd.Series([row.verdict]), pd.Series([row.fill_price]), pd.Series([price]))
+            verified.loc[row.Index, ["exit_time", "gross_pct", "net_pct"]] = [exit_time, gross.iat[0], net.iat[0]]
+            if "exit_price" in verified:
+                verified.at[row.Index, "exit_price"] = price
+    return verified, notes
+
+
 def main():
     from score_entry_regime_audit import ROOT, breakdown, read_market, study_signals
 
@@ -47,19 +68,7 @@ def main():
     args = parser.parse_args()
     events = study_signals(read_market("upbit", args.as_of), args.as_of)
     base = events[events.timestamp.ge(args.start)].copy()
-    verified = base.copy()
-    notes = []
-    for row in base[base.fill_time.notna() & base.exit_time.isna()].itertuples():
-        candle_file = ROOT / "results" / f"upbit_missing_{row.ticker}.json"
-        match = (closest_trade(json.loads(candle_file.read_text(encoding="utf-8")), row.ticker, row.target, args.as_of)
-                 if candle_file.is_file() else None)
-        notes.append({"ticker": row.ticker, "target_kst": str(row.target),
-                      "official_exit_kst": str(match[0]) if match else None,
-                      "source_available": candle_file.is_file()})
-        if match:
-            exit_time, price = match
-            gross, net = entry_returns(pd.Series([row.verdict]), pd.Series([row.fill_price]), pd.Series([price]))
-            verified.loc[row.Index, ["exit_time", "gross_pct", "net_pct"]] = [exit_time, gross.iat[0], net.iat[0]]
+    verified, notes = recover_cached_exits(base, args.as_of, ROOT / "results")
     report = {
         "baseline": breakdown(base), "with_official_fallback": breakdown(verified), "missing": notes,
         "completed_dec_6_cut": {
