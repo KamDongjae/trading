@@ -10,6 +10,7 @@ chart_forecast_exp.py
 데이터셋은 한 번 만들어 캐시(--cache 경로). 학습은 4시간 간격 행만(속도), 홀드아웃은 마지막 60일 전부.
 결과: reports/chart_forecast_exp.md (실험마다 한 줄씩 바로 추가)
 사용: python chart_forecast_exp.py --cache <pkl 경로>
+현재 모델과 62피처 기준 비교: python chart_forecast_exp.py --hourly-compare
 """
 import os, sys, time, argparse
 import numpy as np
@@ -34,12 +35,12 @@ def build(cache):
         mk = keep[tk].reindex(d.index).fillna(False).astype(bool).values
         if not mk.any():
             continue
-        f = cf.frame_rows(d, tk, label=False)
+        f = cf.frame_rows(d, tk, label=False, indicators=True)
         for h in HS:
             f[f'fh{h}'] = (d['close'].shift(-h) / d['close'] - 1) * 100
         f = f[mk]
         out.append(f.astype({c: 'float32' for c in f.columns if f[c].dtype == 'float64'}))
-    X = cf.finish(out)
+    X = pm.add_cross_section(cf.finish(out))
     for h in HS:
         X[f'rel{h}'] = (X[f'fh{h}'] - X.groupby('ts')[f'fh{h}'].transform('mean')).astype('float32')
     X.to_pickle(cache)
@@ -94,10 +95,34 @@ def run(X, name, h, kind, feats):
     return r
 
 
+def compare_hourly():
+    """같은 시각과 종목에서 기준 모델과 현재 모델을 시간순으로 비교한다."""
+    X = cf.build_dataset(context=True, dense_days=150)
+    ts = X['ts']
+    end = ts.max().floor('D') + pd.Timedelta(days=1)
+    sample = cf._sample_hours(ts.dt.hour, ts.dt.dayofyear)
+    for start_days, end_days in ((150, 120), (120, 90), (90, 60), (60, 0)):
+        start = end - pd.Timedelta(days=start_days)
+        stop = end - pd.Timedelta(days=end_days)
+        tr = sample & ts.lt(start - cf.H * cf.HOUR)
+        test = X.loc[ts.ge(start) & ts.lt(stop)]
+        print(f"\n검증 {start:%Y-%m-%d}~{stop:%Y-%m-%d} (종료일 제외)", flush=True)
+        base = pm._new_model().fit(X.loc[tr, cf.BASE_FEATURES], X.loc[tr, 'y'])
+        cf.report(base, test, "기준", cf.BASE_FEATURES, short_signal_p=0.48)
+        recent = tr & ts.ge(start - pd.Timedelta(days=cf.FIT_DAYS))
+        model = cf._new_model().fit(X.loc[recent, cf.FEATURES], X.loc[recent, 'y'])
+        cf.report(model, test, "현재", cf.FEATURES, balance=True, short_signal_p=cf.SHORT_SIGNAL_P)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--cache', required=True)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--cache')
+    mode.add_argument('--hourly-compare', action='store_true')
     a = ap.parse_args()
+    if a.hourly_compare:
+        compare_hourly()
+        return
     t0 = time.time()
     X = build(a.cache)
     print(f"데이터 {len(X):,}행, {time.time() - t0:.0f}s", flush=True)

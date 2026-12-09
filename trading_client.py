@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, colorchooser, filedialog
 import os
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import tempfile
 import re
@@ -802,7 +802,7 @@ class TradingClient:
                                         padx=10, pady=3)
         self.btn_view_status.pack(side="left", padx=3, fill="x", expand=True)
         self.btn_view_status.bind("<ButtonRelease-1>", lambda e: self.switch_view('status'))
-        # [2026-12-07 수동, 사용자 요청] 예측 탭 — chart_forecast.py 1h봉 다음 4h 방향 예측 + 예측 자동진입
+        # [2026-12-07 수동, 사용자 요청] 예측 탭 — chart_forecast.py 1h봉 시장대비 순위 예측 + 예측 자동진입
         self.btn_view_forecast = tk.Label(view_bar, text="예측", font=("Arial", self.FONT_SMALL, "bold"),
                                           bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2",
                                           padx=10, pady=3)
@@ -1332,12 +1332,11 @@ class TradingClient:
                 self._cfg(b, bg="#eeeeee", fg="black")
 
     # ── [2026-12-07 수동, 사용자 요청] 예측 탭 ─────────────────────────
-    # chart_forecast.py(1h봉 차트모양 + 지표 → 다음 H시간 급락/하강/상승/급등) 로 매시 1분 이후 한 번,
+    # chart_forecast.py(1h봉 → 다음 H시간 시장대비 순위)로 매시 1분 이후 한 번,
     # 바이낸스 거래대금 상위 100 코인을 백그라운드에서 예측. '예측 자동진입' ON이면 급등(롱)/급락(숏) 확률이
-    # CF_LONG_P / CF_SHORT_P 이상으로 새로 뜬 코인을 바이낸스 모의 자동진입(금액·배율은 자동진입 설정값, H시간 뒤 자동정리).
+    # 예측 표는 최신 모델을, 바이낸스 모의 자동진입은 기존 모델과 CF_LONG_P / CF_SHORT_P를 사용.
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
-    # shortcut: 고정 임계값, 모델 재학습하면 chart_forecast_train_log.txt 의 분위수 보고 다시 맞출 것
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
     # 롱≥0.2는 2구간 마이너스(-0.99%, -2.09%) → 롱 자동진입 끔(1.01 = 안 뜸). 표의 초록 표시도 같이 꺼짐.
     CF_LONG_P = 1.01
@@ -1363,9 +1362,10 @@ class TradingClient:
         self._cf_cols = ('coin', '예상', '급락', '하강', '상승', '급등', '상승확률')
         self.cf_tree = ttk.Treeview(body, columns=self._cf_cols, show="headings", selectmode="browse")
         for c in self._cf_cols:
-            self.cf_tree.heading(c, text='코인' if c == 'coin' else c)
+            self.cf_tree.heading(c, text={'coin': '코인', '상승확률': '상위 50% 확률'}.get(c, c))
             self.cf_tree.column(c, width=70, anchor="center")
         self.cf_tree.column('coin', width=110, anchor="w")
+        self.cf_tree.column('상승확률', width=100)
         sb = ttk.Scrollbar(body, orient="vertical", command=self.cf_tree.yview)
         self.cf_tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -1373,7 +1373,8 @@ class TradingClient:
         self.cf_tree.tag_configure("long", foreground="#2fa84f")
         self.cf_tree.tag_configure("short", foreground="#e04040")
         self.cf_tree.bind("<Double-1>", self._cf_dblclick)
-        self._cf_hour = None
+        self._cf_bar = None
+        self._cf_retry_at = 0.0
         self._cf_busy = False
         self._cf_result = None
         self._cf_prev = None   # 직전 예측의 {(코인, 방향)}; None이면 다음 예측은 기준만 잡고 진입 안 함
@@ -1398,27 +1399,40 @@ class TradingClient:
 
     def _cf_tick(self):
         try:
-            now = datetime.now()
-            if now.minute >= 1 and now.strftime('%Y%m%d%H') != self._cf_hour:
+            now = self._cf_now_kst()
+            bar = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+            if now.minute >= 1 and self._cf_bar != bar and time.monotonic() >= self._cf_retry_at:
                 self._cf_run()
         finally:
             self.root.after(60000, self._cf_tick)
+
+    @staticmethod
+    def _cf_now_kst():
+        return datetime.now(timezone(timedelta(hours=9))).replace(tzinfo=None)
 
     def _cf_run(self):
         if self._cf_busy:
             return
         self._cf_busy = True
-        self._cf_hour = datetime.now().strftime('%Y%m%d%H')   # 실패해도 같은 시각엔 재시도 안 함("지금 예측"으로 수동 재시도)
         self._cfg(self._cf_info, text="예측 계산 중…", fg="#555555")
 
         def work():
             try:
                 import chart_forecast
-                self._cf_result = chart_forecast.predict_live()
+                self._cf_result = chart_forecast.predict_live(include_entry_signals=True)
             except Exception as e:
                 self._cf_result = e
         threading.Thread(target=work, daemon=True).start()
         self.root.after(1000, self._cf_poll)
+
+    def _cf_signals(self, probabilities, short_p):
+        signals = {}
+        for coin, (down, up) in probabilities.items():
+            if up >= self.CF_LONG_P:
+                signals[coin] = ('long', up)
+            elif down >= short_p:
+                signals[coin] = ('short', down)
+        return signals
 
     def _cf_poll(self):
         if self._cf_result is None:
@@ -1426,30 +1440,49 @@ class TradingClient:
             return
         res, self._cf_result, self._cf_busy = self._cf_result, None, False
         if isinstance(res, Exception):
-            self._cfg(self._cf_info, text=f"예측 실패: {res}", fg="#e04040")
+            response = getattr(res, 'response', None)
+            retry_after = response.headers.get('Retry-After', '') if response is not None else ''
+            self._cf_retry_at = time.monotonic() + max(120, int(retry_after) if retry_after.isdecimal() else 0)
+            self._cfg(self._cf_info, text=f"예측 실패({res}) · 재시도 대기 중", fg="#e04040")
             return
         ts, h, R = res
-        pl, ps = self.CF_LONG_P, self.CF_SHORT_P
+        now = self._cf_now_kst()
+        bar = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+        if ts != bar:
+            self._cf_retry_at = 0
+            self._cfg(self._cf_info, text="새 기준봉 예측 대기 중", fg="#555555")
+            return
+        ps = R.attrs.get('short_signal_p', self.CF_SHORT_P)
         rows = R.to_dict('records')
-        sig = {}
-        for r in rows:
-            if r['급등'] >= pl:
-                sig[r['coin']] = ('long', r['급등'])
-            elif r['급락'] >= ps:
-                sig[r['coin']] = ('short', r['급락'])
+        sig = self._cf_signals({r['coin']: (r['급락'], r['급등']) for r in rows}, ps)
+        entry_p = R.attrs.get('entry_probabilities')
+        entry_sig = (sig if 'entry_probabilities' not in R.attrs
+                     else self._cf_signals(entry_p or {}, self.CF_SHORT_P))
         t = self.cf_tree
         t.delete(*t.get_children())
         for r in rows:
             s = sig.get(r['coin'])
             t.insert("", "end", values=[r['coin'], r['예상']] + [f"{r[c]:.2f}" for c in self._cf_cols[2:]],
                      tags=(s[0],) if s else ())
-        n_l = sum(1 for v in sig.values() if v[0] == 'long')
+        n_s = sum(v[0] == 'short' for v in sig.values())
+        entry_info = ""
+        if 'short_signal_p' in R.attrs:
+            entry_info = (" · 모의 신호 조회 실패" if entry_p is None
+                          else f" · 모의 숏 {sum(v[0] == 'short' for v in entry_sig.values())}")
         self._cfg(self._cf_info, fg="#555555",
-                  text=f"기준봉 {ts:%m-%d %H:%M} · 다음 {h}h · 급등≥{pl:g} {n_l} / 급락≥{ps:g} {len(sig) - n_l}")
-        prev, self._cf_prev = self._cf_prev, {(c, v[0]) for c, v in sig.items()}
-        if not self.auto_cfg.get('cf_on') or prev is None:
+                  text=f"기준봉 {ts:%m-%d %H:%M} KST · 다음 {h}h 시장대비 · {len(rows)}종목 · "
+                       f"급락 후보≥{ps:g} {n_s}{entry_info}")
+        if self._cf_bar == ts:
             return
-        new = sorted(((c, v) for c, v in sig.items() if (c, v[0]) not in prev), key=lambda x: -x[1][1])
+        consecutive = self._cf_bar == ts - timedelta(hours=1)
+        self._cf_bar = ts
+        self._cf_retry_at = 0
+        prev = self._cf_prev
+        self._cf_prev = ({(c, v[0]) for c, v in entry_sig.items()}
+                         if entry_p is not None or 'entry_probabilities' not in R.attrs else None)
+        if not self.auto_cfg.get('cf_on') or prev is None or self._cf_prev is None or not consecutive:
+            return
+        new = sorted(((c, v) for c, v in entry_sig.items() if (c, v[0]) not in prev), key=lambda x: -x[1][1])
         self._cf_auto_enter(new[:self.CF_MAX_PER_HOUR], h)
 
     def _cf_auto_enter(self, new, hold_h):
