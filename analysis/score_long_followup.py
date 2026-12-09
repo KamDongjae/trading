@@ -14,6 +14,7 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import RobustScaler
 from threadpoolctl import threadpool_limits
+from score_bithumb_persistence import persistence_bithumb
 
 from score_entry_context import entry_returns, five_regimes
 from score_entry_regime_audit import ROOT, breakdown, details, read_market, study_signals
@@ -193,6 +194,22 @@ def regime_bithumb(longs, market, as_of):
     return outputs
 
 
+def rebound_at_fill(tape, signal_at, fill_at, signal_price, fill_price):
+    """Measure the dip and recovery from observations available at entry."""
+    timestamps = tape.timestamp
+    start = timestamps.searchsorted(signal_at, side="right")
+    stop = timestamps.searchsorted(fill_at, side="left")
+    between = tape.price.iloc[start:stop]
+    low = min(signal_price, between.min()) if not between.empty else signal_price
+    previous = between.iat[-1] if not between.empty else signal_price
+    return {
+        "intermediate_quotes": len(between),
+        "dip_pct": 100 * (1 - low / signal_price),
+        "recovery_from_low_pct": 100 * (fill_price / low - 1),
+        "last_step_pct": 100 * (fill_price / previous - 1),
+    }
+
+
 def down_fill_probability(longs, market, as_of, features, training, columns):
     """Compare contemporaneous executable quotes using past after-cost wins."""
     delayed = replay(longs, market, 7)
@@ -208,7 +225,10 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
     analog_rules = ("down_analog_median", "down_analog_rebound", "down_analog_rebound_with_downside",
                     "down_analog_tail_with_net_edge", "down_analog_tail_win_advantage",
                     "down_analog_tail_win_gain_5pp", "down_analog_tail_win_55",
-                    "down_analog_tail_model_win_advantage", "down_analog_tail_model_win_gain_5pp")
+                    "down_analog_tail_model_win_advantage", "down_analog_tail_model_win_gain_5pp",
+                    "down_confirmed_dip_recovery", "down_confirmed_signal_reclaim",
+                    "down_confirmed_relative_recovery", "down_confirmed_discount",
+                    "down_confirmed_relative_discount")
     for name in analog_rules:
         plans[name] = delayed.assign(execution_ticker=delayed.ticker)
     analog_funnel = dict.fromkeys(("tested_slots", "with_positive_median", "with_cost_covering_rebound",
@@ -216,7 +236,9 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                                   "with_positive_tail_and_higher_mean", "with_tail_and_net_edge",
                                   "with_tail_and_win_advantage", "with_tail_and_win_gain_5pp",
                                   "with_tail_and_win_55", "with_tail_and_model_win_advantage",
-                                  "with_tail_and_model_win_gain_5pp"), 0)
+                                  "with_tail_and_model_win_gain_5pp", "with_confirmed_dip_recovery",
+                                  "with_confirmed_signal_reclaim", "with_confirmed_relative_recovery",
+                                  "with_confirmed_discount", "with_confirmed_relative_discount"), 0)
     tail_cases = []
     diagnostics = dict.fromkeys(("down_slots", "with_model", "with_shortlist", "with_same_time_quote",
                                   "with_gain_5pp", "with_gain_10pp", "with_probability_55",
@@ -286,6 +308,17 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                         wins_up_5pp = 20 * win_gain >= neighbor_count
                         wins_at_least_55 = 20 * analogs.analog_wins >= 11 * neighbor_count
                         model_gain = analogs.win_probability - original.win_probability
+                        path = pd.DataFrame.from_dict({
+                            ticker: rebound_at_fill(tapes[ticker], timestamp, slot.fill_time,
+                                                   candidate.price, candidate.entry_quote)
+                            for ticker, candidate in analogs.iterrows()
+                        }, orient="index")
+                        up_tick = path.last_step_pct.gt(0)
+                        dip_recovery = path.dip_pct.ge(.10) & path.recovery_from_low_pct.ge(.15) & up_tick
+                        reclaimed = path.dip_pct.ge(.10) & analogs.entry_move.ge(0) & up_tick
+                        relative_recovery = (path.recovery_from_low_pct.ge(.30) & up_tick
+                                             & analogs.entry_move.ge(original.entry_move + .20))
+                        discounted = dip_recovery & analogs.entry_move.lt(0)
                         analog_funnel["with_positive_tail"] += int(positive_tail.any())
                         analog_funnel["with_positive_tail_and_higher_mean"] += int((positive_tail & higher_mean).any())
                         for ticker, candidate in analogs.loc[positive_tail].iterrows():
@@ -301,6 +334,9 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                                 "win_gain_pp": float(100 * win_gain[ticker] / neighbor_count),
                                 "original_model_win_pct": float(100 * original.win_probability),
                                 "alternative_model_win_pct": float(100 * candidate.win_probability),
+                                "entry_move_pct": float(candidate.entry_move),
+                                "original_entry_move_pct": float(original.entry_move),
+                                **{key: float(value) for key, value in path.loc[ticker].items()},
                             })
                         for name, field, allowed, counter in (
                             ("down_analog_median", "analog_median", analogs.analog_median.gt(.10),
@@ -324,6 +360,17 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
                              positive_tail & model_gain.gt(0), "with_tail_and_model_win_advantage"),
                             ("down_analog_tail_model_win_gain_5pp", "win_probability",
                              positive_tail & model_gain.ge(.05), "with_tail_and_model_win_gain_5pp"),
+                            ("down_confirmed_dip_recovery", "analog_wins",
+                             positive_tail & win_gain.gt(0) & dip_recovery, "with_confirmed_dip_recovery"),
+                            ("down_confirmed_signal_reclaim", "analog_wins",
+                             positive_tail & win_gain.gt(0) & reclaimed, "with_confirmed_signal_reclaim"),
+                            ("down_confirmed_relative_recovery", "analog_wins",
+                             positive_tail & win_gain.gt(0) & relative_recovery, "with_confirmed_relative_recovery"),
+                            ("down_confirmed_discount", "analog_wins",
+                             positive_tail & win_gain.gt(0) & discounted, "with_confirmed_discount"),
+                            ("down_confirmed_relative_discount", "analog_wins",
+                             positive_tail & win_gain.gt(0) & discounted
+                             & analogs.entry_move.lt(original.entry_move), "with_confirmed_relative_discount"),
                         ):
                             eligible_analogs = analogs.loc[allowed & analogs[field].gt(original[field])].sort_values(
                                 [field, "analog_downside"], ascending=False)
@@ -387,6 +434,12 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
         outputs[name] = {**compare(longs, measured), "against_wait_control": compare(control, measured),
                          "down_regimes": compare(control.loc[down], measured.loc[down]),
                          "funnel": analog_funnel if name in analog_rules else diagnostics}
+        if name == "down_analog_tail_win_advantage":
+            fields = ["timestamp", "ticker", "execution_ticker", "exit_time", "gross_pct", "net_pct"]
+            switched = measured.loc[measured.ticker.ne(measured.execution_ticker), fields]
+            paired = switched.merge(control[fields], on=["timestamp", "ticker"],
+                                    suffixes=("_new", "_original"), validate="one_to_one")
+            outputs[name]["switch_outcomes"] = json.loads(paired.to_json(orient="records", date_format="iso"))
     outputs["down_analog_tail_with_net_edge"]["tail_cases"] = tail_cases
     return outputs
 
@@ -536,7 +589,10 @@ def revalidate_journal(path, as_of, previous=None):
         if not mature:
             report[exchange] = {**state, "status": "awaiting_mature_longs"}
             continue
-        digest = hashlib.sha256(Path(__file__).read_bytes() + json.dumps(mature).encode()).hexdigest()
+        revision = Path(__file__).read_bytes()
+        if exchange == "bithumb":
+            revision += Path(__file__).with_name("score_bithumb_persistence.py").read_bytes()
+        digest = hashlib.sha256(revision + json.dumps(mature).encode()).hexdigest()
         prior = (previous or {}).get(exchange, {})
         if prior.get("journal_digest") == digest:
             report[exchange] = {**prior, **state}
@@ -556,7 +612,8 @@ def revalidate_journal(path, as_of, previous=None):
             continue
         if exchange == "bithumb":
             candidate = next_bithumb(longs, market, as_of)
-            alternatives = {**learned_bithumb(longs, market, as_of), **regime_bithumb(longs, market, as_of)}
+            alternatives = {**learned_bithumb(longs, market, as_of), **regime_bithumb(longs, market, as_of),
+                            **persistence_bithumb(longs, market, as_of)}
         else:
             planned = settle(replay(longs, market, 7), market, as_of)
             if exchange == "upbit":
@@ -602,6 +659,7 @@ def audit(exchange, as_of):
         report["candidates"]["gross_exp4_first_of_three_with_7m_wait"] = next_bithumb(longs, market, as_of)
         report["candidates"].update(learned_bithumb(longs, market, as_of))
         report["candidates"].update(regime_bithumb(longs, market, as_of))
+        report["candidates"].update(persistence_bithumb(longs, market, as_of))
     else:
         longs = longs[longs.timestamp.ge("2026-11-27")]
         recovered = recover_upbit(longs, as_of)
@@ -617,15 +675,20 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--bithumb-regimes-only", action="store_true")
     parser.add_argument("--bithumb-down-fill-only", action="store_true")
+    parser.add_argument("--bithumb-persistence-only", action="store_true")
     args = parser.parse_args()
-    if args.bithumb_regimes_only or args.bithumb_down_fill_only:
+    if args.bithumb_regimes_only or args.bithumb_down_fill_only or args.bithumb_persistence_only:
         if args.exchange != "bithumb":
-            parser.error("--bithumb-regimes-only requires --exchange bithumb")
+            parser.error("Bithumb-only audits require --exchange bithumb")
         market = read_market("bithumb", args.as_of)
         signals = study_signals(market, args.as_of)
         longs = signals.loc[signals.verdict.eq("LONG") & signals.timestamp.ge("2026-10-23")]
-        candidates = (learned_bithumb(longs, market, args.as_of, down_only=True)
-                      if args.bithumb_down_fill_only else regime_bithumb(longs, market, args.as_of))
+        if args.bithumb_persistence_only:
+            candidates = persistence_bithumb(longs, market, args.as_of)
+        elif args.bithumb_down_fill_only:
+            candidates = learned_bithumb(longs, market, args.as_of, down_only=True)
+        else:
+            candidates = regime_bithumb(longs, market, args.as_of)
         result = {"baseline": breakdown(longs), "candidates": candidates}
     else:
         result = audit(args.exchange, args.as_of)
