@@ -19,7 +19,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 
 from binance_score_walkforward import PAST_RETURN_FEATURES, REPLACEMENT_FEATURES, ROOT, load_data, replacement_model
-from score_prediction_journal import prospective_entry_statistics, record_and_settle
+from score_prediction_journal import prospective_entry_statistics, record_and_settle, recover_upbit_exits
 
 
 SELECTION_CUTOFF = pd.Timestamp("2026-12-09 14:55")
@@ -943,6 +943,8 @@ def evaluate(exchange, cutoff, journal_path, source_revision):
                               lambda: pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None),
                               source_revision, review_from)
     prospective = prospective_research(frozen, models, latest)
+    if exchange == "upbit":
+        recover_upbit_exits(journal_path, cutoff, review_from)
     entries = prospective_entry_statistics(journal_path, exchange)
     if exchange not in MODELS:
         return {"status": shared["status"], "candidate": "shared_direction_scale",
@@ -1008,7 +1010,7 @@ def write_report(path):
     exchanges = {}
     revision = hashlib.sha256()
     for filename in ("binance_score_walkforward.py", "monitor_score_replacements.py",
-                     "score_prediction_journal.py", "score_entry_context.py"):
+                     "score_prediction_journal.py", "score_entry_context.py", "upbit_entry_exit_quotes.py"):
         revision.update((Path(__file__).parent / filename).read_bytes())
     source_revision = revision.hexdigest()
     journal_path = path.with_suffix(".sqlite")

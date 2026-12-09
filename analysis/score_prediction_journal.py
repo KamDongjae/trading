@@ -3,7 +3,9 @@ from contextlib import closing
 import sqlite3
 
 import pandas as pd
+import requests
 from score_entry_context import entry_returns
+from upbit_entry_exit_quotes import official_entry_exit
 
 
 SCHEMA = """
@@ -35,6 +37,7 @@ CREATE TABLE IF NOT EXISTS entry_signals (
     exchange TEXT NOT NULL, signal_at TEXT NOT NULL, ticker TEXT NOT NULL,
     published_at TEXT NOT NULL, verdict TEXT NOT NULL, market_regime TEXT NOT NULL,
     fill_time TEXT, fill_price REAL, exit_time TEXT, exit_price REAL,
+    exit_source TEXT, fallback_checked_at TEXT, fallback_status TEXT,
     PRIMARY KEY (exchange, signal_at, ticker)
 )
 """
@@ -43,6 +46,10 @@ ENTRY_TOLERANCE = pd.Timedelta(minutes=15)
 
 def record_entry_signals(connection, exchange, tape, observed_at, published_at, review_from):
     connection.execute(ENTRY_SCHEMA)
+    present = {column[1] for column in connection.execute("PRAGMA table_info(entry_signals)")}
+    for column in ("exit_source", "fallback_checked_at", "fallback_status"):
+        if column not in present:
+            connection.execute(f"ALTER TABLE entry_signals ADD COLUMN {column} TEXT")
     signals = tape[tape.logged_entry_signal & tape.quote_time.gt(published_at - HORIZON + MATCH_TOLERANCE)
                    & tape.quote_time.le(observed_at)]
     connection.executemany(
@@ -79,7 +86,7 @@ def record_entry_signals(connection, exchange, tape, observed_at, published_at, 
             by="ticker", direction="nearest", tolerance=MATCH_TOLERANCE,
         ).dropna(subset=["quote_time"])
         connection.executemany(
-            "UPDATE entry_signals SET exit_time = ?, exit_price = ?"
+            "UPDATE entry_signals SET exit_time = ?, exit_price = ?, exit_source = 'collector_quote'"
             " WHERE exchange = ? AND signal_at = ? AND ticker = ? AND exit_time IS NULL",
             ((str(row.quote_time), float(row.quote_price), exchange, str(row.signal_at), row.ticker)
              for row in exits.itertuples(index=False)),
@@ -168,10 +175,42 @@ def record_and_settle(path, exchange, data, market_quotes, latest_forecasts, obs
         )
 
 
+def recover_upbit_exits(path, observed_at, review_from, quote_provider=official_entry_exit):
+    with closing(sqlite3.connect(path, timeout=15)) as connection:
+        due = connection.execute(
+            "SELECT ticker, signal_at, fill_time FROM entry_signals WHERE exchange = 'upbit'"
+            " AND signal_at >= ? AND fill_time <= ? AND exit_time IS NULL"
+            " AND (fallback_status IS NULL OR fallback_status = 'error')"
+            " AND (fallback_checked_at IS NULL OR fallback_checked_at <= ?)"
+            " ORDER BY fill_time LIMIT 8",
+            (str(review_from), str(observed_at - HORIZON - MATCH_TOLERANCE),
+             str(observed_at - pd.Timedelta(hours=1))),
+        ).fetchall()
+        updates = []
+        for ticker, signal_at, fill_time in due:
+            try:
+                exit_quote = quote_provider(ticker, pd.Timestamp(fill_time) + HORIZON, observed_at)
+                status = "matched" if exit_quote else "no_trade_in_window"
+            except (requests.RequestException, ValueError, KeyError):
+                exit_quote = None
+                status = "error"
+            exit_time, price = (str(exit_quote[0]), float(exit_quote[1])) if exit_quote else (None, None)
+            updates.append((str(observed_at), status, exit_time, price,
+                            "upbit_1m_trade" if exit_quote else None, ticker, signal_at))
+        with connection:
+            connection.executemany(
+                "UPDATE entry_signals SET fallback_checked_at = ?, fallback_status = ?,"
+                " exit_time = ?, exit_price = ?, exit_source = ?"
+                " WHERE exchange = 'upbit' AND ticker = ? AND signal_at = ? AND exit_time IS NULL",
+                updates,
+            )
+
+
 def prospective_entry_statistics(path, exchange):
     with closing(sqlite3.connect(path, timeout=15)) as connection:
         entries = pd.read_sql_query(
-            "SELECT verdict, market_regime, fill_price, exit_price FROM entry_signals WHERE exchange = ?",
+            "SELECT verdict, market_regime, fill_price, exit_price, exit_source, fallback_status"
+            " FROM entry_signals WHERE exchange = ?",
             connection, params=(exchange,), dtype={"fill_price": "float64", "exit_price": "float64"},
         )
     entries["gross_pct"], entries["net_pct"] = entry_returns(entries.verdict, entries.fill_price, entries.exit_price)
@@ -184,6 +223,8 @@ def prospective_entry_statistics(path, exchange):
 
     return {
         **summary(entries),
+        "exit_sources": {str(source): int(count) for source, count in entries.exit_source.value_counts().items()},
+        "fallback_status": {str(status): int(count) for status, count in entries.fallback_status.value_counts().items()},
         "by_regime": {name: summary(rows) for name, rows in entries.groupby("market_regime")},
         "by_side": {side: summary(rows) for side, rows in entries.groupby("verdict")},
     }
