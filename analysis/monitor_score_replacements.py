@@ -1,8 +1,10 @@
 """Evaluate the selected KRW long scores on data after the model selection cutoff."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 
 os.environ.setdefault("OMP_NUM_THREADS", "3")
@@ -10,12 +12,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "3")
 import numpy as np
 import pandas as pd
 from sklearn.isotonic import IsotonicRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 
-from binance_score_walkforward import REPLACEMENT_FEATURES, ROOT, load_data, replacement_model
+from binance_score_walkforward import PAST_RETURN_FEATURES, REPLACEMENT_FEATURES, ROOT, load_data, replacement_model
+from score_prediction_journal import record_and_settle
 
 
 SELECTION_CUTOFF = pd.Timestamp("2026-12-09 14:55")
@@ -30,6 +34,14 @@ REFERENCE_ROUND_TRIP_COST_PCT = 0.30
 MAX_PARITY_GAP_PP = 0.30
 MIN_PARITY_BANDS = 3
 MIN_DIRECTION_DISAGREEMENTS = 24
+MIN_DIRECTION_SNAPSHOTS = 12
+DIRECTION_ACCURACY_TARGET = 0.55
+DIRECTION_RESEARCH_MODELS = {
+    "upbit": ("recent_bias_8h", "regime_bias_48h", "incumbent_error_price_path"),
+    "bithumb": ("recent_bias_8h", "regime_bias_48h", "direction_tree_8h",
+                "incumbent_error_price_path", "adaptive_consensus"),
+    "binance": ("recent_bias_8h", "trend_agreement_25"),
+}
 
 
 def score_bands(frame, column):
@@ -94,6 +106,7 @@ def compare_direction_choices(future, scores, picks):
             "selected": len(selected), "long": int(selected[method].gt(0).sum()),
             "short": int(selected[method].lt(0).sum()),
             "correct": int(correct.sum()),
+            "snapshots": len(by_snapshot),
             "accuracy_by_snapshot": float(by_snapshot.mean()) if len(by_snapshot) else None,
         }
 
@@ -137,6 +150,7 @@ def summarize_directions(future, signed_move):
         long_score=score_net_return(signed_move - REFERENCE_ROUND_TRIP_COST_PCT),
         short_score=score_net_return(-signed_move - REFERENCE_ROUND_TRIP_COST_PCT),
         direction=picks,
+        projected_move_pct=signed_move,
     )
     latest = scores.timestamp.max()
     report["latest_snapshot_kst"] = str(latest)
@@ -202,17 +216,21 @@ def parity_blocks(future, signed_move, selection_cutoff, observed_through):
             correlations[side] = float(correlation) if pd.notna(correlation) else None
         disagreement = results["direction_choice_comparison"]["opposite_choices"]
         direction_count = disagreement["current"]["selected"]
+        direction_snapshots = disagreement["current"]["snapshots"]
         uplift = None
-        if direction_count >= MIN_DIRECTION_DISAGREEMENTS:
-            uplift = 100 * (disagreement["replacement"]["accuracy_by_snapshot"] -
-                            disagreement["current"]["accuracy_by_snapshot"])
+        accuracy = None
+        if direction_count >= MIN_DIRECTION_DISAGREEMENTS and direction_snapshots >= MIN_DIRECTION_SNAPSHOTS:
+            accuracy = disagreement["replacement"]["accuracy_by_snapshot"]
+            uplift = 100 * (accuracy - disagreement["current"]["accuracy_by_snapshot"])
         assessments.append({
             "start_kst": str(start), "supported_bands": len(supported), "worst_gap_pp": worst,
             "side_band_spearman": correlations,
             "opposite_choices": direction_count, "direction_accuracy_uplift_pp": uplift,
+            "direction_snapshots": direction_snapshots,
+            "direction_accuracy": accuracy,
             "passed": len(supported) >= MIN_PARITY_BANDS and worst <= MAX_PARITY_GAP_PP
             and all(value is not None and value > 0 for value in correlations.values())
-            and uplift is not None and uplift > 0,
+            and accuracy is not None and accuracy >= DIRECTION_ACCURACY_TARGET and uplift > 0,
         })
     return assessments
 
@@ -267,15 +285,206 @@ def recent_strength(calibrate, calibrated, future, predicted):
     return (predicted - center.to_numpy()) * (future.timestamp.map(strength).to_numpy() - 1)
 
 
+def momentum_conditioned_bias(calibrate, calibrated, future, predicted, lookback_hours=48):
+    rows = pd.concat([
+        calibrate[["timestamp", "exit", "r240", "chg_30m_pct"]].assign(prediction=calibrated),
+        future[["timestamp", "exit", "r240", "chg_30m_pct"]].assign(prediction=predicted),
+    ])
+    momentum = np.sign(rows.groupby("timestamp").chg_30m_pct.median()).fillna(0)
+    labeled = rows.dropna(subset=["exit", "r240"])
+    history = labeled.assign(residual=labeled.r240 - labeled.prediction).groupby("timestamp").agg(
+        available=("exit", "max"), residual=("residual", "median"),
+    ).join(momentum.rename("momentum"))
+    offsets = {}
+    for timestamp in future.timestamp.unique():
+        known = history[history.available.between(
+            timestamp - pd.Timedelta(hours=lookback_hours), timestamp, inclusive="left"
+        )]
+        matched = known.loc[known.momentum.eq(momentum.at[timestamp]), "residual"]
+        # Keep the short-term forecast as the anchor and shrink sparse regime estimates toward zero.
+        offsets[timestamp] = float((matched - known.residual.mean()).sum() / (len(matched) + 8)) if len(matched) else 0.0
+    return future.timestamp.map(offsets).to_numpy()
+
+
+def trend_consistent_scores(future, adaptive, weight):
+    momentum = np.sign(future.groupby("timestamp").chg_30m_pct.transform("median")).fillna(0).to_numpy()
+    score_gap = (future.long_score - future.short_score).fillna(0).clip(-100, 100).to_numpy()
+    incumbent = np.sign(score_gap)
+    conflict = (incumbent != 0) & (np.sign(adaptive) == -incumbent)
+    aligned_with_incumbent = conflict & (momentum == incumbent)
+    return adaptive + np.where(aligned_with_incumbent, weight * score_gap / 100, 0.0)
+
+
+def incumbent_error_forecast(train, calibrate, future, market_features, fallback,
+                             price_path=False, probability_score=False, rank_columns=()):
+    def features(frame):
+        original = frame.long_score - frame.short_score
+        side = np.sign(original).fillna(0)
+        columns = [*REPLACEMENT_FEATURES, *market_features, *rank_columns]
+        if price_path:
+            columns += PAST_RETURN_FEATURES
+        values = frame[columns].copy()
+        values["incumbent_margin"] = original.abs()
+        values["incumbent_side"] = side
+        values["momentum_alignment"] = side * frame["market_chg_30m_pct"]
+        return values, side
+
+    train_features, train_side = features(train)
+    calibration_features, calibration_side = features(calibrate)
+    future_features, future_side = features(future)
+    train_mask = train_side.ne(0)
+    calibration_mask = calibration_side.ne(0)
+    target = (train_side[train_mask] * train.loc[train_mask, "r240"]).gt(0)
+    if target.nunique() < 2 or calibration_mask.sum() < MIN_DIRECTION_DISAGREEMENTS:
+        return None
+    supported = train_features.loc[train_mask].nunique()
+    columns = list(supported.index[supported.gt(1)])
+    if not columns:
+        return None
+    timestamps = train.loc[train_mask, "timestamp"]
+    weights = 1 / timestamps.groupby(timestamps).transform("size")
+    model = HistGradientBoostingClassifier(
+        max_iter=50, max_leaf_nodes=7, min_samples_leaf=120, l2_regularization=10,
+        early_stopping=False, random_state=0,
+    )
+    model.fit(train_features.loc[train_mask, columns], target, sample_weight=weights / weights.mean())
+    calibration_prob = model.predict_proba(calibration_features.loc[calibration_mask, columns])[:, 1]
+    known_time = calibrate.loc[calibration_mask, "timestamp"]
+    calibration_outcome = calibration_side[calibration_mask] * calibrate.loc[calibration_mask, "r240"]
+    future_prob = model.predict_proba(future_features[columns])[:, 1]
+    calibration_weights = 1 / known_time.groupby(known_time).transform("size")
+    if probability_score:
+        move = balanced_direction_value(calibration_prob, calibration_outcome, calibration_weights, future_prob)
+    else:
+        estimator = IsotonicRegression(out_of_bounds="clip").fit(
+            calibration_prob, calibration_outcome, sample_weight=calibration_weights,
+        )
+        move = estimator.predict(future_prob)
+    projected = future_side.to_numpy() * move
+    return np.where(future_side.ne(0), projected, fallback)
+
+
+def balanced_direction_value(calibration_prob, outcome, weights, future_prob):
+    # Flat price moves carry half a success for each side. Equal-sized payoffs
+    # map the difference in direction probabilities onto one common score scale.
+    binary_outcome = (np.sign(outcome) + 1) / 2
+    calibration = IsotonicRegression(out_of_bounds="clip").fit(
+        calibration_prob, binary_outcome, sample_weight=weights,
+    )
+    magnitude = np.average(outcome.abs(), weights=weights)
+    return magnitude * (2 * calibration.predict(future_prob) - 1)
+
+
+def adaptive_consensus(future, forecasts):
+    names = list(forecasts)
+    estimates = np.column_stack(list(forecasts.values()))
+    outcomes = future.r240.to_numpy()
+    matched = future.exit.notna().to_numpy() & np.isfinite(outcomes)
+    outcomes = np.sign(outcomes[matched, None])
+    hits = pd.DataFrame((1 + np.sign(estimates[matched]) * outcomes) / 2, columns=names)
+    settled = future.loc[matched, ["timestamp", "exit"]].reset_index(drop=True).join(hits)
+    history = settled.groupby("timestamp").agg({"exit": "max", **dict.fromkeys(names, "mean")})
+    prior = np.array([2.0 if name == "recent_bias_8h" else 1.0 for name in names])
+    combined = np.empty(len(future))
+    for timestamp, positions in future.groupby("timestamp").indices.items():
+        recent = history.loc[history.exit.between(timestamp - pd.Timedelta(hours=48),
+                                                   timestamp, inclusive="left"), names]
+        weights = prior
+        if len(recent) >= 8:
+            accuracy = (recent.sum().to_numpy() + 4) / (len(recent) + 8)
+            weights = prior * np.exp(8 * (accuracy - accuracy.max()))
+        combined[positions] = estimates[positions] @ (weights / weights.sum())
+    return combined
+
+
+def forecast_disagreement(future, reference, challenger):
+    reference_side = np.sign(reference)
+    challenger_side = np.sign(challenger)
+    opposite = (reference_side * challenger_side == -1) & future.r240.notna().to_numpy()
+    outcomes = future.loc[opposite, "r240"].to_numpy()
+    snapshots = future.loc[opposite, "timestamp"]
+    reference_hit = reference_side[opposite] * outcomes > 0
+    challenger_hit = challenger_side[opposite] * outcomes > 0
+    uplift = pd.Series(challenger_hit.astype(int) - reference_hit.astype(int),
+                       index=snapshots.index).groupby(snapshots).mean()
+    return {
+        "count": int(opposite.sum()), "reference_correct": int(reference_hit.sum()),
+        "challenger_correct": int(challenger_hit.sum()), "snapshots": len(uplift),
+        "uplift_by_snapshot_pp": float(100 * uplift.mean()) if len(uplift) else None,
+    }
+
+
+def disagreement_forecasts(calibrate, signals, future, fallback):
+    split = calibrate.timestamp.min() + (calibrate.timestamp.max() - calibrate.timestamp.min()) / 2
+    early = calibrate.exit.lt(split)
+    late = calibrate.timestamp.ge(split)
+    if early.sum() < MIN_BAND_COUNT or late.sum() < MIN_BAND_COUNT:
+        return {}
+    calibrator = IsotonicRegression(out_of_bounds="clip").fit(signals[early], calibrate.loc[early, "r240"])
+    validation = calibrate[late]
+    fixed_anchor = calibrator.predict(signals[late])
+    anchor = fixed_anchor + recent_bias(
+        calibrate[early], calibrator.predict(signals[early]), validation, fixed_anchor, 8,
+    )
+
+    def features(frame, projection):
+        gap = frame.long_score - frame.short_score
+        incumbent = np.sign(gap.fillna(0))
+        momentum = frame.groupby("timestamp").chg_30m_pct.transform("median")
+        inputs = pd.DataFrame({
+            "incumbent_score_margin": gap.abs(),
+            "projected_margin": np.abs(projection),
+            "incumbent_market_alignment": incumbent * momentum,
+            "incumbent_momentum": incumbent * frame.chg_30m_pct,
+            "incumbent_rsi_change": incumbent * frame.rsi_delta,
+            "incumbent_ema_gap": incumbent * frame.ema_gap,
+            "volatility": frame.atr_pct,
+            "incumbent": incumbent,
+        }, index=frame.index)
+        return inputs, incumbent, incumbent * projection < 0
+
+    inputs, side, disagreement = features(validation, anchor)
+    if (disagreement.sum() < 120
+            or validation.loc[disagreement, "timestamp"].nunique() < MIN_DIRECTION_SNAPSHOTS):
+        return {}
+    target = side.loc[disagreement] * validation.loc[disagreement, "r240"]
+    timestamps = validation.loc[disagreement, "timestamp"]
+    weights = 1 / timestamps.groupby(timestamps).transform("size")
+    weights /= weights.mean()
+    future_inputs, future_side, _ = features(future, fallback)
+    differing = future_side.to_numpy() * fallback < 0
+    scorer = replacement_model(nonlinear=False)
+    scorer.fit(inputs[disagreement], target.clip(-10, 10), ridge__sample_weight=weights)
+    expectation = scorer.predict(future_inputs) * future_side.to_numpy()
+    forecasts = {"disagreement_return": np.where(differing, expectation, fallback)}
+    if target.gt(0).nunique() == 2:
+        classifier = make_pipeline(SimpleImputer(), StandardScaler(), LogisticRegression(max_iter=200))
+        classifier.fit(inputs[disagreement], target.gt(0), logisticregression__sample_weight=weights)
+        expectancy = (2 * classifier.predict_proba(future_inputs)[:, 1] - 1) * np.average(
+            target.abs(), weights=weights,
+        )
+        forecasts["disagreement_probability"] = np.where(differing, expectancy * future_side, fallback)
+    return forecasts
+
+
 def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(),
                      strength=False, robust=(), classify=False, score_context=False,
-                     market_context=False):
+                     market_context=False, regime_bias=False, tree_direction=False,
+                     observed_through=None, error_direction=False, price_path=False, trend_agreement=False,
+                     recent_training=False, probability_score=False, relative_context=False, consensus=False,
+                     disagreement_model=False):
     market_columns = ["chg_30m_pct", "ema_gap", "trend", "atr_pct"]
     market_features = []
-    if market_context:
+    if market_context or tree_direction or error_direction or price_path or probability_score or relative_context:
         context = data.groupby("timestamp")[market_columns].transform("median").add_prefix("market_")
         market_features = list(context.columns)
         data = data.join(context)
+    rank_columns = []
+    if relative_context:
+        selected = ["chg_30m_pct", "rsi_delta", "ema_gap", "atr_pct", "vol_z"]
+        ranks = data.groupby("timestamp")[selected].rank(pct=True).add_prefix("market_rank_")
+        rank_columns = list(ranks.columns)
+        data = data.join(ranks)
     calibration_start = selection_cutoff - BLOCK
     train = data[data.exit.lt(calibration_start)]
     calibrate = data[data.timestamp.ge(calibration_start) & data.exit.le(selection_cutoff)]
@@ -309,6 +518,36 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
         if bias_8h is None:
             bias_8h = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
         forecasts["strength_24h"] = bias_8h + recent_strength(calibrate, fitted_calibration, future, predicted)
+    if regime_bias:
+        bias_8h = forecasts.get("recent_bias_8h")
+        if bias_8h is None:
+            bias_8h = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
+        for hours in (24, 48):
+            forecasts[f"regime_bias_{hours}h"] = bias_8h + momentum_conditioned_bias(
+                calibrate, fitted_calibration, future, predicted, hours,
+            )
+    if trend_agreement:
+        bias_8h = forecasts.get("recent_bias_8h")
+        if bias_8h is None:
+            bias_8h = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
+        for weight in (0.25, 0.50):
+            label = f"trend_agreement_{int(weight * 100)}"
+            forecasts[label] = trend_consistent_scores(future, bias_8h, weight)
+    if recent_training:
+        recent = train[train.timestamp.ge(calibration_start - pd.Timedelta(days=7))]
+        if 0 < len(recent) < len(train):
+            recent_model = replacement_model(nonlinear=False)
+            recent_weights = weights.loc[recent.index]
+            recent_model.fit(recent[REPLACEMENT_FEATURES], recent.r240.clip(-10, 10),
+                             ridge__sample_weight=recent_weights / recent_weights.mean())
+            historical = recent_model.predict(calibrate[REPLACEMENT_FEATURES])
+            recent_calibration = IsotonicRegression(out_of_bounds="clip").fit(
+                historical, calibrate.r240, sample_weight=calibration_weights,
+            )
+            recent_move = recent_calibration.predict(recent_model.predict(future[REPLACEMENT_FEATURES]))
+            forecasts["recent_training_7d"] = recent_move + recent_bias(
+                calibrate, recent_calibration.predict(historical), future, recent_move, 8,
+            )
     for method in robust:
         forecasts[f"recent_bias_8h_{method}"] = predicted + recent_bias(
             calibrate, fitted_calibration, future, predicted, 8, method,
@@ -327,6 +566,47 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
         forecasts["direction_classifier_8h"] = classifier_move + recent_bias(
             calibrate, return_calibration.predict(calibration_prob), future, classifier_move, 8,
         )
+    if (tree_direction or probability_score) and train.r240.gt(0).nunique() == 2:
+        tree_features = [*REPLACEMENT_FEATURES, "long_score", "short_score", *market_features]
+        classifier = HistGradientBoostingClassifier(
+            max_iter=50, max_leaf_nodes=7, min_samples_leaf=120, l2_regularization=10,
+            early_stopping=False, random_state=0,
+        )
+        classifier.fit(train[tree_features], train.r240.gt(0), sample_weight=weights / weights.mean())
+        calibration_prob = classifier.predict_proba(calibrate[tree_features])[:, 1]
+        future_prob = classifier.predict_proba(future[tree_features])[:, 1]
+        return_calibration = IsotonicRegression(out_of_bounds="clip").fit(
+            calibration_prob, calibrate.r240, sample_weight=calibration_weights,
+        )
+        tree_move = return_calibration.predict(future_prob)
+        forecasts["direction_tree"] = tree_move
+        forecasts["direction_tree_8h"] = tree_move + recent_bias(
+            calibrate, return_calibration.predict(calibration_prob), future, tree_move, 8,
+        )
+        if probability_score:
+            forecasts["direction_tree_probability"] = balanced_direction_value(
+                calibration_prob, calibrate.r240, calibration_weights, future_prob,
+            )
+    if error_direction:
+        error_move = incumbent_error_forecast(train, calibrate, future, market_features, predicted)
+        if error_move is not None:
+            forecasts["incumbent_error_tree"] = error_move
+    if price_path:
+        price_move = incumbent_error_forecast(train, calibrate, future, market_features, predicted, True)
+        if price_move is not None:
+            forecasts["incumbent_error_price_path"] = price_move
+    if probability_score:
+        error_probability = incumbent_error_forecast(
+            train, calibrate, future, market_features, predicted, probability_score=True,
+        )
+        if error_probability is not None:
+            forecasts["incumbent_error_probability"] = error_probability
+    if relative_context:
+        relative_move = incumbent_error_forecast(
+            train, calibrate, future, market_features, predicted, rank_columns=rank_columns,
+        )
+        if relative_move is not None:
+            forecasts["incumbent_error_relative_context"] = relative_move
     context_models = {}
     if score_context:
         score_features = [*REPLACEMENT_FEATURES, "long_score", "short_score"]
@@ -346,9 +626,25 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
         forecasts[f"{name}_8h"] = contextual_move + recent_bias(
             calibrate, contextual_calibration.predict(historical), future, contextual_move, 8,
         )
+    if consensus:
+        candidates = {
+            name: forecasts[name] for name in ("recent_bias_8h", "regime_bias_48h", "direction_tree_8h",
+                                               "incumbent_error_price_path", "trend_agreement_25")
+            if name in forecasts
+        }
+        if candidates:
+            forecasts["adaptive_consensus"] = adaptive_consensus(future, candidates)
+    if disagreement_model:
+        fallback = forecasts.get("recent_bias_8h")
+        if fallback is None:
+            fallback = predicted + recent_bias(calibrate, fitted_calibration, future, predicted, 8)
+        forecasts.update(disagreement_forecasts(calibrate, signals, future, fallback))
+    watermark = data.timestamp.max() if observed_through is None else observed_through
     for name, moves in forecasts.items():
         summary = summarize_directions(future, moves)
-        blocks = parity_blocks(future, moves, selection_cutoff, data.timestamp.max())
+        if name == "adaptive_consensus" and "recent_bias_8h" in forecasts:
+            summary["disagreement_vs_8h"] = forecast_disagreement(future, forecasts["recent_bias_8h"], moves)
+        blocks = parity_blocks(future, moves, selection_cutoff, watermark)
         summary["parity_blocks"] = blocks
         summary["parity_status"] = "collecting" if len(blocks) < REQUIRED_BLOCKS else (
             "passed" if all(block["passed"] for block in blocks[-REQUIRED_BLOCKS:]) else "below_gate"
@@ -360,12 +656,98 @@ def direction_report(data, selection_cutoff=SELECTION_CUTOFF, comparison_hours=(
     return report
 
 
-def evaluate(exchange, cutoff):
-    data = load_data(cutoff, exchange, include_pending=True)
+def rolling_direction_research(data, models):
+    """Refit challengers before each new 3-day evaluation window."""
+    latest = data.timestamp.max()
+    starts = pd.date_range(SELECTION_CUTOFF, latest, freq=BLOCK)[-(REQUIRED_BLOCKS + 1):]
+    research = {name: [] for name in models}
+    latest_forecasts = {}
+    for start in starts:
+        end = start + BLOCK
+        report = direction_report(
+            data[data.timestamp.lt(end)], start, (8,),
+            regime_bias=any(name.startswith("regime_bias_") for name in models),
+            tree_direction=any(name.startswith("direction_tree") for name in models),
+            observed_through=latest,
+            price_path="incumbent_error_price_path" in models,
+            trend_agreement=any(name.startswith("trend_agreement_") for name in models),
+            probability_score=any(name.endswith("_probability") for name in models),
+            consensus="adaptive_consensus" in models,
+        )
+        for name, periods in research.items():
+            summary = report.get(name, {})
+            if summary.get("latest_scores"):
+                latest_forecasts[name] = summary
+            complete = latest >= end + QUOTE_LAG
+            finalized = summary.get("parity_blocks", [])
+            metrics = summary.get("direction_choice_comparison", {}).get("opposite_choices", {})
+            selection = metrics.get("replacement", {})
+            count = selection.get("selected", 0)
+            periods.append({
+                "start_kst": str(start), "end_kst_exclusive": str(end), "complete": bool(complete),
+                "opposite_choices": count,
+                "direction_snapshots": selection.get("snapshots", 0),
+                "direction_accuracy": selection.get("accuracy_by_snapshot"),
+                "direction_accuracy_by_row": selection["correct"] / count if count else None,
+                "baseline_direction_accuracy": metrics.get("current", {}).get("accuracy_by_snapshot"),
+                "checks": finalized[0] if complete and finalized else None,
+                "disagreement_vs_8h": summary.get("disagreement_vs_8h"),
+            })
+    qualifying = [
+        name for name, periods in research.items()
+        if len(completed := [p for p in periods if p["complete"]]) >= REQUIRED_BLOCKS
+        and all(p["checks"] and p["checks"]["passed"] for p in completed[-REQUIRED_BLOCKS:])
+    ]
+    complete_blocks = sum(latest >= start + BLOCK + QUOTE_LAG for start in starts)
+    status = "passed" if qualifying else ("collecting" if complete_blocks < REQUIRED_BLOCKS else "below_target")
+    return {"status": status, "qualifying_models": qualifying, "candidates": research}, latest_forecasts
+
+
+def prospective_research(journal, models, observed_through):
+    candidates = {}
+    qualifying = []
+    starts = pd.date_range(SELECTION_CUTOFF, observed_through, freq=BLOCK)[-(REQUIRED_BLOCKS + 1):]
+    complete_starts = [start for start in starts if observed_through >= start + BLOCK + QUOTE_LAG]
+    for model in models:
+        forecasts = journal[journal.model.eq(model)]
+        if len(starts) and not forecasts.empty:
+            forecasts = forecasts[forecasts.timestamp.ge(starts[0])]
+        assessments = [] if forecasts.empty or not len(starts) else parity_blocks(
+            forecasts, forecasts.signed_move.to_numpy(), starts[0], observed_through,
+        )
+        by_start = {period["start_kst"]: period for period in assessments}
+        completed = [by_start.get(str(start)) for start in complete_starts[-REQUIRED_BLOCKS:]]
+        if len(completed) == REQUIRED_BLOCKS and all(period and period["passed"] for period in completed):
+            qualifying.append(model)
+        candidates[model] = {
+            "forecast_count": len(forecasts), "settled_count": int(forecasts.exit.notna().sum()),
+            "checks": assessments,
+        }
+        if not forecasts.empty:
+            candidates[model]["direction_choices"] = summarize_directions(
+                forecasts, forecasts.signed_move.to_numpy(),
+            )["direction_choice_comparison"]["opposite_choices"]
+    status = "passed" if qualifying else ("collecting" if len(complete_starts) < REQUIRED_BLOCKS else "below_target")
+    return {"status": status, "qualifying_models": qualifying, "candidates": candidates}
+
+
+def evaluate(exchange, cutoff, journal_path, source_revision):
+    models = DIRECTION_RESEARCH_MODELS[exchange]
+    data, quotes = load_data(cutoff, exchange, include_pending=True, return_quote_stream=True,
+                             include_past_returns="incumbent_error_price_path" in models)
     shared = direction_report(data, comparison_hours=DIRECTION_BIAS_COMPARISON_HOURS)
+    research, latest_forecasts = rolling_direction_research(data, models)
+    latest = data.timestamp.max()
+    prior_blocks = max(0, (latest - SELECTION_CUTOFF) // BLOCK - REQUIRED_BLOCKS)
+    review_from = SELECTION_CUTOFF + prior_blocks * BLOCK
+    frozen = record_and_settle(journal_path, exchange, data, quotes, latest_forecasts, cutoff,
+                              lambda: pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None),
+                              source_revision, review_from)
+    prospective = prospective_research(frozen, models, latest)
     if exchange not in MODELS:
         return {"status": shared["status"], "candidate": "shared_direction_scale",
-                "paired_rows": shared.get("paired_rows", 0), "shared_direction": shared}
+                "paired_rows": shared.get("paired_rows", 0), "shared_direction": shared,
+                "direction_research": research, "prospective_direction_research": prospective}
     train = data.loc[data.exit.le(SELECTION_CUTOFF)]
     future = data.loc[data.timestamp.gt(SELECTION_CUTOFF)].copy()
     if train.empty:
@@ -387,6 +769,8 @@ def evaluate(exchange, cutoff):
         "status": "collecting", "candidate": MODELS[exchange], "training_rows": len(train),
         "latest_snapshot_kst": str(data.timestamp.max()), "future_rows": len(future), "blocks": [],
         "shared_direction": shared,
+        "direction_research": research,
+        "prospective_direction_research": prospective,
     }
     if future.empty:
         return report
@@ -420,16 +804,48 @@ def evaluate(exchange, cutoff):
 def write_report(path):
     cutoff = pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
     exchanges = {}
+    revision = hashlib.sha256()
+    for filename in ("binance_score_walkforward.py", "monitor_score_replacements.py", "score_prediction_journal.py"):
+        revision.update((Path(__file__).parent / filename).read_bytes())
+    source_revision = revision.hexdigest()
+    journal_path = path.with_suffix(".sqlite")
     for exchange in EXCHANGES:
         try:
-            exchanges[exchange] = evaluate(exchange, cutoff)
-        except (OSError, ValueError, KeyError) as exc:
+            exchanges[exchange] = evaluate(exchange, cutoff, journal_path, source_revision)
+        except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
             exchanges[exchange] = {"status": "error", "error": str(exc)}
+    research_status = {name: stats.get("prospective_direction_research", {}).get("status", "unavailable")
+                       for name, stats in exchanges.items()}
+    first_pass = None
+    try:
+        previous_report = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        previous_report = {}
+    if (isinstance(previous_report, dict)
+            and previous_report.get("direction_accuracy_target") == DIRECTION_ACCURACY_TARGET
+            and previous_report.get("prospective_journal") == journal_path.name):
+        first_pass = previous_report.get("direction_goal_first_pass")
+    reached = all(status == "passed" for status in research_status.values())
+    if reached and first_pass is None:
+        evidence = {}
+        for name, stats in exchanges.items():
+            result = stats["prospective_direction_research"]
+            evidence[name] = {
+                model: result["candidates"][model]["checks"][-REQUIRED_BLOCKS:]
+                for model in result["qualifying_models"]
+            }
+        first_pass = {"verified_at_kst": str(cutoff), "candidates": evidence}
     report = {
         "evaluated_at_kst": str(cutoff), "selection_cutoff_kst": str(SELECTION_CUTOFF),
         "required_complete_blocks": REQUIRED_BLOCKS, "min_rows_per_score_band": MIN_BAND_COUNT,
         "max_parity_gap_pp": MAX_PARITY_GAP_PP, "min_parity_bands": MIN_PARITY_BANDS,
         "min_direction_disagreements": MIN_DIRECTION_DISAGREEMENTS,
+        "min_direction_snapshots": MIN_DIRECTION_SNAPSHOTS,
+        "direction_accuracy_target": DIRECTION_ACCURACY_TARGET,
+        "direction_research_status": research_status,
+        "direction_goal_reached": reached,
+        "direction_goal_first_pass": first_pass,
+        "prospective_journal": journal_path.name,
         "exchanges": exchanges,
     }
     path.parent.mkdir(parents=True, exist_ok=True)

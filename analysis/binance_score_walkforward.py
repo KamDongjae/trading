@@ -14,10 +14,13 @@ from sklearn.preprocessing import StandardScaler
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = "long_score short_score atr_pct vol_z cvd_1h rsi rsi_delta bb_percent ls_ratio oi_change_pct funding chg_30m_pct ema_gap trend".split()
 REPLACEMENT_FEATURES = [name for name in FEATURES if name not in ("long_score", "short_score")]
+PAST_RETURN_HOURS = (1, 4, 24)
+PAST_RETURN_FEATURES = [f"past_{hours}h" for hours in PAST_RETURN_HOURS]
 COSTS = (0.30, 0.45, 0.50)
 
 
-def load_data(as_of, exchange="binance", include_pending=False):
+def load_data(as_of, exchange="binance", include_pending=False, include_past_returns=False,
+              return_quote_stream=False):
     columns = set(FEATURES) - {"ema_gap", "trend"}
     columns.update("timestamp ticker interval ema20 ema60 verdict exp4".split())
     pattern, price_column = {
@@ -51,6 +54,14 @@ def load_data(as_of, exchange="binance", include_pending=False):
         selected &= market.timestamp.le(market.timestamp.max() - pd.Timedelta(hours=4, minutes=7))
     data = market[selected].copy()
     quotes = market[["timestamp", "ticker", "quote_price"]].rename(columns={"timestamp": "quote_time"})
+    if include_past_returns:
+        for hours, feature in zip(PAST_RETURN_HOURS, PAST_RETURN_FEATURES, strict=True):
+            target = data[["timestamp", "ticker"]].assign(
+                target=data.timestamp - pd.Timedelta(hours=hours)
+            )
+            past = pd.merge_asof(target, quotes, left_on="target", right_on="quote_time",
+                                 by="ticker", direction="backward", tolerance=pd.Timedelta(minutes=20))
+            data[feature] = 100 * (data.quote_price.to_numpy() / past.quote_price.to_numpy() - 1)
     for minutes in (30, 60, 90, 120, 150, 180, 210, 240):
         target = data[["timestamp", "ticker"]].assign(
             target=data.timestamp + pd.Timedelta(minutes=minutes)
@@ -78,7 +89,8 @@ def load_data(as_of, exchange="binance", include_pending=False):
         krw.timestamp = pd.to_datetime(krw.timestamp)
         krw = krw.drop_duplicates(["timestamp", "ticker"], keep="last")
         data = data.drop(columns="exp4_krw").merge(krw, on=["timestamp", "ticker"], how="left")
-    return data.replace([np.inf, -np.inf], np.nan)
+    data = data.replace([np.inf, -np.inf], np.nan)
+    return (data, quotes) if return_quote_stream else data
 
 
 def compare(label, data, scores, side):

@@ -30,6 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=pd.Timestamp, default=pd.Timestamp("2026-11-27"))
     parser.add_argument("--as-of", type=pd.Timestamp, required=True)
+    parser.add_argument("--exchange", choices=EXCHANGES)
     parser.add_argument("--output", type=Path, default=ROOT / "results/score_direction_bias_walkforward.json")
     parser.add_argument("--strength", action="store_true", help="Compare slope adjustment against the 8-hour baseline")
     parser.add_argument("--robust", action="store_true", help="Compare median and time-weighted 8-hour correction")
@@ -37,32 +38,65 @@ def main():
     parser.add_argument("--classifier", action="store_true", help="Also compare a classifier trained on return direction")
     parser.add_argument("--score-context", action="store_true", help="Also learn from the current long and short scores")
     parser.add_argument("--market-context", action="store_true", help="Also learn from market-wide indicator medians")
+    parser.add_argument("--regime-bias", action="store_true", help="Compare bias estimated from similar market momentum")
+    parser.add_argument("--tree-direction", action="store_true", help="Compare a nonlinear direction forecast")
+    parser.add_argument("--error-direction", action="store_true", help="Learn where the existing direction is wrong")
+    parser.add_argument("--price-path", action="store_true", help="Also use trailing 1, 4 and 24-hour price returns")
+    parser.add_argument("--trend-agreement", action="store_true", help="Compare soft weighting in market-aligned incumbent cases")
+    parser.add_argument("--recent-training", action="store_true", help="Compare a model fitted to the latest seven training days")
+    parser.add_argument("--probability-score", action="store_true", help="Compare scores based on directional probabilities")
+    parser.add_argument("--relative-context", action="store_true", help="Also test percentile features within a market snapshot")
+    parser.add_argument("--consensus", action="store_true", help="Test an ensemble weighted by already realized direction accuracy")
+    parser.add_argument("--disagreement-model", action="store_true", help="Fit on earlier conflicting direction choices")
     args = parser.parse_args()
     windows = (8, 48)
     reports = {}
-    for exchange in EXCHANGES:
-        data = load_data(args.as_of, exchange, include_pending=True)
+    for exchange in (args.exchange,) if args.exchange else EXCHANGES:
+        price_path = args.price_path or (args.consensus and exchange != "binance")
+        data = load_data(args.as_of, exchange, include_pending=True, include_past_returns=price_path)
         watermark = data.timestamp.max()
         periods = []
         for start in pd.date_range(args.start, watermark - BLOCK - QUOTE_LAG, freq=BLOCK):
             end = start + BLOCK
             sample = data[data.timestamp.lt(end)]
-            if args.decisions or args.classifier or args.score_context or args.market_context:
+            if any((args.decisions, args.classifier, args.score_context, args.market_context,
+                    args.regime_bias, args.tree_direction, args.error_direction, args.price_path,
+                    args.trend_agreement, args.recent_training, args.probability_score,
+                    args.relative_context, args.consensus, args.disagreement_model)):
                 summary = direction_report(sample, start, (8,), classify=args.classifier,
-                                           score_context=args.score_context, market_context=args.market_context)
+                                           score_context=args.score_context, market_context=args.market_context,
+                                           regime_bias=args.regime_bias or (args.consensus and exchange != "binance"),
+                                           tree_direction=args.tree_direction or (args.consensus and exchange == "bithumb"),
+                                           error_direction=args.error_direction or args.price_path,
+                                           price_path=price_path,
+                                           trend_agreement=args.trend_agreement or (args.consensus and exchange == "binance"),
+                                           recent_training=args.recent_training,
+                                           probability_score=args.probability_score,
+                                           relative_context=args.relative_context, consensus=args.consensus,
+                                           disagreement_model=args.disagreement_model)
                 adaptive = summary.get("recent_bias_8h")
                 if adaptive is None:
                     continue
                 decisions = adaptive["direction_choice_comparison"]
                 outcomes = {"recent_bias_8h": decisions}
                 for name in ("direction_classifier", "direction_classifier_8h",
-                             "score_context", "score_context_8h", "market_context", "market_context_8h"):
+                             "score_context", "score_context_8h", "market_context", "market_context_8h",
+                             "regime_bias_24h", "regime_bias_48h", "direction_tree", "direction_tree_8h",
+                             "incumbent_error_tree", "incumbent_error_price_path",
+                             "trend_agreement_25", "trend_agreement_50", "recent_training_7d",
+                             "direction_tree_probability", "incumbent_error_probability",
+                             "incumbent_error_relative_context", "adaptive_consensus",
+                             "disagreement_return", "disagreement_probability"):
                     if name in summary:
                         outcomes[name] = summary[name]["direction_choice_comparison"]
                 parity = {name: summarize_pairs(adaptive, summary[name])
                           for name in outcomes if name != "recent_bias_8h"}
                 periods.append({"start_kst": str(start), "end_kst_exclusive": str(end),
-                                "decisions": outcomes, "parity_vs_8h": parity})
+                                "decisions": outcomes, "parity_vs_8h": parity,
+                                "disagreement_vs_8h": {
+                                    name: summary[name]["disagreement_vs_8h"] for name in outcomes
+                                    if "disagreement_vs_8h" in summary[name]
+                                }})
                 print(exchange, str(start.date()), {
                     label: result["opposite_choices"] for label, result in outcomes.items()
                 }, flush=True)
