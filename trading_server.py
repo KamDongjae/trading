@@ -3955,7 +3955,7 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
                 prob_model.predict(results, **prediction_args)
             else:
                 prob_model.predict(results, profile=prof, **prediction_args)
-            # [2026-11-26 수동, 사용자 요청] 바이낸스 탭 롱은 원화 모델(IC 0.22, V3는 0.06)의 p_up·exp4로 판정 — 숏은 V3 그대로
+            # 원화 모델을 명시적으로 선택한 경우에만 별도 롱 예측을 계산한다.
             if exchange == 'binance' and BINANCE_LONG_MODEL == 'krw' and prof != 'krw':
                 _tmp = [{'ticker': r.get('ticker'), '_pmf': r.get('_pmf')} for r in results if r.get('_pmf')]
                 if _tmp:
@@ -3963,6 +3963,9 @@ def apply_prob_filter(results, exchange='bithumb', diagnostics=None, v3_strategy
                     _km = {d['ticker']: (d.get('p_up'), d.get('exp4'), d.get('prediction_model')) for d in _tmp}
                     for r in results:
                         r['p_up_krw'], r['exp4_krw'], r['long_prediction_model'] = _km.get(r.get('ticker'), (None, None, None))
+            elif exchange == 'binance':
+                for r in results:
+                    r['long_prediction_model'] = r.get('prediction_model')
     except Exception as e:
         print(f"상승확률 계산 실패: {e}")
     # 시장 평균(전 종목 단순평균) 4h/24h 등락 — prob_model 학습 피처(mkt_r24)와 같은 정의
@@ -4884,7 +4887,7 @@ BINANCE_V3_LONG = True  # [2026-11-26 19시 수동, 사용자 요청] 다시 켬
 # [2026-11-26 19시 수동, 사용자 요청] 바이낸스 탭 롱 판정에 쓸 모델: 'krw' = 원화 모델(업비트 42종목 2년 학습, holdout IC p_up 0.136·exp4 0.219)
 #   'v3' = 바이낸스 V3 모델(IC 0.057/0.056 — exp4가 0 근처로 쪼그라들어 오늘 00~19시 exp4>0.2가 0.02%뿐). 숏은 항상 V3.
 #   주의: 원화 모델 바이낸스 롱은 백테스트 안 함. 되돌리기: 'v3' 또는 backups\20261126\trading_server.py_1958
-BINANCE_LONG_MODEL = os.getenv('BINANCE_LONG_MODEL', 'krw').lower()
+BINANCE_LONG_MODEL = os.getenv('BINANCE_LONG_MODEL', 'v3').lower()
 if BINANCE_LONG_MODEL not in ('krw', 'v3'):
     raise ValueError('BINANCE_LONG_MODEL must be krw or v3')
 BINANCE_V3_STABLES = {"USDT", "USDC", "FDUSD", "TUSD", "BUSD", "USD1", "USDP", "DAI", "USDE", "RLUSD", "PYUSD", "XUSD", "EUR", "BFUSD"}
