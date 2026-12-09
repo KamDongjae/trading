@@ -14,6 +14,7 @@ import json
 import time
 import argparse
 from datetime import datetime
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -43,7 +44,11 @@ def main():
     ap.add_argument('--atr-max', type=float)
     ap.add_argument('--server-baseline-cut', type=float)
     ap.add_argument('--entry-rule', default='True')
+    ap.add_argument('--test-end', type=date.fromisoformat,
+                    help='Exclusive KST date boundary for a historical validation run')
     a = ap.parse_args()
+    if a.test_end and not a.result_json:
+        ap.error('--test-end requires --result-json')
     t0 = time.time()
     with open(os.path.join(b2.BIN_DIR, '_symbols.json'), encoding='utf-8') as f:
         sym = json.load(f)
@@ -56,8 +61,16 @@ def main():
         sub = b3.fetch_subtypes()
     meme_set = {c for c, v in sub.items() if any('meme' in str(x).lower() for x in v)}
     bf = b2.load_dir(b2.BIN_DIR, 'binance_*_1h.csv')
+    if a.test_end:
+        boundary = pd.Timestamp(a.test_end)
+        bf = {ticker: frame[frame.index < boundary] for ticker, frame in bf.items()}
+        bf = {ticker: frame for ticker, frame in bf.items() if not frame.empty}
+        if not bf:
+            ap.error('No historical candles before --test-end')
     end = max(d.index[-1] for d in bf.values())
     test_start = (end.normalize() - pd.DateOffset(months=a.months)).replace(day=1)
+    if a.test_end:
+        test_start = boundary - pd.DateOffset(months=a.months)
     split = test_start + pd.DateOffset(months=a.months // 2)
     log(f"바이낸스 {len(bf)}종목 · 시험 {test_start:%Y-%m-%d}~{end:%Y-%m-%d}")
     M = b4.daily_metrics(bf)
@@ -76,6 +89,8 @@ def main():
         write_json(window_path, window)
     uni = b8.band_universe(M, onboard, meme_set, *b14.FULL)
     P = P[b3.membership_mask(P['ts'], P['ticker'].values, uni)]
+    if a.test_end and P.empty:
+        ap.error('No predictions in the historical validation window')
     orig = b3.EXP4_MAX
     runs = []
     for c in a.cuts:
@@ -109,6 +124,7 @@ def main():
             'date': a.result_json.stem, 'engine': 'binance_backtest16',
             'data_start': test_start.isoformat(), 'data_end': end.isoformat(),
             'prediction_end': P['ts'].max().isoformat() if not P.empty else None,
+            'prediction_start': P['ts'].min().isoformat() if not P.empty else None,
             'server_profile': {'min_listing_days': a.min_listing_days, 'atr_max': a.atr_max,
                                'baseline_cut': a.server_baseline_cut},
             'entry_rule': a.entry_rule,

@@ -76,6 +76,22 @@ CODE_MAP = (
     "사용자가 직접 정한 값(예: 레버리지 5배)을 바꾸는 안은 근거 수치와 되돌리는 법을 반드시 적으세요."
 )
 STRATEGY_FILE = "strategies/binance_v3_short.json"
+RETURN_REVIEW_FOCUS = (
+    "이번 검토의 우선순위는 수익률 개선입니다. 진입 기준·점수·필터 후보를 활성 전략과 같은 "
+    "데이터와 비용 조건에서 비교하고, 순손익·거래당 수익률·거래 수·낙폭이 어떻게 달라지는지 확인하세요. "
+    "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
+    "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
+)
+
+
+def is_manual_cleanup_plan(plan):
+    normalized = "".join(str(plan).casefold().split())
+    return any(marker in normalized for marker in (
+        "hold_cap", "close_tracked", "_auto_close_check", "_auto_pos_matches",
+        "12시간", "보유시간상한", "포지션매칭", "자동정리",
+    ))
+
+
 PUBLISH_REF = "refs/heads/main"
 SUMMARY_DIR = "reports/simulation_review"
 SUMMARY_DAYS = 30
@@ -338,6 +354,8 @@ def publish_files(root, files, message, expected=None):
 
 
 def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER):
+    if is_manual_cleanup_plan(plan):
+        raise ValueError("Position cleanup is handled manually")
     if target not in CODE_TARGETS:
         raise ValueError("Code target is outside the approved file list")
     path = root / target
@@ -513,7 +531,7 @@ def review(root, result, strategy_path, pending_path):
         loss_evidence, breaches = collect_auto_entry_losses(root, datetime.now(KST), prior_breaches)
         write_json(breach_path, breaches)
         proposal = ask(author,
-                       note + "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
+                       note + RETURN_REVIEW_FOCUS + "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
                        "metrics의 pnl, h1, h2, worst는 달러 손익(총합, 전반기, 후반기, 최악월), "
                        "n은 거래 수, roi와 liqp는 각각 건당 수익률과 청산율(%)입니다. "
@@ -551,13 +569,14 @@ def review(root, result, strategy_path, pending_path):
     previous_change_path = discussion / "code_change.json"
     if previous_change_path.exists():
         previous_change = read_json(previous_change_path)
-        if previous_change.get("run_id") != run_id and previous_change.get("status") == "rejected":
+        if (previous_change.get("run_id") != run_id and previous_change.get("status") == "rejected"
+                and not is_manual_cleanup_plan(previous_change.get("plan"))):
             previous_code_change = {key: previous_change.get(key) for key in ("run_id", "file", "plan", "error")}
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
             or "loss_review" not in reply or not reply.get("includes_account_losses")):
         reply = ask(critic,
-                    note + "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
+                    note + RETURN_REVIEW_FOCUS + "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
                     "승인할 cut을 실험 후보에서 하나 고르세요. 변경을 승인하지 않으면 "
                     "첫 후보의 cut을 반환하세요. 새 entry_rule은 rule_trial의 eligible이 true(손실 대책 자동 기준 "
@@ -587,7 +606,7 @@ def review(root, result, strategy_path, pending_path):
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
     final = ask(author,
-                note + "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
+                note + RETURN_REVIEW_FOCUS + "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
                 "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
                 "그 외에는 현재 entry_rule을 반환하세요. "

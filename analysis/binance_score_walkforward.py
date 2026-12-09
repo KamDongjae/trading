@@ -93,7 +93,12 @@ def load_data(as_of, exchange="binance", include_pending=False, include_past_ret
         krw = krw.drop_duplicates(["timestamp", "ticker"], keep="last")
         data = data.drop(columns="exp4_krw").merge(krw, on=["timestamp", "ticker"], how="left")
     data = data.replace([np.inf, -np.inf], np.nan)
-    return (data, quotes) if return_quote_stream else data
+    if return_quote_stream:
+        return data, quotes.assign(
+            verdict=market.verdict, logged_entry_signal=market.logged_entry_signal,
+            market_regime=market.market_regime,
+        )
+    return data
 
 
 def compare(label, data, scores, side):

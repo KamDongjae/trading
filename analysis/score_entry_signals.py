@@ -6,7 +6,7 @@ import pandas as pd
 
 from binance_score_walkforward import ROOT
 from replay_collector_auto_entry import EXCHANGES, FEE, SLIP, read_market
-from score_entry_context import five_regimes, new_entry_signals
+from score_entry_context import entry_returns, five_regimes, new_entry_signals
 
 
 BLOCK = pd.Timedelta(days=3)
@@ -32,10 +32,7 @@ def replay_entries(market, as_of):
                            tolerance=QUOTE_TOLERANCE)
     side = mature.verdict.map({"LONG": 1, "SHORT": -1})
     mature["strength"] = mature.long_score.where(side.eq(1), mature.short_score)
-    entry = mature.fill_price * (1 + side * SLIP)
-    exit_price = mature.exit_price * (1 - side * SLIP)
-    mature["gross_pct"] = 100 * side * (mature.exit_price / mature.fill_price - 1)
-    mature["net_pct"] = 100 * (side * (exit_price / entry - 1) - FEE * (1 + exit_price / entry))
+    mature["gross_pct"], mature["net_pct"] = entry_returns(mature.verdict, mature.fill_price, mature.exit_price)
     return events, mature.sort_values("timestamp")
 
 
@@ -47,6 +44,15 @@ def statistics(rows):
         "net_win_pct": float(100 * wins.gt(0).mean()) if len(wins) else None,
         "mean_net_pct": float(wins.mean()) if len(wins) else None,
     }
+
+
+def signal_score_bands(rows):
+    known = rows.dropna(subset=["strength"])
+    bands = known.strength.clip(0, 99.999).floordiv(10).mul(10).astype(int)
+    table = {}
+    for (side, band), group in known.groupby([known.verdict, bands]):
+        table.setdefault(side, {})[str(band)] = statistics(group)
+    return table
 
 
 def train_cut(rows):
@@ -70,6 +76,7 @@ def validate(events, start, as_of):
         training = events[events.exit_time.lt(left)]
         fixed = train_cut(training)
         cuts = {name: train_cut(group) for name, group in training.groupby("market_regime")}
+        applied = {name: cuts[name] for name in sample.market_regime.unique() if cuts.get(name) is not None}
         if fixed is None:
             fixed_rows = sample
             dynamic_rows = sample
@@ -80,6 +87,11 @@ def validate(events, start, as_of):
         blocks.append({
             "start_kst": str(left), "baseline": statistics(sample), "fixed": statistics(fixed_rows),
             "regime_specific": statistics(dynamic_rows), "fixed_cut": fixed, "regime_cuts": cuts,
+            "applied_regime_cuts": applied,
+            "selection_changes": len(fixed_rows.index.symmetric_difference(dynamic_rows.index)),
+            "status": "insufficient_training" if fixed is None else (
+                "tested" if applied else "fixed_fallback_only"
+            ),
             "baseline_by_regime": {name: statistics(group) for name, group in sample.groupby("market_regime")},
             "dynamic_by_regime": {name: statistics(group) for name, group in dynamic_rows.groupby("market_regime")},
         })
@@ -100,9 +112,14 @@ def main():
         original = signals[signals.timestamp.ge(args.start)]
         baseline = mature[mature.timestamp.ge(args.start)]
         report[exchange] = {
+            "start_kst": str(args.start), "as_of_kst": str(args.as_of),
+            "fill_assumption": "next exchange quote within 15 minutes; exit 4 hours after that quote",
+            "fee_per_side": FEE, "slippage_per_side": SLIP,
             "baseline": statistics(baseline), "logged_signals": len(original),
             "no_fill_quote": int(original.fill_time.isna().sum()),
             "baseline_by_side": {side: statistics(group) for side, group in baseline.groupby("verdict")},
+            "baseline_by_regime": {name: statistics(group) for name, group in baseline.groupby("market_regime")},
+            "baseline_by_score_band": signal_score_bands(baseline),
             "walkforward": validate(mature, args.start, args.as_of),
         }
         print(exchange, report[exchange]["baseline"], flush=True)

@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from train_binance_collector_weights import ROOT, fit, make_features
+from score_entry_context import FEE, SLIP, new_entry_signals
 
 sys.path.insert(0, str(ROOT))
 from sizing_rule import run as size_order
@@ -23,7 +24,6 @@ FIELDS = set(("timestamp ticker interval price price_usd price_krw chg_30m_pct c
               "vol_z rsi rsi_delta bb_percent ls_ratio atr_pct oi_change_pct funding "
               "ema20 ema60 regime max_lev liq_risk verdict exp4 listing_days long_net4 short_net4 "
               "recent_pct extension_pct vol_24h_m").split())
-FEE, SLIP = .0004, .007
 MAINTENANCE = .005
 
 
@@ -74,12 +74,7 @@ def train_and_predict(market, start, end, exchange):
         frame["trend"] = 100 * (frame.ema20 / frame.ema60 - 1)
     x_train = make_features(train_rows.replace([np.inf, -np.inf], np.nan))
     x_test = make_features(subset.replace([np.inf, -np.inf], np.nan))
-    active = subset.verdict.isin(["LONG", "SHORT"])
-    previous = subset.verdict.fillna("").groupby(subset.ticker).shift()
-    seen = subset.loc[active].groupby(["ticker", "verdict"]).timestamp.diff().reindex(subset.index)
-    is_new = active & previous.ne(subset.verdict) & (
-        seen.isna() | seen.ge(pd.Timedelta(hours=6))
-    )
+    is_new = new_entry_signals(subset)
     events = subset[is_new & subset.timestamp.ge(start)].copy()
     events["prediction"] = np.nan
     events["short_market_percentile"] = np.nan

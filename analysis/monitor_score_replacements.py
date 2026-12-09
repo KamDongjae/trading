@@ -19,7 +19,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 
 from binance_score_walkforward import PAST_RETURN_FEATURES, REPLACEMENT_FEATURES, ROOT, load_data, replacement_model
-from score_prediction_journal import record_and_settle
+from score_prediction_journal import prospective_entry_statistics, record_and_settle
 
 
 SELECTION_CUTOFF = pd.Timestamp("2026-12-09 14:55")
@@ -943,10 +943,12 @@ def evaluate(exchange, cutoff, journal_path, source_revision):
                               lambda: pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None),
                               source_revision, review_from)
     prospective = prospective_research(frozen, models, latest)
+    entries = prospective_entry_statistics(journal_path, exchange)
     if exchange not in MODELS:
         return {"status": shared["status"], "candidate": "shared_direction_scale",
                 "paired_rows": shared.get("paired_rows", 0), "shared_direction": shared,
-                "direction_research": research, "prospective_direction_research": prospective}
+                "direction_research": research, "prospective_direction_research": prospective,
+                "prospective_logged_entries": entries}
     train = data.loc[data.exit.le(SELECTION_CUTOFF)]
     future = data.loc[data.timestamp.gt(SELECTION_CUTOFF)].copy()
     if train.empty:
@@ -970,6 +972,7 @@ def evaluate(exchange, cutoff, journal_path, source_revision):
         "shared_direction": shared,
         "direction_research": research,
         "prospective_direction_research": prospective,
+        "prospective_logged_entries": entries,
     }
     if future.empty:
         return report
@@ -1004,7 +1007,8 @@ def write_report(path):
     cutoff = pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None)
     exchanges = {}
     revision = hashlib.sha256()
-    for filename in ("binance_score_walkforward.py", "monitor_score_replacements.py", "score_prediction_journal.py"):
+    for filename in ("binance_score_walkforward.py", "monitor_score_replacements.py",
+                     "score_prediction_journal.py", "score_entry_context.py"):
         revision.update((Path(__file__).parent / filename).read_bytes())
     source_revision = revision.hexdigest()
     journal_path = path.with_suffix(".sqlite")
@@ -1044,6 +1048,12 @@ def write_report(path):
         "direction_research_status": research_status,
         "direction_goal_reached": reached,
         "direction_goal_first_pass": first_pass,
+        "direction_goal_scope": "legacy_opposite_direction_accuracy",
+        "entry_goal": {
+            "target_net_win_rate_4h": 0.55,
+            "status": "prospective_entry_policy_unvalidated",
+            "historical_entry_replay": "score_entry_signals_walkforward.json",
+        },
         "prospective_journal": journal_path.name,
         "exchanges": exchanges,
     }

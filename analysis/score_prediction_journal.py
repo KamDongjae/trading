@@ -3,6 +3,7 @@ from contextlib import closing
 import sqlite3
 
 import pandas as pd
+from score_entry_context import entry_returns
 
 
 SCHEMA = """
@@ -29,6 +30,60 @@ CREATE TABLE IF NOT EXISTS forecasts (
 HORIZON = pd.Timedelta(hours=4)
 MATCH_TOLERANCE = pd.Timedelta(minutes=7)
 ENTRY_COLUMNS = {"logged_verdict": "TEXT", "logged_entry_signal": "INTEGER", "market_regime": "TEXT"}
+ENTRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS entry_signals (
+    exchange TEXT NOT NULL, signal_at TEXT NOT NULL, ticker TEXT NOT NULL,
+    published_at TEXT NOT NULL, verdict TEXT NOT NULL, market_regime TEXT NOT NULL,
+    fill_time TEXT, fill_price REAL, exit_time TEXT, exit_price REAL,
+    PRIMARY KEY (exchange, signal_at, ticker)
+)
+"""
+ENTRY_TOLERANCE = pd.Timedelta(minutes=15)
+
+
+def record_entry_signals(connection, exchange, tape, observed_at, published_at, review_from):
+    connection.execute(ENTRY_SCHEMA)
+    signals = tape[tape.logged_entry_signal & tape.quote_time.gt(published_at - HORIZON + MATCH_TOLERANCE)
+                   & tape.quote_time.le(observed_at)]
+    connection.executemany(
+        "INSERT INTO entry_signals (exchange, signal_at, ticker, published_at, verdict, market_regime)"
+        " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        ((exchange, str(row.quote_time), row.ticker, str(published_at), row.verdict, row.market_regime)
+         for row in signals.itertuples(index=False)),
+    )
+    pending = pd.read_sql_query(
+        "SELECT signal_at, ticker, fill_time FROM entry_signals WHERE exchange = ? AND exit_time IS NULL"
+        " AND signal_at >= ?", connection, params=(exchange, str(review_from)),
+        parse_dates=["signal_at", "fill_time"],
+    )
+    quotes = tape.loc[tape.quote_time.le(observed_at), ["quote_time", "ticker", "quote_price"]].sort_values("quote_time")
+    unfilled = pending[pending.fill_time.isna() & pending.signal_at.le(observed_at - ENTRY_TOLERANCE)]
+    if not unfilled.empty:
+        fills = pd.merge_asof(
+            unfilled.sort_values("signal_at"), quotes, left_on="signal_at", right_on="quote_time",
+            by="ticker", direction="forward", allow_exact_matches=False, tolerance=ENTRY_TOLERANCE,
+        ).dropna(subset=["quote_time"])
+        connection.executemany(
+            "UPDATE entry_signals SET fill_time = ?, fill_price = ?"
+            " WHERE exchange = ? AND signal_at = ? AND ticker = ? AND fill_time IS NULL",
+            ((str(row.quote_time), float(row.quote_price), exchange, str(row.signal_at), row.ticker)
+             for row in fills.itertuples(index=False)),
+        )
+        pending = pending.merge(fills[["signal_at", "ticker", "quote_time"]], on=["signal_at", "ticker"], how="left")
+        pending["fill_time"] = pending.fill_time.fillna(pending.quote_time)
+    pending["target"] = pending.fill_time + HORIZON
+    mature = pending[pending.target.le(observed_at - MATCH_TOLERANCE)]
+    if not mature.empty:
+        exits = pd.merge_asof(
+            mature.sort_values("target"), quotes, left_on="target", right_on="quote_time",
+            by="ticker", direction="nearest", tolerance=MATCH_TOLERANCE,
+        ).dropna(subset=["quote_time"])
+        connection.executemany(
+            "UPDATE entry_signals SET exit_time = ?, exit_price = ?"
+            " WHERE exchange = ? AND signal_at = ? AND ticker = ? AND exit_time IS NULL",
+            ((str(row.quote_time), float(row.quote_price), exchange, str(row.signal_at), row.ticker)
+             for row in exits.itertuples(index=False)),
+        )
 
 
 def forecast_rows(exchange, data, latest_forecasts, observed_at, published_at, source_revision):
@@ -68,7 +123,8 @@ def record_and_settle(path, exchange, data, market_quotes, latest_forecasts, obs
         for column, sql_type in ENTRY_COLUMNS.items():
             if column not in present:
                 connection.execute(f"ALTER TABLE forecasts ADD COLUMN {column} {sql_type}")
-        rows = forecast_rows(exchange, data, latest_forecasts, observed_at, publication_clock(), source_revision)
+        published_at = publication_clock()
+        rows = forecast_rows(exchange, data, latest_forecasts, observed_at, published_at, source_revision)
         connection.executemany(
             "INSERT INTO forecasts (exchange, model, timestamp, ticker, published_at, source_revision,"
             " quote_price, long_score, short_score, chg_30m_pct, signed_move,"
@@ -101,9 +157,33 @@ def record_and_settle(path, exchange, data, market_quotes, latest_forecasts, obs
                     ((str(row.quote_time), float(row.quote_price), exchange, str(row.timestamp), row.ticker)
                      for row in matched.itertuples(index=False)),
                 )
+        if {"verdict", "market_regime", "logged_entry_signal"} <= set(market_quotes):
+            record_entry_signals(connection, exchange, market_quotes, observed_at, published_at,
+                                 review_from if review_from is not None else data.timestamp.min())
         connection.commit()
         return pd.read_sql_query(
             "SELECT * FROM forecasts WHERE exchange = ?" + bounds + " ORDER BY timestamp, ticker",
             connection, params=params, parse_dates=["timestamp", "exit", "published_at"],
             dtype=dict.fromkeys(("long_score", "short_score", "chg_30m_pct", "signed_move", "r240"), "float64"),
         )
+
+
+def prospective_entry_statistics(path, exchange):
+    with closing(sqlite3.connect(path, timeout=15)) as connection:
+        entries = pd.read_sql_query(
+            "SELECT verdict, market_regime, fill_price, exit_price FROM entry_signals WHERE exchange = ?",
+            connection, params=(exchange,), dtype={"fill_price": "float64", "exit_price": "float64"},
+        )
+    entries["gross_pct"], entries["net_pct"] = entry_returns(entries.verdict, entries.fill_price, entries.exit_price)
+
+    def summary(group):
+        net = group.net_pct.dropna()
+        return {"signals": len(group), "settled": len(net),
+                "net_win_pct": float(100 * net.gt(0).mean()) if len(net) else None,
+                "mean_net_pct": float(net.mean()) if len(net) else None}
+
+    return {
+        **summary(entries),
+        "by_regime": {name: summary(rows) for name, rows in entries.groupby("market_regime")},
+        "by_side": {side: summary(rows) for side, rows in entries.groupby("verdict")},
+    }
