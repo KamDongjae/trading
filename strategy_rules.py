@@ -6,6 +6,7 @@ import operator
 
 RULE_PATH = "strategies/binance_v3_short_entry.py"
 DEFAULT_RULE = "True"
+BINANCE_V3_SHORT_PUP_MAX = 0.50
 FEATURES = ("rsi", "atr_pct", "r24", "r168", "mkt_r4", "mkt_r24", "p_up", "exp4", "age_d")
 COMPARISONS = {
     ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt,

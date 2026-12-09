@@ -18,6 +18,7 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
+from strategy_rules import BINANCE_V3_SHORT_PUP_MAX
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -44,11 +45,17 @@ def main():
     ap.add_argument('--atr-max', type=float)
     ap.add_argument('--server-baseline-cut', type=float)
     ap.add_argument('--entry-rule', default='True')
+    ap.add_argument('--p-up-max', type=float)
     ap.add_argument('--test-end', type=date.fromisoformat,
                     help='Exclusive KST date boundary for a historical validation run')
     a = ap.parse_args()
     if a.test_end and not a.result_json:
         ap.error('--test-end requires --result-json')
+    p_up_max = a.p_up_max
+    if p_up_max is None:
+        p_up_max = BINANCE_V3_SHORT_PUP_MAX if a.result_json else b3.PUP_MAX
+    if not 0 < p_up_max <= 1:
+        ap.error('--p-up-max must be greater than 0 and at most 1')
     t0 = time.time()
     with open(os.path.join(b2.BIN_DIR, '_symbols.json'), encoding='utf-8') as f:
         sym = json.load(f)
@@ -96,7 +103,8 @@ def main():
     for c in a.cuts:
         b3.EXP4_MAX = c
         ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
-                        entry_rule=a.entry_rule if a.entry_rule != 'True' else None)
+                        entry_rule=a.entry_rule if a.entry_rule != 'True' else None,
+                        p_up_max=p_up_max)
         tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT)
         s = b2.stats(tr, split)
         hs = b12.half_stats(tr, split)
@@ -128,6 +136,7 @@ def main():
             'server_profile': {'min_listing_days': a.min_listing_days, 'atr_max': a.atr_max,
                                'baseline_cut': a.server_baseline_cut},
             'entry_rule': a.entry_rule,
+            'p_up_max': p_up_max,
             'split': split.isoformat(), 'months': a.months, 'candidates': candidates,
             'loss_cases': loss_cases,
         })

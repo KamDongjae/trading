@@ -479,7 +479,7 @@ def compare_rule(root, result, cut, rule, active_rule=DEFAULT_RULE):
     finally:
         output.unlink(missing_ok=True)
     if any(trial.get(key) != result.get(key) for key in
-           ("data_start", "data_end", "prediction_end", "split", "server_profile")):
+           ("data_start", "data_end", "prediction_end", "split", "server_profile", "p_up_max")):
         return {"eligible": False, "reason": "Backtest input window changed during the review"}
     candidate = trial["candidates"][0]
     baseline = next(item for item in result["candidates"] if item["cut"] == cut)

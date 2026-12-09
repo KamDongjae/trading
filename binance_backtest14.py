@@ -68,13 +68,14 @@ def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True):
 
 
 def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True,
-           *, age_min=None, atr_max=None, entry_rule=None):
+           *, age_min=None, atr_max=None, entry_rule=None, p_up_max=None):
     """판정 상태머신(코인별 시간순). 반환: 새로 뜬 판정 목록 (ts, tk, side, exp4, pup, atr, r168, age).
     guard_mode='start': 판정이 뜬 순간 가드에 걸리면 그 판정이 끝날 때까지 진입 없음(백테스트 기준 정의)
     guard_mode='any'  : 판정이 이어지는 동안 가드가 풀리는 첫 시각에 새 신호(가드 대기 → 판정으로 바뀌는 서버 표시 방식)"""
     P = P.sort_values(['ts', 'ticker'])
     if side == 'short':
-        raw = (P['exp4'] < b3.EXP4_MAX) & (P['p_up'] < b3.PUP_MAX) & ~(P['mkt_r4'] >= b3.MKT_R4_BLOCK)
+        p_up_max = b3.PUP_MAX if p_up_max is None else p_up_max
+        raw = (P['exp4'] < b3.EXP4_MAX) & (P['p_up'] < p_up_max) & ~(P['mkt_r4'] >= b3.MKT_R4_BLOCK)
         if rsi_min:
             raw &= P['rsi'] >= rsi_min
         if entry_rule is not None:
