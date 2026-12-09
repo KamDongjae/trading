@@ -43,7 +43,7 @@ EXITS = [(0.0, 'E0 정리 비용 0% (기존 = 검산)'),
          (0.7, 'E3 정리 0.7% (진입과 같게)')]
 
 
-def run_side_exit(events_, frames, side, exit_pct):
+def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None):
     """bt14.run_side 와 같고, 강제청산이 아닌 정리에서 exit_pct(가격 %) × 레버리지만큼 더 뺌."""
     trades = []
     hold_until, liq_until = {}, {}
@@ -62,11 +62,21 @@ def run_side_exit(events_, frames, side, exit_pct):
         amt = b3.USD * (b3.STRONG_MULT if (side == 'short' and exp4 <= b3.STRONG_EXP4) else 1.0)
         mv = (fut['high'] / px - 1) if side == 'short' else (1 - fut['low'] / px)
         adv = float(mv.max())
-        liq = adv >= liq_move
+        liq_hits = fut.index[(mv >= liq_move).values]
+        target_hits = fut.index[:0]
+        if take_profit_pct is not None:
+            favorable = (1 - fut['low'] / px) if side == 'short' else (fut['high'] / px - 1)
+            target_hits = fut.index[(favorable * lev - cost >= take_profit_pct / 100 - 1e-12).values]
+        target_hit = len(target_hits) > 0 and (len(liq_hits) == 0 or target_hits[0] < liq_hits[0])
+        liq = len(liq_hits) > 0 and not target_hit
         if liq:
             roi = -0.9
-            ex = fut.index[(mv >= liq_move).values][0]
+            ex = liq_hits[0]
             liq_until[tk] = ex + pd.Timedelta(hours=b3.LIQ_BLOCK_H)
+        elif target_hit:
+            roi = take_profit_pct / 100
+            ex = target_hits[0]
+            adv = float(mv.loc[:ex].max())
         else:
             ret = fut['close'].iloc[-1] / px - 1
             roi = lev * (-ret if side == 'short' else ret) - cost

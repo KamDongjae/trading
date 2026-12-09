@@ -18,6 +18,7 @@ import requests
 import threading
 import hashlib
 from pathlib import Path
+from strategy_rules import BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT, BINANCE_V3_SHORT_TAKE_PROFIT_PCT
 
 CLIENT_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 from collections import deque
@@ -4148,9 +4149,17 @@ class TradingClient:
                 info['entry_time'] = p['entry_time']
                 changed = True
             h = float(info.get('hold_h', 0) or 0)
+            price, mark, leverage = p.get('entry_price', 0), p.get('current_price', 0), p.get('leverage', 0)
+            exit_hit = False
+            if (info.get('ex') == 'binance' and info.get('side') == 'short'
+                    and p.get('entry_source') != 'manual'
+                    and all(isfinite(value) and value > 0 for value in (price, mark, leverage))):
+                net_roi = ((price - mark) / price * 100 - BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT) * leverage
+                if net_roi >= BINANCE_V3_SHORT_TAKE_PROFIT_PCT - 1e-9:
+                    exit_hit = True
+                    info['close_reason'] = f"순익절({net_roi:.1f}%, 목표 {BINANCE_V3_SHORT_TAKE_PROFIT_PCT:g}%)"
             # [2026-11-26 수동, 사용자 요청] 수익 유지 컷 — 최대 이익(best, 가격 %)을 기억했다가 GIVE%p 되돌리면 정리
-            trail_hit = False
-            if AUTO_TRAIL_ON:
+            if not exit_hit and AUTO_TRAIL_ON:
                 p = pos_map.get(t)
                 if p and p.get('entry_price', 0) > 0 and p.get('current_price', 0) > 0:
                     ep, cp = p['entry_price'], p['current_price']
@@ -4162,16 +4171,16 @@ class TradingClient:
                             changed = True
                         best = gain
                     if best >= AUTO_TRAIL_ACT_PCT and gain <= best - AUTO_TRAIL_GIVE_PCT:
-                        trail_hit = True
+                        exit_hit = True
                         info['close_reason'] = f"수익유지(최대 {best:.1f}% → {gain:.1f}%)"
             stop = float(info.get('stop', 0) or 0)
-            if not trail_hit and stop > 0 and p and p.get('entry_price', 0) > 0 and p.get('current_price', 0) > 0:
+            if not exit_hit and stop > 0 and p and p.get('entry_price', 0) > 0 and p.get('current_price', 0) > 0:
                 ep, cp = p['entry_price'], p['current_price']
                 gain = ((ep - cp) / ep if p.get('position_type') == 'short' else (cp - ep) / ep) * 100
                 if gain <= -stop:
-                    trail_hit = True
+                    exit_hit = True
                     info['close_reason'] = f"손절({gain:.1f}%)"
-            if not trail_hit and (h <= 0 or now - info.get('t', now) < h * 3600):
+            if not exit_hit and (h <= 0 or now - info.get('t', now) < h * 3600):
                 continue
             try:
                 cmd_id = send_command('close_tracked', t, position_type=info['side'],
@@ -4181,7 +4190,7 @@ class TradingClient:
                 self._auto_log(info.get('ex', ''), t, info.get('side', ''), "fail", f"정리 명령 실패: {e}", action='close')
                 continue
             self._auto_closing.add(t)
-            self._cfg(self.auto_entry_status, text=(f"{t} {info.get('close_reason', '')} — 정리 요청…" if trail_hit else f"{t} {h:g}h 경과 — 정리 요청…"), fg="#c9a800")
+            self._cfg(self.auto_entry_status, text=(f"{t} {info.get('close_reason', '')} — 정리 요청…" if exit_hit else f"{t} {h:g}h 경과 — 정리 요청…"), fg="#c9a800")
             self._auto_close_wait(cmd_id, t, info, tries=16)
         if changed:
             self._save_auto_pos()

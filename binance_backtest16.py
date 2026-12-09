@@ -18,7 +18,7 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
-from strategy_rules import BINANCE_V3_SHORT_PUP_MAX
+from strategy_rules import BINANCE_V3_SHORT_PUP_MAX, BINANCE_V3_SHORT_TAKE_PROFIT_PCT
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -46,6 +46,8 @@ def main():
     ap.add_argument('--server-baseline-cut', type=float)
     ap.add_argument('--entry-rule', default='True')
     ap.add_argument('--p-up-max', type=float)
+    ap.add_argument('--take-profit-pct', type=float,
+                    help='Net margin ROI target, 0 disables early take-profit')
     ap.add_argument('--test-end', type=date.fromisoformat,
                     help='Exclusive KST date boundary for a historical validation run')
     a = ap.parse_args()
@@ -56,6 +58,11 @@ def main():
         p_up_max = BINANCE_V3_SHORT_PUP_MAX if a.result_json else b3.PUP_MAX
     if not 0 < p_up_max <= 1:
         ap.error('--p-up-max must be greater than 0 and at most 1')
+    take_profit_pct = a.take_profit_pct
+    if take_profit_pct is None:
+        take_profit_pct = BINANCE_V3_SHORT_TAKE_PROFIT_PCT if a.result_json else 0
+    if not 0 <= take_profit_pct < float('inf'):
+        ap.error('--take-profit-pct must be finite and non-negative')
     t0 = time.time()
     with open(os.path.join(b2.BIN_DIR, '_symbols.json'), encoding='utf-8') as f:
         sym = json.load(f)
@@ -105,7 +112,7 @@ def main():
         ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
                         entry_rule=a.entry_rule if a.entry_rule != 'True' else None,
                         p_up_max=p_up_max)
-        tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT)
+        tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT, take_profit_pct=take_profit_pct or None)
         s = b2.stats(tr, split)
         hs = b12.half_stats(tr, split)
         dd = b9.max_dd(tr)
@@ -137,6 +144,7 @@ def main():
                                'baseline_cut': a.server_baseline_cut},
             'entry_rule': a.entry_rule,
             'p_up_max': p_up_max,
+            'take_profit_pct': take_profit_pct,
             'split': split.isoformat(), 'months': a.months, 'candidates': candidates,
             'loss_cases': loss_cases,
         })
