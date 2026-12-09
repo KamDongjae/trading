@@ -23,8 +23,106 @@ from score_long_entry_audit import compare, recover_upbit, replay
 from score_entry_signals import replay_entries
 
 
+TOP_BITHUMB_POLICIES = (
+    "down_confirmed_discount", "down_fill_gain_10pp", "down_analog_tail_win_gain_5pp",
+    "down_confirmed_relative_discount", "down_early_cost_gain_10pp",
+    "gross_exp4_first_of_three_with_7m_wait", "learned_win_probability",
+    "regime_first_confirmation", "regime_break_even", "regime_cost_buffer",
+)
+BOOK_FIELDS = ["timestamp", "ticker", "market_regime", "execution_ticker", "fill_time", "fill_price", "net_pct"]
+UP_AFTER_7M = "gross_exp4_first_of_three_after_7m"
+ROUTES_START_KST = pd.Timestamp("2026-12-10 06:13")
+DOWN_ROUTES = ("down_fill_gain_10pp", "regime_break_even")
+FROZEN_BITHUMB_ROUTES = {
+    "down_complementary_7m": {"down": DOWN_ROUTES},
+    "down_and_up_complementary_7m": {"down": DOWN_ROUTES, "up": (UP_AFTER_7M,)},
+}
+
+
+def summarize_bithumb(reference, measured, name=None):
+    report = compare(reference, measured)
+    if name in (*TOP_BITHUMB_POLICIES, UP_AFTER_7M, "wait_7m_control"):
+        report["trades_by_signal"] = json.loads(
+            measured[BOOK_FIELDS].to_json(orient="records", date_format="iso", double_precision=15))
+    return report
+
+
+def switched_trade_outcomes(control, measured):
+    fields = ["timestamp", "ticker", "execution_ticker", "fill_time", "exit_time", "gross_pct", "net_pct"]
+    switched = measured.loc[measured.ticker.ne(measured.execution_ticker), fields]
+    paired = switched.merge(control[fields], on=["timestamp", "ticker"],
+                            suffixes=("_new", "_original"), validate="one_to_one")
+    return json.loads(paired.to_json(orient="records", date_format="iso"))
+
+
+def winning_overlap(candidates):
+    ledgers = {name: {(row["timestamp"], row["ticker"]): row for row in report["trades_by_signal"]}
+               for name, report in candidates.items()}
+    winners = {}
+    execution_winners = {}
+    for name, ledger in ledgers.items():
+        rows = ledger.values()
+        wins = [row for row in rows if row["net_pct"] is not None and row["net_pct"] > 0]
+        winners[name] = {(row["timestamp"], row["ticker"]) for row in wins}
+        execution_winners[name] = {
+            (row["timestamp"], row["ticker"], row["execution_ticker"], row["fill_time"]) for row in wins
+        }
+    common = set.intersection(*winners.values())
+    union = set.union(*winners.values())
+    execution_common = set.intersection(*execution_winners.values())
+    execution_union = set.union(*execution_winners.values())
+    differences = []
+    for timestamp, ticker in sorted(union - common):
+        signal = (timestamp, ticker)
+        details = {name: {key: ledger[signal][key] for key in ("execution_ticker", "fill_time", "net_pct")}
+                   for name, ledger in ledgers.items()}
+        differences.append({"signal_at_kst": timestamp, "original_ticker": ticker,
+                            "market_regime": next(iter(ledgers.values()))[signal]["market_regime"], "policies": details})
+    return {
+        "common_winning_signals": len(common), "union_winning_signals": len(union),
+        "common_winning_executions": len(execution_common), "union_winning_executions": len(execution_union),
+        "disputed_winning_signals": differences,
+    }
+
+
+def combine_bithumb_regimes(longs, market, as_of, reports, routes):
+    delayed = replay(longs, market, 7)
+    plan = delayed.assign(execution_ticker=delayed.ticker)
+    fields = ["execution_ticker", "fill_time", "fill_price"]
+    for regime, policies in routes.items():
+        segment = delayed[delayed.market_regime.eq(regime)]
+        if segment.empty:
+            continue
+        for policy in policies:
+            quotes = pd.DataFrame(reports[policy]["trades_by_signal"])
+            quotes["timestamp"] = pd.to_datetime(quotes.timestamp)
+            quotes["fill_time"] = pd.to_datetime(quotes.fill_time)
+            matched = quotes.set_index(["timestamp", "ticker"]).reindex(
+                pd.MultiIndex.from_frame(segment[["timestamp", "ticker"]]))
+            matched.index = segment.index
+            current = plan.loc[segment.index]
+            earlier = matched.fill_time.lt(current.fill_time)
+            original = current.execution_ticker.eq(current.ticker)
+            eligible = (matched.fill_time.between(segment.timestamp + pd.Timedelta(minutes=7), segment.fill_time)
+                        & matched.execution_ticker.ne(segment.ticker) & (earlier | original))
+            plan.loc[eligible[eligible].index, fields] = matched.loc[eligible, fields]
+    duplicate = plan.duplicated(["timestamp", "execution_ticker"], keep=False)
+    conflicting = duplicate & plan.execution_ticker.ne(plan.ticker)
+    plan.loc[conflicting, fields] = delayed.assign(execution_ticker=delayed.ticker).loc[conflicting, fields]
+    measured = settle(plan, market, as_of)
+    control = settle(delayed, market, as_of)
+    return {
+        **summarize_bithumb(longs, measured), "routes": routes,
+        "baseline_7m": breakdown(control),
+        "against_7m_control": compare(control, measured),
+        "switch_outcomes": switched_trade_outcomes(control, measured),
+        "by_regime": {str(state): compare(control.loc[control.market_regime.eq(state)], group)
+                      for state, group in measured.groupby("market_regime")},
+    }
+
+
 def replacement(signals, market, forecast, gross_offset, momentum_floor, require_score=True,
-                wait_for_edge=False, breadth=1, rank_score=None):
+                wait_for_edge=False, breadth=1, rank_score=None, minimum_minutes=0):
     result = signals.assign(execution_ticker=signals.ticker)
     snapshots = dict(tuple(market[market.timestamp.isin(signals.timestamp)].groupby("timestamp")))
     tapes = dict(tuple(market.groupby("ticker", sort=False)))
@@ -66,6 +164,8 @@ def replacement(signals, market, forecast, gross_offset, momentum_floor, require
             for alternative in shortlist.itertuples():
                 tape = tapes[alternative.ticker]
                 fills = tape[tape.timestamp.gt(timestamp) & tape.timestamp.le(limit)]
+                if minimum_minutes:
+                    fills = fills.loc[fills.timestamp.ge(timestamp + pd.Timedelta(minutes=minimum_minutes))]
                 if wait_for_edge:
                     terminal = alternative.price * (1 + (getattr(alternative, forecast) + gross_offset) / 100)
                     direction = pd.Series("LONG", index=fills.index)
@@ -106,10 +206,20 @@ def shadow_binance(market, as_of):
             "matched_by_regime": settled.dropna(subset=["net_pct"]).market_regime.value_counts().to_dict()}
 
 
-def next_bithumb(longs, market, as_of):
+def next_bithumb(longs, market, as_of, minimum_minutes=0):
     delayed = replay(longs, market, 7)
-    planned, counts = replacement(delayed, market, "exp4", 0, 0, False, True, breadth=3)
-    return {**compare(longs, settle(planned, market, as_of)), **counts}
+    planned, counts = replacement(delayed, market, "exp4", 0, 0, False, True, breadth=3,
+                                  minimum_minutes=minimum_minutes)
+    name = UP_AFTER_7M if minimum_minutes else "gross_exp4_first_of_three_with_7m_wait"
+    return {**summarize_bithumb(longs, settle(planned, market, as_of), name), **counts}
+
+
+def frozen_combinations(longs, market, as_of, sources):
+    sources = {**sources, UP_AFTER_7M: next_bithumb(longs, market, as_of, minimum_minutes=7)}
+    return {
+        name: combine_bithumb_regimes(longs, market, as_of, sources, routes)
+        for name, routes in FROZEN_BITHUMB_ROUTES.items()
+    }
 
 
 def regime_bithumb(longs, market, as_of):
@@ -188,7 +298,7 @@ def regime_bithumb(longs, market, as_of):
                     fill_time, ticker, price = min(fills)
                     result.loc[slot.Index, ["fill_time", "execution_ticker", "fill_price"]] = [fill_time, ticker, price]
         measured = settle(result, market, as_of)
-        outputs[name] = {**compare(longs, measured), "against_wait_control": compare(control, measured),
+        outputs[name] = {**summarize_bithumb(longs, measured, name), "against_wait_control": compare(control, measured),
                          "by_regime": {str(state): compare(control[control.market_regime.eq(state)], group)
                                        for state, group in measured.groupby("market_regime")}}
     return outputs
@@ -431,15 +541,11 @@ def down_fill_probability(longs, market, as_of, features, training, columns):
     for name, plan in plans.items():
         measured = settle(plan, market, as_of)
         down = measured.market_regime.isin(["down", "crash"])
-        outputs[name] = {**compare(longs, measured), "against_wait_control": compare(control, measured),
+        outputs[name] = {**summarize_bithumb(longs, measured, name), "against_wait_control": compare(control, measured),
                          "down_regimes": compare(control.loc[down], measured.loc[down]),
                          "funnel": analog_funnel if name in analog_rules else diagnostics}
         if name == "down_analog_tail_win_advantage":
-            fields = ["timestamp", "ticker", "execution_ticker", "exit_time", "gross_pct", "net_pct"]
-            switched = measured.loc[measured.ticker.ne(measured.execution_ticker), fields]
-            paired = switched.merge(control[fields], on=["timestamp", "ticker"],
-                                    suffixes=("_new", "_original"), validate="one_to_one")
-            outputs[name]["switch_outcomes"] = json.loads(paired.to_json(orient="records", date_format="iso"))
+            outputs[name]["switch_outcomes"] = switched_trade_outcomes(control, measured)
     outputs["down_analog_tail_with_net_edge"]["tail_cases"] = tail_cases
     return outputs
 
@@ -553,7 +659,7 @@ def learned_bithumb(longs, market, as_of, down_only=False):
         planned, counts = replacement(delayed, enriched, price_forecast, 0, 0, False, True,
                                       breadth=3, rank_score=rank_score)
         settled = settle(planned, market, as_of)
-        results[name] = {**compare(longs, settled), **counts, "blocks": blocks}
+        results[name] = {**summarize_bithumb(longs, settled, name), **counts, "blocks": blocks}
     return {**results, **down_results}
 
 
@@ -586,6 +692,13 @@ def revalidate_journal(path, as_of, previous=None):
         mature = [row for row in logged if pd.Timestamp(row[0]) <= as_of - pd.Timedelta(hours=4, minutes=22)]
         state = {"signals": len(logged), "mature_signals": len(mature),
                  "settled_signals": sum(row[5] is not None for row in mature)}
+        if exchange == "bithumb":
+            fresh_signals = sum(pd.Timestamp(row[0]) >= ROUTES_START_KST for row in logged)
+            fresh_mature = sum(pd.Timestamp(row[0]) >= ROUTES_START_KST for row in mature)
+            state.update(regime_combination_start_kst=str(ROUTES_START_KST), regime_combination_signals=fresh_signals,
+                         regime_combination_mature=fresh_mature)
+            if not fresh_mature:
+                state["regime_combination"] = {"status": "awaiting_mature_longs", "routes": FROZEN_BITHUMB_ROUTES}
         if not mature:
             report[exchange] = {**state, "status": "awaiting_mature_longs"}
             continue
@@ -614,6 +727,15 @@ def revalidate_journal(path, as_of, previous=None):
             candidate = next_bithumb(longs, market, as_of)
             alternatives = {**learned_bithumb(longs, market, as_of), **regime_bithumb(longs, market, as_of),
                             **persistence_bithumb(longs, market, as_of)}
+            fresh = longs[longs.timestamp.ge(ROUTES_START_KST)]
+            if not fresh.empty:
+                combinations = frozen_combinations(fresh, market, as_of, alternatives)
+                baseline = next(iter(combinations.values()))["baseline_7m"]
+                state["regime_combination"] = {
+                    "status": "evaluated", "baseline_7m": baseline, "candidates": combinations,
+                }
+            for summary in (*alternatives.values(), candidate):
+                summary.pop("trades_by_signal", None)
         else:
             planned = settle(replay(longs, market, 7), market, as_of)
             if exchange == "upbit":
@@ -676,20 +798,34 @@ if __name__ == "__main__":
     parser.add_argument("--bithumb-regimes-only", action="store_true")
     parser.add_argument("--bithumb-down-fill-only", action="store_true")
     parser.add_argument("--bithumb-persistence-only", action="store_true")
+    parser.add_argument("--bithumb-top-wins-only", action="store_true")
+    parser.add_argument("--bithumb-combine-from", type=Path)
     args = parser.parse_args()
-    if args.bithumb_regimes_only or args.bithumb_down_fill_only or args.bithumb_persistence_only:
+    if (args.bithumb_regimes_only or args.bithumb_down_fill_only or args.bithumb_persistence_only
+            or args.bithumb_top_wins_only or args.bithumb_combine_from):
         if args.exchange != "bithumb":
             parser.error("Bithumb-only audits require --exchange bithumb")
         market = read_market("bithumb", args.as_of)
         signals = study_signals(market, args.as_of)
         longs = signals.loc[signals.verdict.eq("LONG") & signals.timestamp.ge("2026-10-23")]
-        if args.bithumb_persistence_only:
+        if args.bithumb_combine_from:
+            previous = json.loads(args.bithumb_combine_from.read_text(encoding="utf-8"))
+            candidates = frozen_combinations(longs, market, args.as_of, previous["candidates"])
+        elif args.bithumb_top_wins_only:
+            results = {**learned_bithumb(longs, market, args.as_of), **regime_bithumb(longs, market, args.as_of)}
+            results["gross_exp4_first_of_three_with_7m_wait"] = next_bithumb(longs, market, args.as_of)
+            top = {name: results[name] for name in TOP_BITHUMB_POLICIES}
+            result = {"baseline": breakdown(longs), "candidates": top, "winning_overlap": winning_overlap(top)}
+        elif args.bithumb_persistence_only:
             candidates = persistence_bithumb(longs, market, args.as_of)
         elif args.bithumb_down_fill_only:
             candidates = learned_bithumb(longs, market, args.as_of, down_only=True)
         else:
             candidates = regime_bithumb(longs, market, args.as_of)
-        result = {"baseline": breakdown(longs), "candidates": candidates}
+        if not args.bithumb_top_wins_only:
+            result = {"baseline": breakdown(longs), "candidates": candidates}
+            if args.bithumb_combine_from:
+                result["prospective_start_kst"] = str(ROUTES_START_KST)
     else:
         result = audit(args.exchange, args.as_of)
     report = {"as_of_kst": str(args.as_of), **result}
