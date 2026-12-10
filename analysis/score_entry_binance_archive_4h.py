@@ -27,10 +27,11 @@ CONTEXT = ["block_start", "market_regime", "verdict"]
 COOLDOWN = pd.Timedelta(hours=6)
 
 
-def history(year, ticker):
+def history(year, ticker, *, ranges=False):
     if year >= 2024:
         path = ROOT / "history_binance" / f"binance_{ticker}_1h.csv"
-        bars = pd.read_csv(path, usecols=["ts_kst", "open", "close", "volume"], parse_dates=["ts_kst"])
+        fields = ["ts_kst", "open", "close", "volume"] + (["high", "low"] if ranges else [])
+        bars = pd.read_csv(path, usecols=fields, parse_dates=["ts_kst"])
         bars = bars.set_index("ts_kst")
     else:
         dirs = {2021: (ARCHIVES[2021], ARCHIVES[2022]), 2022: (ARCHIVES[2022], ARCHIVES[2023]),

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
 import json
+import sqlite3
 
 import joblib
 import numpy as np
@@ -11,16 +12,20 @@ import pandas as pd
 import requests
 from scipy.special import expit
 
+from score_entry_binance_state_pause_shadow import readback as pause_readback
 from score_entry_context import five_regimes, prefill_opportunities
 from score_entry_context_calibration import offsets
 from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, observed_target, score_win_order, shadow_revision_history
 from score_entry_policy_shadow import connect, save_and_settle, start_recording
 from score_entry_relative_cut_audit import nonoverlapping_entries
+from score_entry_relative_strength import relative_features
 
 import prob_model
 
 BUNDLE = ROOT / "results/.cache/score_entry_binance_hourly_transfer.joblib"
+ATR_BUNDLE = ROOT / "results/.cache/score_entry_binance_hourly_relative_atr.joblib"
 SCOPE = "binance_hourly_transfer"
+ATR_SCOPE = "binance_hourly_relative_atr"
 API = "https://fapi.binance.com/fapi/v1/klines"
 DIAGNOSTIC_FIELDS = ["timestamp", "ticker", "verdict", "model_profile", "long_model_profile", "p_up", "exp4",
                      "model_atr_pct", "r168", "regime_4h_ret", "regime_24h_ret"]
@@ -98,6 +103,14 @@ def make_input(row, symbols, candles=closed_features):
     }
 
 
+def score_inputs(rows, bundle):
+    probability = pd.Series(index=rows.index, dtype=float)
+    for side, group in rows.groupby("verdict"):
+        raw = bundle["models"][side].predict_proba(group[list(bundle["features"])])[:, 1]
+        probability.loc[group.index] = expit(offsets(pd.Series(raw, index=group.index)) + bundle["log_odds_shift"][side])
+    return rows.assign(probability=probability, dynamic=probability.ge(TARGET))
+
+
 def prepare(market, eligible, diagnostics, bundle, symbols):
     new = market.loc[eligible, ["timestamp", "ticker", "verdict", "long_score", "short_score"]].copy()
     if new.empty or diagnostics.empty:
@@ -114,18 +127,14 @@ def prepare(market, eligible, diagnostics, bundle, symbols):
     if rows.empty:
         return rows, dict(statuses)
     inputs = pd.DataFrame([checks[i][1] for i in ready], index=ready)
-    rows["probability"] = np.nan
-    for side, group in rows.groupby("verdict"):
-        raw = bundle["models"][side].predict_proba(inputs.loc[group.index, list(bundle["features"])])[:, 1]
-        probability = expit(offsets(pd.Series(raw, index=group.index)) + bundle["log_odds_shift"][side])
-        rows.loc[group.index, "probability"] = probability
+    rows = score_inputs(pd.concat([rows, inputs], axis=1), bundle)
     return rows.assign(incumbent_score=rows.long_score.where(rows.verdict.eq("LONG"), rows.short_score),
                        model_direction=rows.verdict, expected_net=0., fill_time=pd.NaT,
                        empirical_required_probability=TARGET, required_probability=TARGET,
-                       empirical=False, dynamic=rows.probability.ge(TARGET)), dict(statuses)
+                       empirical=False), dict(statuses)
 
 
-def paired_evidence(journal, revision):
+def paired_evidence(journal, revision, *, candidate_scope=SCOPE, reference_scope="binance"):
     with closing(connect(journal)) as db:
         rows = pd.read_sql_query("""
             SELECT o.signal_at, o.ticker, o.verdict, o.regime, o.net_pct, o.cost_win_probability AS hourly_score,
@@ -133,9 +142,9 @@ def paired_evidence(journal, revision):
                    b.projected_accepted AS original_accepted
             FROM policy_signal o JOIN policy_signal b ON o.signal_at=b.signal_at AND o.ticker=b.ticker
                  AND o.verdict=b.verdict AND o.fill_at=b.fill_at AND o.net_pct=b.net_pct
-            WHERE o.exchange=? AND o.model_revision=? AND b.exchange='binance'
+            WHERE o.exchange=? AND o.model_revision=? AND b.exchange=?
                   AND o.published_at<o.fill_at AND b.published_at<b.fill_at
-            """, db, params=(SCOPE, revision))
+            """, db, params=(candidate_scope, revision, reference_scope))
     rows["timestamp"] = pd.to_datetime(rows.signal_at, format="ISO8601")
     rows["decision_period"] = rows.timestamp.dt.floor("3D")
     scores = {name: rows.loc[rows[f"{name}_accepted"].eq(1)].assign(probability=rows[f"{name}_score"])
@@ -146,6 +155,35 @@ def paired_evidence(journal, revision):
             "accepted": {name: observed_target(sample.net_pct) for name, sample in scores.items()},
             "nonoverlapping_4h": {name: observed_target(nonoverlapping_entries(sample).net_pct)
                                   for name, sample in scores.items()}}
+
+
+def atr_trial(inputs, measured, observed, journal, window):
+    if not ATR_BUNDLE.is_file():
+        return {"status": "awaiting_frozen_model"}
+    bundle = joblib.load(ATR_BUNDLE)
+    if not bundle["latest_calibration_outcome"] < bundle["frozen_at"] <= observed:
+        raise ValueError("Invalid relative ATR score chronology")
+    scored = inputs
+    if not scored.empty:
+        scored = scored.loc[scored.timestamp.ge(bundle["frozen_at"])]
+        if not scored.empty:
+            scored = score_inputs(relative_features(scored), bundle)
+    committed = kst_now()
+    if not scored.empty:
+        scored = scored.loc[scored.timestamp.ge(committed - window)]
+    evidence = save_and_settle(journal, ATR_SCOPE, [scored], measured, committed, bundle["revision"], HORIZON)
+    current, history = shadow_revision_history(evidence, bundle["revision"])
+    try:
+        state_pause = pause_readback(journal, ATR_SCOPE, bundle["revision"], committed)
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+        state_pause = {"status": "error", "message": str(error)}
+    return {"status": "collecting", "published_at_kst": committed.isoformat(), "frozen_at_kst": bundle["frozen_at"].isoformat(),
+            "model_revision": bundle["revision"], "threshold": TARGET, "current_poll_scored": len(scored),
+            "prospective": current, "prospective_history": history,
+            "paired_with_hourly_archive_model": paired_evidence(journal, bundle["revision"], candidate_scope=ATR_SCOPE,
+                                                               reference_scope=SCOPE),
+            "state_pause_trial": state_pause,
+            "protocol": "Score the same already-validated live V3 input as the existing archive model. Add only the 4h and 24h direction-aligned coin return minus market return, divided by closed-hour ATR with a 0.2 percent floor. Use the same fixed probability threshold and prospective settlement table, under a distinct trial name. No additional candle fetch or order placement."}
 
 
 def refresh(market, measured, observed, journal, window):
@@ -166,8 +204,13 @@ def refresh(market, measured, observed, journal, window):
         inputs = inputs.loc[inputs.timestamp.ge(committed - window)]
     evidence = save_and_settle(journal, SCOPE, [inputs], measured, committed, bundle["revision"], HORIZON)
     current, history = shadow_revision_history(evidence, bundle["revision"])
+    try:
+        relative = atr_trial(inputs, measured, observed, journal, window)
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+        relative = {"status": "error", "message": str(error)}
     return {"status": "collecting", "published_at_kst": committed.isoformat(), "model_revision": bundle["revision"],
             "frozen_at_kst": bundle["frozen_at"].isoformat(), "threshold": TARGET, "capture_audit": capture,
             "input_status": statuses, "prospective": current, "prospective_history": history,
             "paired_with_existing_binance_model": paired_evidence(journal, bundle["revision"]),
+            "relative_atr_trial": relative,
             "protocol": "Parallel score of the same live Binance verdict edges. Use completed USDⓈ-M candles matched to the collector ATR and 168h return, V3 snapshot probabilities and market returns, and the logged live market regime. The archived market regime used a separate closed-hour reconstruction. Publish using the actual clock and evaluate only before the next recorded quote on the existing 4h prospective settlement. The archived model predicts win probability only; the empirical regime rule is disabled."}
