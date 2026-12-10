@@ -47,7 +47,7 @@ def opportunities(panel, models, start):
     return pd.concat([long_book, short]).sort_values("timestamp"), {f"{state}/{side}": value for (state, side), value in cut.items()}
 
 
-def load_paths(selected):
+def load_paths(selected, *, fourth_minute=False):
     rows, frames, lookup, archive = movement.minute.load_quote_windows(selected, market_contract=movement.confirmation.MARKET)
     quotes, missing = movement.minute.price_delays(rows, frames, lookup)
     known, early_missing = movement.confirmation.observe(rows, quotes[0], frames)
@@ -61,6 +61,10 @@ def load_paths(selected):
     if not np.allclose(native, quoted.net_pct, rtol=0, atol=1e-10):
         raise ValueError("The native-direction prices must reproduce the original net returns")
     result = quoted.assign(**counterfactual, short_origin=quoted.verdict.eq("SHORT").astype(int))
+    if fourth_minute:
+        from score_entry_binance_candle_direct_regime import prefill_inputs
+
+        result = prefill_inputs(result, frames)
     return result, {"archive": archive, "price_failures": len(missing), "early_price_failures": len(early_missing)}
 
 
@@ -177,21 +181,29 @@ def experiment(selected, calibration, boundary, incumbent_models=None):
             "common_clocks": measure_match(books, boundary, False), "common_clocks_both_native_tails": measure_match(books, boundary, True)}
 
 
-def main():
-    import score_entry_binance_candle_movement_forward as paper
-
-    plan = paper.freeze()
+def modern_clocks():
     current = joblib.load(cohort.study.CACHE)["rows"]
     bundles = [joblib.load(path) for path in (cohort.forward.BUNDLE, cohort.forward.EXTENDED_BUNDLE)]
-    fresh, current_cuts = opportunities(current, [r["models"] for r in bundles], cohort.START)
-    modern = experiment(fresh, movement.CALIBRATION, movement.HOLDOUT, plan["models"])
+    return opportunities(current, [r["models"] for r in bundles], cohort.START)
+
+
+def earlier_clocks():
     prior = vintage.vintage.load_earlier()
     known = prior.loc[prior.complete_at.lt(vintage.START)]
     annual = pd.concat([cohort.study.year_rows(year) for year in (2023, 2024)], ignore_index=True)
     with threadpool_limits(limits=4):
         short, _ = cohort.study.fit_models(known.loc[known.timestamp.ge("2022-01-01")])
         long, _ = cohort.study.fit_models(known)
-    older, old_cuts = opportunities(pd.concat([known, annual], ignore_index=True), (short, long), vintage.START)
+    return opportunities(pd.concat([known, annual], ignore_index=True), (short, long), vintage.START)
+
+
+def main():
+    import score_entry_binance_candle_movement_forward as paper
+
+    plan = paper.freeze()
+    fresh, current_cuts = modern_clocks()
+    modern = experiment(fresh, movement.CALIBRATION, movement.HOLDOUT, plan["models"])
+    older, old_cuts = earlier_clocks()
     history = experiment(older, vintage.TRAINING_END, vintage.HOLDOUT)
     results = {"2024": {**history, "pre_period_tail_cutoffs": old_cuts}, "2026": {**modern, "pre_period_tail_cutoffs": current_cuts}}
     write_json(OUTPUT, {"stage": "directional_candle_candidates_compared_on_equal_clocks", "results": results,
