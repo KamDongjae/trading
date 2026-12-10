@@ -40,8 +40,9 @@ STRATEGIES = (
 BITHUMB_BUNDLE = ROOT / "results/.cache/score_entry_opportunity_bithumb.joblib"
 
 
-def prepare(venue, now, *, use_official_upbit_exits=False):
-    market = read_market(venue, now)
+def prepare(venue, now, *, use_official_upbit_exits=False, market=None):
+    if market is None:
+        market = read_market(venue, now)
     official = five_regimes(market)
     inferred = snapshot_regimes(market)
     comparisons = pd.DataFrame({"timestamp": market.timestamp, "official": official, "inferred": inferred}).drop_duplicates("timestamp")
@@ -69,8 +70,11 @@ def prepare(venue, now, *, use_official_upbit_exits=False):
         {"signal_at": row.timestamp.isoformat(), "ticker": row.ticker, "state": row.market_regime}
         for row in raw.loc[logged_state.ne(raw.market_regime)].itertuples()
     ]
-    raw["complete_at"] = raw.target + QUOTE_TOLERANCE
-    raw["logged_net"] = raw.net_pct
+    return feature_outcomes(venue, market, raw), audit
+
+
+def feature_outcomes(venue, market, raw):
+    raw = raw.assign(complete_at=raw.target + QUOTE_TOLERANCE, logged_net=raw.net_pct)
     opposite = raw.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})
     _, alternate = entry_returns(opposite, raw.fill_price, raw.exit_price)
     opportunities = feature_rows(venue, market, raw)
@@ -78,7 +82,7 @@ def prepare(venue, now, *, use_official_upbit_exits=False):
     assert not (opportunities.logged_net.gt(0) & opportunities.opposite_net.gt(0)).any()
     opportunities["cost_sized_move"] = opportunities[["logged_net", "opposite_net"]].max(axis=1).gt(0)
     opportunities["logged_winner"] = opportunities.logged_net.gt(0)
-    return magnitude_features(opportunities), audit
+    return magnitude_features(opportunities)
 
 
 def magnitude_features(rows):

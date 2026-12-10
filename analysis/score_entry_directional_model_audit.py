@@ -48,6 +48,7 @@ def forecast(data, venues, start, now, *, movement=False):
         if batch.empty:
             continue
         train = data.loc[data.complete_at.lt(begin)]
+        assert train.timestamp.lt(begin).all()
         base = fit(train)
         if base is None:
             continue
@@ -109,11 +110,13 @@ def same_count(reference, selected):
 
 
 def evaluate(ledger, now):
+    if ledger.empty:
+        return {}
     reports = {}
     for venue, group in ledger.groupby("venue", sort=False):
         # Each score stream learns its own thresholds from already available outcomes.
-        base, _ = choose_scores(group.assign(probability=group.reference), now)
-        split, _ = choose_scores(group.assign(probability=group.directional), now)
+        base, reference_cuts = choose_scores(group.assign(probability=group.reference), now)
+        split, directional_cuts = choose_scores(group.assign(probability=group.directional), now)
         policies = {}
         for name in ("fixed_reference", "current_adaptive", "stable_adaptive_evidence_only"):
             previous = base.loc[base[name]]
@@ -125,7 +128,10 @@ def evaluate(ledger, now):
                 "added_entries": len(candidate.index.difference(previous.index)),
                 "removed_entries": len(previous.index.difference(candidate.index)),
             }
-        reports[venue] = {"matched_signals": len(group), "alignment": alignment(group), "policies": policies}
+        reports[venue] = {
+            "matched_signals": len(group), "alignment": alignment(group), "policies": policies,
+            "criteria": {"reference": reference_cuts, "directional": directional_cuts},
+        }
     return reports
 
 

@@ -29,8 +29,9 @@ FIELD_NAMES = (
 BUNDLE_PATH = ROOT / "results/.cache/score_entry_signal_binance.joblib"
 
 
-def prepare(venue, cutoff):
-    market = read_market(venue, cutoff)
+def prepare(venue, cutoff, *, market=None):
+    if market is None:
+        market = read_market(venue, cutoff)
     rows = study_signals(market, cutoff).dropna(subset=["net_pct"]).copy()
     rows["complete_at"] = rows.target + QUOTE_TOLERANCE
     rows["logged_net"] = rows.net_pct

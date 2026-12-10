@@ -290,7 +290,7 @@ def shadow_performance(records):
     fill = pd.to_datetime(records.fill_at, format="ISO8601")
     settled = records.net_pct.notna()
     signal = pd.to_datetime(records.signal_at, format="ISO8601")
-    pre_entry = records.loc[pre_entry_mask(records)].assign(decision_period=signal.dt.floor("3D"))
+    pre_entry = records.assign(decision_period=signal.dt.floor("3D")).loc[pre_entry_mask(records)]
     result = {
         "published": len(records), "settled": int(settled.sum()), "pre_entry_settled": len(pre_entry),
         "after_entry_settled": int((settled & published.ge(fill)).sum()),

@@ -18,11 +18,15 @@ MIN_TRAIN_SIGNALS = 30
 def replay_entries(market, as_of, delay_by_regime=None):
     events = market.loc[new_entry_signals(market)].copy()
     events["market_regime"] = five_regimes(market).loc[events.index]
+    return match_entry_quotes(market, events, as_of, delay_by_regime)
+
+
+def match_entry_quotes(market, events, as_of, delay_by_regime=None):
     quotes = market[["timestamp", "ticker", "price"]].rename(
         columns={"timestamp": "fill_time", "price": "fill_price"}
     )
     delays = events.market_regime.map(delay_by_regime or {}).fillna(0)
-    events["entry_after"] = events.timestamp + pd.to_timedelta(delays, unit="min")
+    events = events.assign(entry_after=events.timestamp + pd.to_timedelta(delays, unit="min"))
     events = pd.merge_asof(events.sort_values("entry_after"), quotes, left_on="entry_after", right_on="fill_time",
                            by="ticker", direction="forward", allow_exact_matches=False,
                            tolerance=pd.Timedelta(minutes=15))

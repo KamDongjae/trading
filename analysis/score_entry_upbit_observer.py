@@ -62,9 +62,9 @@ def summarize(connection):
     published = pd.to_datetime(data.published_at, format="mixed")
     completed = data.net_pct.notna()
     signal = pd.to_datetime(data.signal_at, format="mixed")
-    selected = data.loc[completed & published.lt(fill)].assign(
+    selected = data.assign(
         cost_win_probability=np.nan, decision_period=signal.dt.floor("3D"), regime=data.market_regime,
-    )
+    ).loc[completed & published.lt(fill)]
     return {
         "published": len(data), "settled": int(completed.sum()), "pre_entry_settled": len(selected),
         "after_entry_settled": int((completed & published.ge(fill)).sum()),
