@@ -5,6 +5,7 @@ from io import BytesIO
 import inspect
 import json
 from pathlib import Path
+import sqlite3
 
 import joblib
 import pandas as pd
