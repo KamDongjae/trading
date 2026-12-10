@@ -8,8 +8,8 @@ import time
 import joblib
 import pandas as pd
 
-from score_entry_context import five_regimes, new_entry_signals, snapshot_regimes
-from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_performance
+from score_entry_context import five_regimes, prefill_opportunities, snapshot_regimes
+from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_revision_history
 from score_entry_opportunity_audit import BITHUMB_BUNDLE, blend_movement, magnitude_features
 from score_entry_policy_shadow import save_and_settle, start_recording
 from score_entry_regime_audit import QUOTE_TOLERANCE, study_signals
@@ -90,10 +90,10 @@ def recent_market(now, venue="binance"):
 
 
 def proposed_rows(market, bundle, now, started):
-    agreed = new_entry_signals(market)
-    last_quote = market.ticker.map(market.groupby("ticker").timestamp.max())
-    new = market.loc[agreed & market.timestamp.eq(last_quote) &
-                     market.timestamp.ge(max(now - PUBLICATION_WINDOW, bundle["frozen_at"], started))].copy()
+    eligible, _ = prefill_opportunities(
+        market, now, now, started, PUBLICATION_WINDOW, model_start=bundle["frozen_at"],
+    )
+    new = market.loc[eligible].copy()
     if new.empty:
         return new
     state = five_regimes(market).reindex(new.index)
@@ -144,13 +144,19 @@ def refresh(venue="binance"):
         scored = pd.DataFrame()
     if not scored.empty:
         scored = scored.loc[scored.timestamp.ge(committed - PUBLICATION_WINDOW)]
+    _, capture = prefill_opportunities(
+        market, now, committed, started, PUBLICATION_WINDOW,
+        model_start=bundle["frozen_at"], model_active=committed < bundle["expires_at"],
+    )
     evidence = save_and_settle(journal, venue, [scored], measured, committed, revision, HORIZON)
+    current, history = shadow_revision_history(evidence, revision)
     report = {
         "published_at_kst": committed.isoformat(), "model_revision": revision,
         "frozen_at_kst": bundle["frozen_at"].isoformat(), "expires_at_kst": bundle["expires_at"].isoformat(),
         "market_last_observed_kst": market.timestamp.max().isoformat() if not market.empty else None,
-        "status": "shadow_only" if active else "expired_model_settlement_only",
-        "venue": venue, "criteria": bundle["criteria"], "prospective": shadow_performance(evidence),
+        "status": "shadow_only" if committed < bundle["expires_at"] else "expired_model_settlement_only",
+        "venue": venue, "criteria": bundle["criteria"], "prospective": current, "prospective_history": history,
+        "capture_audit": capture,
         "projected_regime_policy": "fixed_probability" if venue == "bithumb" else "fixed_probability_and_positive_forecast",
     }
     write_json(report_path, report)

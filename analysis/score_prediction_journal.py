@@ -76,8 +76,9 @@ def record_entry_signals(connection, exchange, tape, observed_at, published_at, 
             ((str(row.quote_time), float(row.quote_price), exchange, str(row.signal_at), row.ticker)
              for row in fills.itertuples(index=False)),
         )
-        pending = pending.merge(fills[["signal_at", "ticker", "quote_time"]], on=["signal_at", "ticker"], how="left")
-        pending["fill_time"] = pending.fill_time.fillna(pending.quote_time)
+        matched = fills[["signal_at", "ticker", "quote_time"]].rename(columns={"quote_time": "matched_fill_time"})
+        pending = pending.merge(matched, on=["signal_at", "ticker"], how="left")
+        pending["fill_time"] = pending.fill_time.fillna(pending.pop("matched_fill_time"))
     pending["target"] = pending.fill_time + HORIZON
     mature = pending[pending.target.le(observed_at - MATCH_TOLERANCE)]
     if not mature.empty:

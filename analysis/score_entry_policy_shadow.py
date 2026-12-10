@@ -89,8 +89,8 @@ def save_and_settle(path, exchange, publications, settled, now, revision, horizo
         )
         records = pd.read_sql_query(
             "SELECT signal_at, verdict, regime, incumbent_score, cost_win_probability, expected_net, "
-            "empirical_accepted, projected_accepted, net_pct, published_at, fill_at FROM policy_signal "
-            "WHERE exchange=? AND model_revision=?",
-            database, params=(exchange, revision),
+            "empirical_accepted, projected_accepted, net_pct, published_at, fill_at, model_revision FROM policy_signal "
+            "WHERE exchange=? ORDER BY signal_at, ticker",
+            database, params=(exchange,),
         )
     return records

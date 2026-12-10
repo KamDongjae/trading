@@ -241,8 +241,30 @@ def observed_target(values):
     }
 
 
+def score_win_order(rows, score, context=()):
+    """Measure how often a winning signal outranks a losing signal in the same context."""
+    known = rows.dropna(subset=[score, "net_pct"])
+    groups = (known.groupby(list(context), sort=False, dropna=False, observed=True)
+              if context else [(None, known)])
+    comparable = signals = pairs = 0
+    correct = 0.0
+    for _, group in groups:
+        wins = group.net_pct.gt(0)
+        nwin, nloss = int(wins.sum()), int((~wins).sum())
+        if not nwin or not nloss:
+            continue
+        ranks = group[score].rank(method="average")
+        correct += float(ranks[wins].sum()) - nwin * (nwin + 1) / 2
+        pairs += nwin * nloss
+        signals += len(group)
+        comparable += 1
+    return {"comparable_contexts": comparable, "comparable_signals": signals,
+            "win_loss_pairs": pairs, "winning_score_higher_pct": 100 * correct / pairs if pairs else None}
+
+
 def prospective_score_readback(rows):
     report = {}
+    context = tuple(key for key in ("decision_period", "model_revision", "regime", "verdict") if key in rows)
     for name, key, scale in (("incumbent", "incumbent_score", 1), ("candidate", "cost_win_probability", 100)):
         values = rows[[key, "net_pct"]].dropna().copy()
         values[key] = values[key].astype(float) * scale
@@ -251,16 +273,24 @@ def prospective_score_readback(rows):
             rank = float(values[key].corr(values.net_pct, method="spearman"))
         buckets = values[key].clip(0, 99.999).floordiv(10).mul(10).astype(int)
         report[name] = {"matched_score_outcomes": len(values), "spearman_score_to_net": rank,
+                        "winning_score_order_within_context": score_win_order(rows, key, context),
                         "bands": {str(band): observed_target(group.net_pct)
                                   for band, group in values.groupby(buckets)}}
     return report
+
+
+def pre_entry_mask(records):
+    published = pd.to_datetime(records.published_at, format="ISO8601")
+    fill = pd.to_datetime(records.fill_at, format="ISO8601")
+    return records.net_pct.notna() & published.lt(fill)
 
 
 def shadow_performance(records):
     published = pd.to_datetime(records.published_at, format="ISO8601")
     fill = pd.to_datetime(records.fill_at, format="ISO8601")
     settled = records.net_pct.notna()
-    pre_entry = records.loc[settled & published.lt(fill)]
+    signal = pd.to_datetime(records.signal_at, format="ISO8601")
+    pre_entry = records.loc[pre_entry_mask(records)].assign(decision_period=signal.dt.floor("3D"))
     result = {
         "published": len(records), "settled": int(settled.sum()), "pre_entry_settled": len(pre_entry),
         "after_entry_settled": int((settled & published.ge(fill)).sum()),
@@ -280,6 +310,23 @@ def shadow_performance(records):
             "by_regime": {state: observed_target(sample.loc[sample.regime.eq(state), "net_pct"]) for state in STATES},
         }
     return result
+
+
+def shadow_revision_history(records, revision):
+    current = records.loc[records.model_revision.eq(revision)]
+    cumulative = shadow_performance(records)
+    pre_entry = records.loc[pre_entry_mask(records)]
+    by_revision = {}
+    for model, rows in records.groupby("model_revision", sort=False):
+        sample = pre_entry.loc[pre_entry.model_revision.eq(model)]
+        by_revision[model] = {
+            "published": len(rows), "settled": int(rows.net_pct.notna().sum()),
+            "logged_4h": performance(sample.net_pct),
+            "empirical_4h": performance(sample.loc[sample.empirical_accepted.eq(1), "net_pct"]),
+            "projected_4h": performance(sample.loc[sample.projected_accepted.eq(1), "net_pct"]),
+        }
+    cumulative["by_model_revision"] = by_revision
+    return shadow_performance(current), cumulative
 
 
 def main():
@@ -315,7 +362,7 @@ def main():
             result, publications = walk(dataset, matured_signals, args.start, observed, pending)
             if args.shadow:
                 rows = save_and_settle(path, venue, publications, dataset, kst_now(), revision, HORIZON)
-                result["prospective"] = shadow_performance(rows)
+                result["prospective"], result["prospective_history"] = shadow_revision_history(rows, revision)
             report["exchanges"][venue] = result
             write_json(args.output, report)
             print(venue, result["evaluated_signals"],

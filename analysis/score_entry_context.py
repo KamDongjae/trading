@@ -19,6 +19,26 @@ def new_entry_signals(market):
     return directional & market.verdict.ne(previous) & (seen.isna() | seen.ge(pd.Timedelta(hours=6)))
 
 
+def prefill_opportunities(market, observed, publication, started, window, *, model_start=None, model_active=True):
+    """Partition visible signal edges by whether we can still publish before their next quote."""
+    signals = new_entry_signals(market) & market.timestamp.between(started, observed)
+    latest = market.loc[market.timestamp.le(observed)].groupby("ticker").timestamp.max()
+    states = pd.Series("eligible_at_poll", index=market.index)
+    states = states.mask(market.timestamp.lt(publication - window), "outside_publication_window")
+    states = states.mask(market.timestamp.lt(market.ticker.map(latest)), "later_quote_already_visible")
+    if model_start is not None:
+        states = states.mask(market.timestamp.lt(model_start), "before_model_freeze")
+    if not model_active:
+        states.loc[:] = "model_expired"
+    counts = states.loc[signals].value_counts()
+    reasons = ("eligible_at_poll", "later_quote_already_visible", "outside_publication_window",
+               "before_model_freeze", "model_expired")
+    return signals & states.eq("eligible_at_poll"), {
+        "observed_signal_edges_in_loaded_tape_since_start": int(signals.sum()),
+        **{name: int(counts.get(name, 0)) for name in reasons},
+    }
+
+
 def five_regimes(data):
     momentum = data.groupby("timestamp").chg_30m_pct.transform("median")
     names = data.regime.replace({"상승장": "up", "하락장": "down", "횡보장": "range"})
