@@ -262,12 +262,13 @@ def main(ledger, refs, proof):
                                      "instrument on its side and the same modeled costs, price path and four-hour hold.")})
 
 
-def arguments():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(description=__doc__, *, include_audit_only=True):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--proposal-cache", type=Path, required=True)
     parser.add_argument("--expanded-cache", type=Path, required=True)
     parser.add_argument("--funding-cache", type=Path, required=True)
-    parser.add_argument("--audit-only", action="store_true")
+    if include_audit_only:
+        parser.add_argument("--audit-only", action="store_true")
     return parser.parse_args()
 
 
