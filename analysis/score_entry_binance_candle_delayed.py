@@ -47,7 +47,7 @@ def attach_delayed_outcomes(rows):
         parts.append(quote_windows(bars, group.timestamp))
     windows = pd.concat(parts).reindex(rows.index)
     _, original = study.archive.entry_returns(rows.verdict, windows.entry_0, windows.exit_0)
-    _, delayed = study.archive.entry_returns(rows.verdict, windows.entry_1, windows.exit_1)
+    gross, delayed = study.archive.entry_returns(rows.verdict, windows.entry_1, windows.exit_1)
     same_year = (rows.complete_at + HOUR).lt(pd.to_datetime((years + 1).astype(str), format="%Y"))
     matched = pd.Series(np.isclose(original, rows.net_pct, rtol=0, atol=1e-10), index=rows.index)
     valid = same_year & windows.both_windows_complete & matched
@@ -64,7 +64,7 @@ def attach_delayed_outcomes(rows):
     accepted = rows.loc[valid]
     result = accepted.assign(signal_at=accepted.timestamp, timestamp=accepted.timestamp + HOUR,
                              complete_at=accepted.complete_at + HOUR, original_net_pct=accepted.net_pct,
-                             net_pct=delayed.loc[valid])
+                             gross_pct=gross.loc[valid], net_pct=delayed.loc[valid])
     return result, days
 
 
@@ -133,9 +133,9 @@ def monthly_test(scored):
         admitted = apply_rules(offered, cuts)
         pieces.append(admitted)
         logs.append({"month_kst": started.isoformat(), "qualified_cuts": {"/".join(cell): cut for cell, cut in cuts.items()},
-                     "past_closed_rows": len(older), "last_known_outcome_kst": older.complete_at.max().isoformat(),
+                     "past_closed_rows": len(older), "last_known_outcome_kst": older.complete_at.max().isoformat() if len(older) else None,
                      "accepted": len(admitted)})
-    return pd.concat(pieces), logs
+    return (pd.concat(pieces) if pieces else holdout.iloc[:0]), logs
 
 
 def sample_report(rows):

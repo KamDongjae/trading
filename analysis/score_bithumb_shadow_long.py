@@ -38,6 +38,49 @@ def choose_by_recent_regime(base, challenger):
     )
 
 
+def rank_at_entry(anchors, quotes, slots, as_of, features):
+    quote_times = quotes[["timestamp"]].drop_duplicates().rename(columns={"timestamp": "fill_time"})
+    deadlines = anchors[["timestamp", "earliest"]].drop_duplicates()
+    rounds = pd.merge_asof(deadlines, quote_times, left_on="earliest", right_on="fill_time",
+                           direction="forward", tolerance=pd.Timedelta(minutes=8)).dropna(subset=["fill_time"])
+    entries = anchors.merge(rounds[["timestamp", "fill_time"]], on="timestamp", validate="many_to_one").merge(
+        quotes.rename(columns={"timestamp": "fill_time", "price": "fill_price"}),
+        on=["fill_time", "ticker"], validate="many_to_one",
+    )
+    entries["entry_move"] = 100 * (entries.fill_price / entries.price - 1)
+    entries["market_move"] = entries.groupby("timestamp").entry_move.transform("median")
+    entries["relative_move"] = entries.entry_move - entries.market_move
+    fields = [*features, "entry_move", "market_move", "relative_move"]
+    entries = attach_outcomes(entries, quotes, as_of)
+    test = entries[entries.timestamp.isin(slots)].copy()
+    test["entry_cost_win"] = np.nan
+    test["entry_expected_net"] = np.nan
+    for start in sorted(test.timestamp.dt.floor("7D").unique()):
+        past = entries[entries.target.le(start - pd.Timedelta(minutes=7)) & entries.net_4h.notna()]
+        active = test.timestamp.between(start, start + pd.Timedelta(days=7), inclusive="left")
+        labels = past.net_4h.gt(0)
+        if len(past) < 500 or labels.nunique() < 2:
+            continue
+        probability = HistGradientBoostingClassifier(max_iter=55, max_leaf_nodes=9, min_samples_leaf=100,
+                                                     l2_regularization=1.0, early_stopping=False)
+        expectancy = HistGradientBoostingRegressor(max_iter=55, max_leaf_nodes=9, min_samples_leaf=100,
+                                                    l2_regularization=1.0, early_stopping=False)
+        with threadpool_limits(limits=3):
+            probability.fit(past[fields], labels)
+            expectancy.fit(past[fields], past.net_4h.clip(-8, 8))
+            inputs = test.loc[active, fields]
+            test.loc[active, "entry_cost_win"] = probability.predict_proba(inputs)[:, 1]
+            test.loc[active, "entry_expected_net"] = expectancy.predict(inputs)
+    test["entry_win_and_net"] = .5 * (
+        test.groupby("timestamp").entry_cost_win.rank(pct=True)
+        + test.groupby("timestamp").entry_expected_net.rank(pct=True)
+    )
+    policies = {"entry_long_score_control": "long_score", "entry_cost_win": "entry_cost_win",
+                "entry_expected_net": "entry_expected_net", "entry_win_and_net": "entry_win_and_net"}
+    return {name: test.sort_values([field, "ticker"], ascending=[False, True]).drop_duplicates("timestamp")
+            for name, field in policies.items()}
+
+
 def evaluate(market, as_of):
     columns = ["long_score", "short_score", "rsi", "rsi_delta", "atr_pct", "exp4", "chg_30m_pct", "vol_z"]
     quotes = market[["timestamp", "ticker", "price"]]
@@ -54,6 +97,7 @@ def evaluate(market, as_of):
         relative_columns.append(rank)
     frame[relative_columns] = frame[relative_columns].replace([np.inf, -np.inf], np.nan)
     frame["earliest"] = frame.timestamp + pd.Timedelta(minutes=7)
+    anchors = frame[["timestamp", "earliest", "ticker", "price", "state", *relative_columns]]
     frame = pd.merge_asof(
         frame, quotes.rename(columns={"timestamp": "fill_time", "price": "fill_price"}),
         left_on="earliest", right_on="fill_time", by="ticker", direction="forward",
@@ -104,11 +148,14 @@ def evaluate(market, as_of):
     picks = {col: testing.sort_values([col, "ticker"], ascending=[False, True]).drop_duplicates("timestamp")
              for col in ("long_score", "cost_win", "regime_cost_win", "relative_net_rank", "rank_and_cost_win")}
     picks["recent_regime_switch"], switches = choose_by_recent_regime(picks["long_score"], picks["regime_cost_win"])
+    picks.update(rank_at_entry(anchors, quotes, slots, as_of, relative_columns))
     base = picks["long_score"].set_index("timestamp")
+    entry_base = picks["entry_long_score_control"].set_index("timestamp").reindex(base.index)
     last = base.index.max() - pd.Timedelta(days=7)
     report = {}
     for name, rows in picks.items():
-        rows = rows.set_index("timestamp")
+        rows = rows.set_index("timestamp").reindex(base.index)
+        rows["state"] = rows.state.fillna(base.state)
         common = base.net_4h.notna() & rows.net_4h.notna()
         by_regime = {str(key): summary(group) for key, group in rows.groupby("state")}
         report[name] = {
@@ -119,6 +166,12 @@ def evaluate(market, as_of):
         }
         stats = report[name]
         stats["target_met"] = stats["retention_pct"] >= 80 and (stats["net_win_pct"] or 0) > 55
+        if name.startswith("entry_"):
+            same = entry_base.net_4h.notna() & rows.net_4h.notna()
+            stats["same_entry_comparison"] = {
+                "matched": int(same.sum()), "baseline_wins": int(entry_base.loc[same, "net_4h"].gt(0).sum()),
+                "candidate_wins": int(rows.loc[same, "net_4h"].gt(0).sum()),
+            }
     return {"as_of_kst": str(as_of), "slots": len(slots), "recent_regime_switch_changes": switches, "policies": report}
 
 
@@ -129,7 +182,7 @@ def scheduled_shadow(cutoff, previous):
         if path.is_file():
             cached = json.loads(path.read_text(encoding="utf-8"))
     lag = pd.Timedelta(hours=5)
-    if cached and "rank_and_cost_win" in cached.get("policies", {}):
+    if cached and "entry_win_and_net" in cached.get("policies", {}):
         previous_cutoff = pd.Timestamp(cached["as_of_kst"])
         if (previous_cutoff - lag).floor("4h") == (cutoff - lag).floor("4h"):
             return cached
