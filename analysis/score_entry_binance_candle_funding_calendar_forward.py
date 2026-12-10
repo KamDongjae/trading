@@ -9,7 +9,7 @@ import pandas as pd
 
 import score_entry_binance_candle_funding_forward as funding
 from score_entry_binance_candle_funding_weekly_forward import WEEK, regime
-from score_entry_net_policy_audit import TARGET, kst_now, observed_target
+from score_entry_net_policy_audit import TARGET, kst_now, observed_target, score_win_order
 from simulation_review import write_json
 
 
@@ -38,6 +38,16 @@ def registered_at(journal, revision, observed):
         db.execute(SCHEMA)
         db.execute("INSERT OR IGNORE INTO funding_calendar_paper_trial VALUES(?,?)", (revision, observed.isoformat()))
         return pd.Timestamp(db.execute("SELECT started_at FROM funding_calendar_paper_trial WHERE revision=?", (revision,)).fetchone()[0])
+
+
+def score_quality(offered):
+    settled = offered.loc[offered.settled_at.notna() & offered.net_pct.notna()]
+    by_context = {f"{state}/{side}": funding.audit.score_accuracy(settled.loc[settled.market_regime.eq(state) & settled.verdict.eq(side)], "probability")
+                  for state in funding.audit.REGIMES for side in funding.audit.SIDES}
+    return {"all_settled_offers": funding.audit.score_accuracy(settled, "probability"),
+            "at_or_above_55": funding.audit.score_accuracy(settled.loc[settled.probability.ge(TARGET)], "probability"),
+            "winner_score_order": score_win_order(settled, "probability", ("block_start", "market_regime", "verdict")),
+            "by_regime_and_direction": by_context}
 
 
 def compare(official, extra, snapshots, start, observed):
@@ -79,9 +89,10 @@ def compare(official, extra, snapshots, start, observed):
         clock = pd.Timestamp(row["signal_at_kst"])
         row["booked_in_original"] = clock in earlier.index
         row["booked_in_expanded"] = clock in wider.index
-    funnel = {}
+    funnel, quality = {}, {}
     for name, bought in (("original", earlier), ("observed", active)):
         scanned = visible.loc[visible.cohort.eq(name)]
+        quality[name] = score_quality(scanned)
         funnel[name] = {"verified_clocks_after_start": int(offers.cohort.eq(name).sum()), "covered_by_weekly_plan": len(scanned),
                         "above_55_percent": int(scanned.probability.ge(TARGET).sum()), "passed_weekly_rule": int(candidates.cohort.eq(name).sum()),
                         "booked": len(bought), "settled": int(bought.settled_at.notna().sum())}
@@ -102,7 +113,7 @@ def compare(official, extra, snapshots, start, observed):
     by_context = {f"{state}/{side}": regime.outcomes(wider.loc[wider.market_regime.eq(state) & wider.verdict.eq(side)])
                   for state in funding.audit.REGIMES for side in funding.audit.SIDES}
     return {"funnel": funnel, "duplicate_clock_observations_ignored": len(after_start) - len(offers),
-            "recent_55_candidates": recent,
+            "recent_55_candidates": recent, "score_quality_before_wick_and_capacity": quality,
             "original_weekly": regime.outcomes(earlier), "expanded_weekly": expanded_stats,
             "added_observation_positions": regime.outcomes(active), "displaced_original_positions": regime.outcomes(displaced),
             "expanded_by_regime_and_direction": by_context,
