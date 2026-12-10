@@ -25,7 +25,7 @@ FEATURES = [*MONOTONIC, "relative_confirmation_pct", "atr_pct", "relative4", "ma
             "volume_ratio", "short_origin", *movement.STATE_FEATURES]
 
 
-def opportunities(panel, models, start):
+def opportunities(panel, models, start, *, include_short_only=False):
     eligible = panel.loc[panel.market_regime.isin(cohort.QUANTILES) & panel.verdict.isin(SIDES)]
     with threadpool_limits(limits=4):
         first, second = [cohort.study.score(eligible, item) for item in models]
@@ -43,8 +43,16 @@ def opportunities(panel, models, start):
     long_source = later.loc[later.verdict.eq("LONG") & later.native_tail]
     long_book = pd.concat([cohort.execution.DISJOINT(group) for _, group in long_source.groupby([long_source.timestamp.dt.year, "market_regime"])])
     clocks = pd.MultiIndex.from_frame(long_book[["timestamp", "market_regime"]])
-    short = later.loc[later.verdict.eq("SHORT") & pd.MultiIndex.from_frame(later[["timestamp", "market_regime"]]).isin(clocks)]
-    return pd.concat([long_book, short]).sort_values("timestamp"), {f"{state}/{side}": value for (state, side), value in cut.items()}
+    short_source = later.loc[later.verdict.eq("SHORT")]
+    on_long_calendar = pd.MultiIndex.from_frame(short_source[["timestamp", "market_regime"]]).isin(clocks)
+    baseline = pd.concat([long_book, short_source.loc[on_long_calendar]])
+    if include_short_only:
+        tail = short_source.loc[short_source.native_tail]
+        short_book = pd.concat([cohort.execution.DISJOINT(group) for _, group in tail.groupby([tail.timestamp.dt.year, "market_regime"])])
+        short_clocks = pd.MultiIndex.from_frame(short_book[["timestamp", "market_regime"]])
+        outside_long_calendar = short_book.loc[~short_clocks.isin(clocks)]
+        baseline = pd.concat([baseline.assign(outside_long_calendar=False), outside_long_calendar.assign(outside_long_calendar=True)])
+    return baseline.sort_values("timestamp"), {f"{state}/{side}": value for (state, side), value in cut.items()}
 
 
 def load_paths(selected, *, fourth_minute=False, extra_features=None):
@@ -184,20 +192,21 @@ def experiment(selected, calibration, boundary, incumbent_models=None):
             "common_clocks": measure_match(books, boundary, False), "common_clocks_both_native_tails": measure_match(books, boundary, True)}
 
 
-def modern_clocks():
+def modern_clocks(*, include_short_only=False):
     current = joblib.load(cohort.study.CACHE)["rows"]
     bundles = [joblib.load(path) for path in (cohort.forward.BUNDLE, cohort.forward.EXTENDED_BUNDLE)]
-    return opportunities(current, [r["models"] for r in bundles], cohort.START)
+    return opportunities(current, [r["models"] for r in bundles], cohort.START, include_short_only=include_short_only)
 
 
-def earlier_clocks():
+def earlier_clocks(*, include_short_only=False):
     prior = vintage.vintage.load_earlier()
     known = prior.loc[prior.complete_at.lt(vintage.START)]
     annual = pd.concat([cohort.study.year_rows(year) for year in (2023, 2024)], ignore_index=True)
     with threadpool_limits(limits=4):
         short, _ = cohort.study.fit_models(known.loc[known.timestamp.ge("2022-01-01")])
         long, _ = cohort.study.fit_models(known)
-    return opportunities(pd.concat([known, annual], ignore_index=True), (short, long), vintage.START)
+    return opportunities(pd.concat([known, annual], ignore_index=True), (short, long), vintage.START,
+                         include_short_only=include_short_only)
 
 
 def main():

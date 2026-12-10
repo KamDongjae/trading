@@ -28,15 +28,17 @@ OPPORTUNITY_FLOORS = (.55, .65, .75, .85)
 EXECUTION = two.cohort.execution
 
 
-def pair_features(quoted):
+def pair_features(quoted, *, allow_single=False):
     index = pd.MultiIndex.from_frame(quoted[two.KEY], names=["clock_key", "regime_key"])
     quoted = quoted.set_axis(index)
     long = quoted.loc[quoted.verdict.eq("LONG")]
     short = quoted.loc[quoted.verdict.eq("SHORT")]
     if not (long.index.is_unique and short.index.is_unique):
         raise ValueError("A clock must have at most one proposal from each native direction")
-    common = long.index.intersection(short.index, sort=False)
-    native = pd.concat([long.loc[common], short.loc[common]], keys=two.SIDES, names=["origin_key"])
+    if not allow_single:
+        common = long.index.intersection(short.index, sort=False)
+        long, short = long.loc[common], short.loc[common]
+    native = pd.concat([long, short], keys=two.SIDES, names=["origin_key"])
     side = np.where(native.verdict.eq("LONG"), 1, -1)
     ticker = native.assign(abs_two=native.confirmation_pct.abs(), abs_four=native.prefill_move_pct.abs(),
                            abs_market_four=native.prefill_market_pct.abs(), signed_four=side * native.prefill_move_pct,
@@ -44,6 +46,8 @@ def pair_features(quoted):
                            cost_sized_move=native.long_return.gt(0) | native.short_return.gt(0), win_native=native.net_pct.gt(0))
     if (ticker.long_return.gt(0) & ticker.short_return.gt(0)).any():
         raise ValueError("The same instrument cannot profit on both sides under the tested costs")
+    if allow_single:
+        return ticker.replace([np.inf, -np.inf], np.nan), available_clock_features(ticker)
     long = ticker.loc["LONG"]
     short = ticker.loc["SHORT"].loc[long.index]
     if not long.timestamp.equals(short.timestamp) or not long.complete_at.equals(short.complete_at):
@@ -54,6 +58,21 @@ def pair_features(quoted):
     clock["ticker_spread"] = (long.prefill_move_pct - short.prefill_move_pct).abs()
     clock["any_net_win"] = long.cost_sized_move | short.cost_sized_move
     return ticker.replace([np.inf, -np.inf], np.nan), clock.replace([np.inf, -np.inf], np.nan)
+
+
+def available_clock_features(ticker):
+    group = ticker.groupby(level=["clock_key", "regime_key"], sort=False)
+    time_fields = ["timestamp", "signal_at", "complete_at"]
+    if group[time_fields].nunique().gt(1).any(axis=None):
+        raise ValueError("All available proposals must share one entry and settlement clock")
+    clock = group[[*time_fields, "market_regime", *STATES]].first()
+    for field in ("atr_pct", "volume_ratio", "abs_two", "abs_four", "abs_market_four"):
+        clock[field] = group[field].max().where(group[field].count().eq(group.size()))
+    moves = group.prefill_move_pct
+    clock["candidate_count"] = group.size()
+    clock["ticker_spread"] = (moves.max() - moves.min()).where(moves.count().eq(group.size()))
+    clock["any_net_win"] = group.cost_sized_move.any()
+    return clock.replace([np.inf, -np.inf], np.nan)
 
 
 def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_fields=DIRECTION, clock_fields=CLOCK_MOVES,
