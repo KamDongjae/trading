@@ -13,6 +13,7 @@ chart_forecast.py
 """
 import argparse
 import json
+import logging
 import os
 import pickle
 import sys
@@ -464,7 +465,15 @@ def predict_live(*, include_entry_signals=False):
     frames, funding = fetch_live(as_of=as_of)
     features = set(M['features'])
     required = features | (set(entry_model['features']) if entry_model is not None else set())
-    context = bool(required.intersection(VOLATILITY_FEATS + MARKET_FEATS))
+    shadow = None
+    if include_entry_signals and entry_model is not None:
+        try:
+            import chart_forecast_entry_shadow as shadow_module
+            if shadow_module.ARTIFACT.is_file():
+                shadow = shadow_module
+        except (ImportError, OSError):
+            logging.getLogger(__name__).warning('모의진입 비교 모듈 로딩 실패', exc_info=True)
+    context = shadow is not None or bool(required.intersection(VOLATILITY_FEATS + MARKET_FEATS))
     indicators = bool(required.intersection(pm.FEATURES))
     X = finish([frame_rows(d, tk, label=False, fr=funding.get(tk), context=context,
                            indicators=indicators).iloc[[-1]]
@@ -492,6 +501,11 @@ def predict_live(*, include_entry_signals=False):
             except (ValueError, KeyError, AttributeError):
                 pass
         R.attrs['entry_probabilities'] = entry_probabilities
+        if shadow is not None and entry_probabilities is not None:
+            try:
+                shadow.record(X, entry_probabilities, pd.Timestamp.now(tz='UTC'))
+            except Exception:
+                logging.getLogger(__name__).warning('모의진입 비교 기록 실패', exc_info=True)
     return X['ts'].max(), M['H'], R
 
 

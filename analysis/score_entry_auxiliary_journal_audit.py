@@ -14,7 +14,7 @@ from score_entry_directional_model_audit import same_count
 from score_entry_net_policy_audit import (
     BLOCK, EXCHANGES, MIN_CALIBRATION, ROOT, STATES, TARGET, kst_now, performance, score_win_order,
 )
-from score_entry_policy_stability_audit import START, choose_scores, policy_report, target_hit
+from score_entry_policy_stability_audit import START, choose_scores, policy_report
 from score_entry_relative_cut_audit import comparison_groups
 from score_entry_signal_model_audit import FIELD_NAMES
 from score_entry_signal_online import BITHUMB_REPORT, shadow_model_revision
@@ -211,15 +211,18 @@ def renewal_gate(predictions, block):
     candidate = check["all"]
     omissions = check["leave_one_selected_test_block_out"]
     reasons = []
+
+    def meets_target(stats):
+        return stats["n"] and stats["wins"] >= stats["n"] * TARGET - 1e-12 and stats["sum_net_pct"] > 0
+
     if candidate["n"] < MIN_CALIBRATION or len(omissions) < 2:
         reasons.append("too_few_selected_signals_or_blocks")
-    if not candidate["n"] or candidate["win_pct"] < TARGET * 100 or candidate["sum_net_pct"] <= 0:
+    if not meets_target(candidate):
         reasons.append("coverage_cut_misses_win_or_profit_target")
-    if any(not result["n"] or result["win_pct"] < TARGET * 100 or result["sum_net_pct"] <= 0
-           for result in omissions.values()):
+    if any(not meets_target(result) for result in omissions.values()):
         reasons.append("target_fails_after_omitting_a_selected_block")
-    if (candidate["sum_net_pct"] < reference["sum_net_pct"] or
-            (reference["n"] and candidate["n"] and candidate["win_pct"] < reference["win_pct"])):
+    if (candidate["sum_net_pct"] + 1e-9 < reference["sum_net_pct"] or
+            candidate["wins"] * reference["n"] < reference["wins"] * candidate["n"]):
         reasons.append("below_fixed_baseline")
     return {"passed": not reasons, "reasons": reasons, "evaluated": len(complete),
             "candidate": candidate, "fixed_baseline": reference, "leave_one_selected_block_out": omissions}

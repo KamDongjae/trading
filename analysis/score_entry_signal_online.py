@@ -3,12 +3,14 @@ import argparse
 import hashlib
 from io import BytesIO
 import os
+import sqlite3
 import time
 
 import joblib
 import pandas as pd
 
-from score_entry_context import five_regimes, prefill_opportunities, snapshot_regimes
+from score_entry_context import five_regimes, new_entry_signals, prefill_opportunities, snapshot_regimes
+from score_entry_context_calibration import BITHUMB_CONTEXT_TRIAL
 from score_entry_coverage_shadow import readback as coverage_readback
 from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_revision_history
 from score_entry_opportunity_audit import (
@@ -24,6 +26,7 @@ REPORT = ROOT / "results/score_entry_signal_shadow_binance.json"
 BITHUMB_REPORT = ROOT / "results/score_entry_signal_shadow_bithumb.json"
 LOOKBACK = pd.Timedelta(hours=12)
 PUBLICATION_WINDOW = pd.Timedelta(minutes=15)
+NATIVE_JOURNALS = {"binance": "signal_outcomes_verdict_binance.csv", "bithumb": "signal_outcomes_verdict.csv"}
 
 
 def recent_file(path, cutoff):
@@ -134,6 +137,35 @@ def shadow_model_revision(bundle, venue):
     return hashlib.sha256((revision + f":{venue}_prefill_v1").encode()).hexdigest()
 
 
+def native_signal_readback(path, market, observed, started):
+    try:
+        native = pd.read_csv(path, usecols=["start", "ticker", "direction"]).rename(
+            columns={"start": "timestamp", "direction": "verdict"},
+        )
+        native.timestamp = pd.to_datetime(native.timestamp, errors="raise")
+    except (OSError, ValueError) as error:
+        return {"status": "unavailable", "error": str(error)}
+    start = max(started, observed - LOOKBACK)
+    native = native.loc[native.timestamp.between(start, observed)].drop_duplicates()
+    tape = market.loc[market.verdict.isin(("LONG", "SHORT")), ["timestamp", "ticker", "verdict"]].copy()
+    tape["previous_same_direction"] = tape.groupby(["ticker", "verdict"]).timestamp.shift()
+    tape["canonical_signal"] = new_entry_signals(market).reindex(tape.index)
+    rows = native.merge(tape, on=["timestamp", "ticker", "verdict"], how="left", validate="one_to_one")
+    gap = rows.timestamp - rows.previous_same_direction
+    status = pd.Series("same_direction_not_a_new_edge", index=rows.index)
+    status = status.mask(rows.canonical_signal.isna(), "not_matched_to_loaded_tape")
+    status = status.mask(gap.lt(pd.Timedelta(hours=6)), "inside_six_hour_cooldown")
+    status = status.mask(rows.canonical_signal.eq(True), "canonical_signal")
+    rows = rows.assign(
+        disposition=status,
+        timestamp=rows.timestamp.dt.strftime("%Y-%m-%dT%H:%M:%S"),
+        previous_same_direction=rows.previous_same_direction.dt.strftime("%Y-%m-%dT%H:%M:%S").fillna(""),
+    )
+    latest = rows.sort_values(["timestamp", "ticker"]).tail(5)
+    return {"status": "available", "native_signals": len(rows), "disposition_counts": status.value_counts().to_dict(),
+            "recent_verdicts": latest[["timestamp", "ticker", "verdict", "previous_same_direction", "disposition"]].to_dict("records")}
+
+
 def refresh(venue="binance"):
     now = kst_now()
     report_path = REPORT if venue == "binance" else BITHUMB_REPORT
@@ -169,13 +201,15 @@ def refresh(venue="binance"):
         "status": "shadow_only" if committed < bundle["expires_at"] else "expired_model_settlement_only",
         "venue": venue, "criteria": bundle["criteria"], "prospective": current, "prospective_history": history,
         "capture_audit": capture,
+        "native_signal_readback": native_signal_readback(ROOT / NATIVE_JOURNALS[venue], market, now, started),
         "projected_regime_policy": "fixed_probability" if venue == "bithumb" else "fixed_probability_and_positive_forecast",
     }
     if venue == "bithumb":
-        try:
-            report["coverage_trials"] = coverage_readback(journal, venue, evidence, committed, revision)
-        except (KeyError, TypeError, ValueError) as error:
-            report["coverage_trial_error"] = str(error)
+        for trial, label in ((venue, "coverage"), (BITHUMB_CONTEXT_TRIAL, "context_calibration")):
+            try:
+                report[f"{label}_trials"] = coverage_readback(journal, trial, evidence, committed, revision)
+            except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+                report[f"{label}_trial_error"] = str(error)
     write_json(report_path, report)
     print(report["published_at_kst"], report["status"], report["prospective"]["published"],
           report["prospective"]["pre_entry_settled"], flush=True)

@@ -59,18 +59,23 @@ def _bar_outcomes(bars, signal_times, hold=24, stop=STOP):
     return result
 
 
-def add_outcomes(rows, history=HISTORY, holds=HOLDS):
+def add_outcomes(rows, history=HISTORY, holds=HOLDS, *, allow_missing_history=False):
     """Check paths on an hourly index; a missing candle invalidates an outcome."""
     rows = rows.reset_index(drop=True).copy()
     timestamps = pd.DatetimeIndex(rows['ts'])
     grouping = rows.groupby('ticker', sort=False).indices
     columns = ['gross', 'exit_hour', 'stopped', 'hold_only', 'mae']
-    outcomes = {h: np.empty((len(rows), len(columns)), dtype='float32') for h in holds}
+    outcomes = {h: np.full((len(rows), len(columns)), np.nan, dtype='float32') for h in holds}
     for ticker, positions in grouping.items():
-        bars = pd.read_csv(
-            history / f'binance_{ticker}_1h.csv', parse_dates=['ts_kst'],
-            usecols=['ts_kst', 'open', 'high', 'close'],
-        ).drop_duplicates('ts_kst', keep='last').set_index('ts_kst').sort_index()
+        try:
+            bars = pd.read_csv(
+                history / f'binance_{ticker}_1h.csv', parse_dates=['ts_kst'],
+                usecols=['ts_kst', 'open', 'high', 'close'],
+            ).drop_duplicates('ts_kst', keep='last').set_index('ts_kst').sort_index()
+        except FileNotFoundError:
+            if not allow_missing_history:
+                raise
+            continue
         ts = timestamps[positions]
         bars = bars.loc[ts.min():ts.max() + max(holds) * cf.HOUR].asfreq('h')
         for h, output in outcomes.items():

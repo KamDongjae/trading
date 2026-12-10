@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import pickle
+import sqlite3
 
 import joblib
 import numpy as np
@@ -306,36 +307,85 @@ def main():
     parser.add_argument("--as-of", type=pd.Timestamp)
     parser.add_argument("--output", type=lambda p: ROOT / p, default=ROOT / "results/score_entry_opportunity_audit.json")
     parser.add_argument("--freeze-bithumb", action="store_true")
+    parser.add_argument("--renew-coverage", action="store_true", help="On a new block, validate and register the shadow cutoff.")
     parser.add_argument("--upbit-official-recovery", action="store_true")
     args = parser.parse_args()
     if args.freeze_bithumb and args.as_of is not None:
         parser.error("--freeze-bithumb needs the current KST clock; omit --as-of")
     if args.freeze_bithumb and args.upbit_official_recovery:
         parser.error("Keep Upbit official-quote recovery separate from the frozen Bithumb candidate")
+    if args.renew_coverage and not args.freeze_bithumb:
+        parser.error("--renew-coverage requires --freeze-bithumb")
     if args.freeze_bithumb:
         bithumb_score_recipe()
     now = args.as_of if args.as_of is not None else kst_now()
+    coverage_renewal = None
+    coverage_error = None
+    context_renewal = None
+    context_error = None
+    renewal_market = None
+    if args.renew_coverage:
+        from score_entry_coverage_shadow import registration
+        from score_entry_signal_online import BITHUMB_REPORT, shadow_model_revision
+
+        journal = BITHUMB_REPORT.with_suffix(".sqlite")
+        block = args.start + ((now - args.start) // BLOCK) * BLOCK
+        try:
+            existing = registration(journal, "bithumb", block)
+            if existing is not None:
+                coverage_renewal = {"status": "already_registered", **existing}
+        except (OSError, sqlite3.Error) as error:
+            coverage_error = error
     venues, regimes = [], {}
     with threadpool_limits(limits=4):
         for venue in EXCHANGES:
-            tape, audit = prepare(venue, now, use_official_upbit_exits=args.upbit_official_recovery)
+            market = None
+            if venue == "bithumb" and args.renew_coverage and coverage_renewal is None and coverage_error is None:
+                renewal_market = market = read_market(venue, now)
+            tape, audit = prepare(venue, now, use_official_upbit_exits=args.upbit_official_recovery, market=market)
             venues.append(tape)
             regimes[venue] = audit
             print("Observed", venue, len(tape), audit, flush=True)
         data = pd.concat(venues, ignore_index=True)
         results, criteria, scored = evaluate(data, args.start, now)
         bundle = freeze_bithumb(data, scored, args.start, now) if args.freeze_bithumb else None
+        if args.renew_coverage:
+            from score_entry_context_calibration import register_bithumb
+
+            try:
+                frozen = joblib.load(BITHUMB_BUNDLE)
+                context_renewal = register_bithumb(journal, scored, block=frozen["block_start"],
+                                                   revision=shadow_model_revision(frozen, "bithumb"),
+                                                   frozen_at=kst_now(), expires=frozen["expires_at"])
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+                context_error = error
+        if coverage_renewal is not None:
+            active_revision = shadow_model_revision(joblib.load(BITHUMB_BUNDLE), "bithumb")
+            if coverage_renewal["score_revision"] != active_revision:
+                coverage_renewal["status"] = "registered_score_replaced"
+        if renewal_market is not None:
+            from score_entry_auxiliary_journal_audit import renew_coverage
+            try:
+                coverage_renewal = renew_coverage(data, renewal_market, now, journal=journal)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+                coverage_error = error
     report = {
         "start_kst": args.start.isoformat(), "observed_at_kst": now.isoformat(),
         "target_win_rate": TARGET,
         "method": "Chronological 3-day logged signals only. Predict cost-sized move, then direction conditional on movement. Compare observed same-time 4h net return in both directions. Alternative direction is research only.",
         "regime_snapshot_audit": regimes, "venues": results, "criteria": criteria,
         "bithumb_shadow_bundle": bundle, "upbit_official_exit_recovery": args.upbit_official_recovery,
+        "coverage_renewal": coverage_renewal if coverage_error is None else {"status": "error", "message": str(coverage_error)},
+        "context_renewal": context_renewal if context_error is None else {"status": "error", "message": str(context_error)},
     }
     write_json(args.output, report)
     for venue, item in results.items():
         print(venue, item["movement_diagnostics"], [(name, x["total"]["n"], x["total"]["win_pct"],
               x["total"]["mean_net_pct"]) for name, x in item["policies"].items()], flush=True)
+    if coverage_error is not None:
+        raise RuntimeError("Bithumb score refreshed, but coverage trial renewal failed") from coverage_error
+    if context_error is not None:
+        raise RuntimeError("Bithumb score refreshed, but context calibration registration failed") from context_error
 
 
 if __name__ == "__main__":

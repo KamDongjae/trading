@@ -67,8 +67,8 @@ def feature_rows(venue, market, snapshots):
     return result
 
 
-def fit(training):
-    fields = list(FIELD_NAMES)
+def fit(training, *, fields=FIELD_NAMES, sample_weight=None):
+    fields = list(fields)
     outcome = training.logged_net
     win = outcome.gt(0)
     if len(training) < MIN_CALIBRATION or win.nunique() < 2:
@@ -79,23 +79,27 @@ def fit(training):
     )
     probability = transform(LogisticRegression(C=.10, max_iter=300))
     estimate = transform(Ridge(alpha=22))
-    probability.fit(training[fields], win)
-    estimate.fit(training[fields], outcome.clip(-12, 12))
+    if sample_weight is None:
+        probability.fit(training[fields], win)
+        estimate.fit(training[fields], outcome.clip(-12, 12))
+    else:
+        probability.fit(training[fields], win, logisticregression__sample_weight=sample_weight)
+        estimate.fit(training[fields], outcome.clip(-12, 12), ridge__sample_weight=sample_weight)
     return probability, estimate
 
 
-def predict(fitted, future):
+def predict(fitted, future, *, fields=FIELD_NAMES):
     probability, estimate = fitted
-    fields = list(FIELD_NAMES)
+    fields = list(fields)
     return np.column_stack((probability.predict_proba(future[fields])[:, 1], estimate.predict(future[fields])))
 
 
-def blend(future, pooled, own, own_count):
-    base = predict(pooled, future)
+def blend(future, pooled, own, own_count, *, fields=FIELD_NAMES):
+    base = predict(pooled, future, fields=fields)
     if own is None:
         return base
     weight = own_count / (own_count + 48)
-    return (1 - weight) * base + weight * predict(own, future)
+    return (1 - weight) * base + weight * predict(own, future, fields=fields)
 
 
 def market_stats(frame, flag):
