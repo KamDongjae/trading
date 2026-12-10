@@ -1,11 +1,12 @@
 """Confirm weekly Binance entries using only the first two closed minute candles."""
 import numpy as np
 import pandas as pd
+from scipy.special import expit
 from sklearn.ensemble import HistGradientBoostingClassifier
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_marginal_risk_gate as risk
-from score_entry_context_calibration import weighted_windows
+from score_entry_context_calibration import fit_cells, offsets, weighted_windows
 from score_entry_net_policy_audit import TARGET, observed_target, score_win_order
 from score_entry_opportunity_audit import fit_classifier
 from simulation_review import write_json
@@ -120,6 +121,45 @@ def best_prior_global_guard(past, current):
     return {"calibration_2025": best, "holdout_2026": risk.compare_guard(current, current.loc[current[field].le(limit)])}
 
 
+def calibrate(known, offered, field, *, contextual):
+    history = known.assign(probability=known[field], logged_net=known.net_pct)
+    pooled, table = fit_cells(history)
+    if contextual:
+        shifts = [table[state][side]["shift"] for state, side in zip(offered.market_regime, offered.verdict)]
+    else:
+        shifts = pooled
+    scored = offered.assign(probability=expit(offsets(offered[field]) + shifts))
+    return scored, {"overall_log_odds_shift": pooled, "by_regime_and_direction": table if contextual else {}}
+
+
+def evaluate_probability_cut(baseline, offers):
+    accepted = offers.loc[offers.probability.ge(TARGET)]
+    report = risk.compare_guard(baseline, accepted)
+    report["brier_all_offers"] = float(np.mean((offers.probability - offers.net_pct.gt(0)) ** 2))
+    report["accepted_mean_probability"] = float(accepted.probability.mean()) if len(accepted) else None
+    return report
+
+
+def calibration_trials(scored, past, current):
+    stages = current.signal_at.dt.to_period("M").dt.start_time
+    result = {}
+    for field in ("probability", "confirmed_win_probability"):
+        reports = {}
+        for name, contextual in (("frozen_pooled", False), ("frozen_context", True)):
+            offers, rules = calibrate(past, current, field, contextual=contextual)
+            reports[name] = {"trained_using_2025_only": rules, "holdout_2026": evaluate_probability_cut(current, offers)}
+        pieces, timeline = [], []
+        for started, offered in current.groupby(stages, sort=True):
+            earlier = scored.loc[scored.complete_at.lt(started) & scored.signal_at.ge(started - pd.DateOffset(months=12))]
+            offers, rules = calibrate(earlier, offered, field, contextual=True)
+            pieces.append(offers)
+            timeline.append({"month_kst": started.isoformat(), "last_closed_before_month_kst": earlier.complete_at.max().isoformat() if len(earlier) else None,
+                             "prior_finished_offers": len(earlier), "rules": rules})
+        reports["monthly_context"] = {"decisions": timeline, "holdout_2026": evaluate_probability_cut(current, pd.concat(pieces))}
+        result[field] = reports
+    return result
+
+
 def main():
     history, _, _ = execution.read_reference()
     later, receipt = minute.weekly_admissions()
@@ -140,6 +180,7 @@ def main():
     monthly, timeline = risk.monthly_profiles(scored, current, cases=GATES, local_regimes=True)
     variants["monthly_side_and_regime"] = {"decisions": timeline, "holdout_2026": risk.compare_guard(current, monthly)}
     best_effort = best_prior_global_guard(past, current)
+    calibrated = calibration_trials(scored, past, current)
     controls = {"2025_original": execution.report_sample(past), "2026_original": execution.report_sample(current),
                 "fixed_adjusted_55_2025": risk.compare_guard(past, past.loc[past.confirmed_win_probability.ge(TARGET)]),
                 "fixed_adjusted_55_2026": risk.compare_guard(current, current.loc[current.confirmed_win_probability.ge(TARGET)])}
@@ -155,17 +196,24 @@ def main():
                         "source_coverage": sources, "available_records": {"training_2024": len(training), "2025": len(past), "2026": len(current)},
                         "unmatched_price_windows": len(missing), "unavailable_confirmation_windows": unavailable,
                         "score_audit": diagnostics, "benchmarks": controls, "guard_trials": variants,
+                        "pre_entry_probability_recalibration": calibrated,
                         "highest_prior_net_diagnostic_only": best_effort, "frozen_guard_15m_sensitivity_2026": stress,
                         "protocol": ("Use only the first two fully closed minute candles of the same admitted ticker and BTC, with a five-minute "
                                      "signal-to-fill budget. Hold exactly four hours and use unchanged costs. Fit the monotone confirmation model and "
                                      "the univariate probability recalibration using only 2024 resolved outcomes. Apply both unchanged to 2025 and 2026. "
                                      "Freeze side or side-and-regime gates in 2025 after the original profit, count, 55% and calendar-month-omission checks. "
-                                     "Separately update contextual rules using outcomes with closure timestamps before each month. Test holdout gates "
+                                     "Separately update contextual rules using outcomes with closure timestamps before each month. Recalibrate both "
+                                     "the original and confirmation probabilities with the same window-weighted log-odds procedure, frozen from "
+                                     "2025 onward or updated monthly using earlier settled signals. Test holdout gates "
                                      "at the same modeled execution, report reassigned and overlapping slots, and apply the frozen gates again at a 15-minute fill. "
                                      "The largest-net alternative is reported for diagnosis even when it fails the qualification checks. No live fills are claimed.")})
     for key, result in variants.items():
         sample = result["holdout_2026"]["per_signal"]["one_position"]
         print(key, sample["n"], sample["wins"], round(sample["sum_net_pct"], 2), flush=True)
+    for field, result in calibrated.items():
+        print(field, "calibrated", {key: (item["holdout_2026"]["per_signal"]["one_position"]["n"],
+                                          round(item["holdout_2026"]["per_signal"]["one_position"]["sum_net_pct"], 2))
+                                    for key, item in result.items()}, flush=True)
 
 
 if __name__ == "__main__":
