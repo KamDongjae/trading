@@ -19,6 +19,7 @@ OUTPUT = archive.ROOT / "results/score_entry_binance_candle_entry_price_limit.js
 END = movement.HOLDOUT
 HOUR = pd.Timedelta(hours=1)
 START_MINUTE = 5
+PREFILL_LEAD_MINUTES = 1
 FILLS = (5, 15, 30)
 LIMITS = (-.35, -.20, -.10, 0., .10, .20, .35, .50)
 CONFIRMATION_FLOORS = (0., .15, .30, .50, .65, .80, 1.)
@@ -206,7 +207,13 @@ def movement_book():
         scored = movement.forecast(labeled.loc[labeled.complete_at.lt(movement.CALIBRATION)], labeled.loc[labeled.signal_at.ge(movement.CALIBRATION)])
     admitted = scored.loc[scored.probability.ge(TARGET)]
     old = admitted.assign(timestamp=admitted.signal_at)
-    return build_book(old, quotes, observations.assign(confirmation_pct=observations.confirmation_pct * long_short_sign(old))), {
+    book = build_book(old, quotes, observations.assign(confirmation_pct=observations.confirmation_pct * long_short_sign(old)))
+    # The bar starting at minute three is fully closed one minute before the modeled fill.
+    known = book.signal_at + pd.Timedelta(minutes=START_MINUTE - PREFILL_LEAD_MINUTES - 1)
+    days = (known - minute.KST).dt.strftime("%Y-%m-%d")
+    book["fourth_minute_close"] = [frames[(symbol, day)].at[stamp, "close"]
+                                   for symbol, day, stamp in zip(book.contract, days, known, strict=True)]
+    return book, {
         "source": stats, "quote_gaps": len(missing), "feature_gaps": len(gaps), "revisions": versions, "clock_book_fingerprint": fingerprint}
 
 

@@ -1,4 +1,4 @@
-"""Track the fixed 0.5% direction confirmation against the same 55% paper forecasts."""
+"""Compare two timings of 0.5% movement confirmation on the same paper forecasts."""
 import argparse
 from collections import Counter
 from contextlib import closing
@@ -31,6 +31,8 @@ DB = ROOT / "results/score_entry_binance_candle_movement_forward.sqlite"
 REPORT = DB.with_suffix(".json")
 FEATURE_WINDOW = pd.Timedelta(minutes=confirmation.FEATURE_MINUTES)
 FILL_DELAY = pd.Timedelta(minutes=price_limit.START_MINUTE)
+MINUTE = pd.Timedelta(minutes=1)
+PREFILL_LEAD = price_limit.PREFILL_LEAD_MINUTES * MINUTE
 HOLD = pd.Timedelta(minutes=minute.HOLD_MINUTES)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS movement_signal (
@@ -59,6 +61,21 @@ CREATE TABLE IF NOT EXISTS movement_signal (
     UNIQUE(revision, signal_at, regime),
     CHECK (published_at IS NULL OR published_at < fill_at),
     CHECK (settled_at IS NULL OR (published_at IS NOT NULL AND settled_at >= complete_at))
+);
+CREATE TABLE IF NOT EXISTS movement_prefill_plan (
+    revision TEXT PRIMARY KEY,
+    registered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS movement_prefill_decision (
+    revision TEXT NOT NULL REFERENCES movement_prefill_plan(revision),
+    signal_id INTEGER NOT NULL REFERENCES movement_signal(id),
+    bar_closed_at TEXT NOT NULL,
+    acknowledged_at TEXT,
+    fill_at TEXT NOT NULL,
+    signed_move_pct REAL NOT NULL,
+    qualified INTEGER NOT NULL CHECK (qualified IN (0, 1)),
+    PRIMARY KEY(revision, signal_id),
+    CHECK (acknowledged_at >= bar_closed_at AND acknowledged_at < fill_at)
 );
 """
 
@@ -185,6 +202,42 @@ def publish(db, plan, row, observed, fetch, exchange_clock):
     return bool(acknowledged.rowcount)
 
 
+def register_prefill(db, plan, now):
+    metadata = plan["metadata"]
+    cut = metadata["direction_move_pct"]
+    revision = joblib.hash((metadata["revision"], "closed_one_minute_bar", PREFILL_LEAD, TARGET, cut))
+    db.execute("INSERT OR IGNORE INTO movement_prefill_plan VALUES(?, ?)", (revision, now.isoformat()))
+    db.commit()
+    registered = db.execute("SELECT registered_at FROM movement_prefill_plan WHERE revision=?", (revision,)).fetchone()[0]
+    return {"revision": revision, "registered_at_kst": registered, "direction_move_pct": cut,
+            "reference_known_before_fill_minutes": price_limit.PREFILL_LEAD_MINUTES}
+
+
+def record_prefill(db, policy, row, observed, fetch, exchange_clock):
+    fill = pd.Timestamp(row["fill_at"])
+    ready = fill - PREFILL_LEAD
+    if (row["published_at"] is None or row["signal_at"] <= policy["registered_at_kst"]
+            or row["probability"] < TARGET or not ready <= observed < fill):
+        return False
+    price = float(fetch(row["contract"], ready - MINUTE, 1, observed).close.iat[0])
+    if not np.isfinite(price) or price <= 0:
+        raise ValueError("The fourth closed minute has no usable reference price")
+    signed_move = {"LONG": 1, "SHORT": -1}[row["verdict"]] * 100 * (price / row["anchor_price"] - 1)
+    qualified = signed_move >= policy["direction_move_pct"] - 1e-10
+    db.execute("INSERT OR IGNORE INTO movement_prefill_decision VALUES(?,?,?,NULL,?,?,?)",
+               (policy["revision"], row["id"], ready.isoformat(), row["fill_at"], signed_move, int(qualified)))
+    db.commit()
+    # Acquire exchange-time proof after the decision itself is on disk.
+    sealed = max(kst_now(), exchange_clock())
+    if not ready <= sealed < fill:
+        return False
+    cursor = db.execute("""UPDATE movement_prefill_decision SET acknowledged_at=?
+                         WHERE revision=? AND signal_id=? AND acknowledged_at IS NULL""",
+                        (sealed.isoformat(), policy["revision"], row["id"]))
+    db.commit()
+    return bool(cursor.rowcount)
+
+
 def settle(db, plan, now, fetch):
     errors = []
     rows = db.execute("""SELECT * FROM movement_signal WHERE revision=? AND published_at IS NOT NULL AND complete_at<=?
@@ -213,7 +266,7 @@ def settle(db, plan, now, fetch):
     return errors
 
 
-def summarize(db, plan, scan, errors, now):
+def summarize(db, plan, prefill, scan, errors, now):
     rows = pd.read_sql_query("SELECT * FROM movement_signal WHERE revision=?", db, params=(plan["metadata"]["revision"],))
     published = rows.published_at.notna()
     matured = rows.loc[rows.net_pct.notna()].copy()
@@ -223,10 +276,24 @@ def summarize(db, plan, scan, errors, now):
     matured["market_regime"] = matured.regime
     base = matured.loc[matured.probability.ge(TARGET)]
     filtered = base.loc[base.entered_confirmation.eq(1)]
+    decisions = pd.read_sql_query("""SELECT signal_id AS id, qualified FROM movement_prefill_decision
+                                     WHERE revision=? AND acknowledged_at IS NOT NULL""", db, params=(prefill["revision"],))
+    comparable = base.merge(decisions, on="id", validate="one_to_one")
+    required = rows.loc[published & pd.to_numeric(rows.probability).ge(TARGET) & rows.signal_at.gt(prefill["registered_at_kst"])]
+    due = required.loc[pd.to_datetime(required.fill_at, format="ISO8601").le(now)]
+    early = comparable.loc[comparable.qualified.eq(1)]
+    prefill_result = {
+        "plan": prefill, "recorded_before_fill": len(decisions), "qualified_before_fill": int(decisions.qualified.sum()),
+        "expired_without_completed_decision": int((~due.id.isin(decisions.id)).sum()),
+        "settled_on_common_decision_clocks": len(comparable), "fixed_55": execution.report_sample(comparable),
+        "fixed_55_with_direction_confirmation": execution.report_sample(early),
+        "fixed_55_with_confirmation_at_modeled_fill": execution.report_sample(comparable.loc[comparable.entered_confirmation.eq(1)]),
+    }
     return {"stage": "prospective_movement_confirmation_paper", "observed_at_kst": now.isoformat(), "plan": plan["metadata"], "scan": scan,
             "opportunity_clocks_recorded": len(rows), "published_before_fill": int(published.sum()), "settled": len(matured),
             "expired_unpublished": int((~published & pd.to_datetime(rows.fill_at, format="ISO8601").le(now)).sum()),
             "fixed_55": execution.report_sample(base), "fixed_55_with_direction_confirmation": execution.report_sample(filtered),
+            "one_minute_before_fill": prefill_result,
             "win_pair_order": score_win_order(matured, "probability", ("block_start", "market_regime", "verdict")),
             "quote_errors_this_poll": dict(Counter(errors))}
 
@@ -247,6 +314,7 @@ def refresh():
     with closing(sqlite3.connect(DB, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
+        prefill = register_prefill(db, plan, kst_now())
         try:
             signal, candidates, catalog, frames, info = history.scan()
             cached = (frames, info["warm_cache_parity"])
@@ -279,8 +347,28 @@ def refresh():
                     if attempt or kst_now() + pd.Timedelta(seconds=2) >= pd.Timestamp(latest["fill_at"]):
                         break
                     time.sleep(2)
+        unmeasured = db.execute("""SELECT s.* FROM movement_signal s
+                                    LEFT JOIN movement_prefill_decision p ON p.signal_id=s.id AND p.revision=?
+                                    WHERE s.revision=? AND s.published_at IS NOT NULL AND s.probability>=?
+                                    AND s.signal_at>? AND s.fill_at>? AND p.acknowledged_at IS NULL
+                                    ORDER BY s.signal_at DESC LIMIT 1""", (prefill["revision"], plan["metadata"]["revision"], TARGET,
+                                                                        prefill["registered_at_kst"], kst_now().isoformat())).fetchone()
+        if unmeasured is not None:
+            fill = pd.Timestamp(unmeasured["fill_at"])
+            delay = (fill - PREFILL_LEAD - kst_now()).total_seconds()
+            if delay > 0:
+                time.sleep(delay + .25)
+            for attempt in range(2):
+                try:
+                    info["prefill_recorded"] = record_prefill(db, prefill, unmeasured, kst_now(), quotes.fetch_closed, exchange_clock)
+                    break
+                except (ValueError, requests.RequestException, RuntimeError) as error:
+                    errors.append(type(error).__name__)
+                    if attempt or kst_now() + pd.Timedelta(seconds=2) >= fill:
+                        break
+                    time.sleep(2)
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
-        report = summarize(db, plan, info, errors, kst_now())
+        report = summarize(db, plan, prefill, info, errors, kst_now())
     write_json(REPORT, report)
     if cached is not None:
         try:
