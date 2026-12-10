@@ -1344,6 +1344,7 @@ class TradingClient:
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_DIRECTION_P = 0.75
     CF_MAX_PER_HOUR = 3
+    CF_AUTO_REFRESH_SEC = 15 * 60
     # 두 자동진입에 적용하는 기본 가격 손절률. 설정에서 변경할 수 있다.
     AUTO_PRICE_STOP_PCT = 20
 
@@ -1376,6 +1377,8 @@ class TradingClient:
         self.cf_tree.tag_configure("short", foreground="#e04040")
         self.cf_tree.bind("<Double-1>", self._cf_dblclick)
         self._cf_bar = None
+        self._cf_signal_bar = None
+        self._cf_last_run_at = None
         self._cf_retry_at = 0.0
         self._cf_busy = False
         self._cf_result = None
@@ -1398,10 +1401,15 @@ class TradingClient:
         try:
             now = self._cf_now_kst()
             bar = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
-            if now.minute >= 1 and self._cf_bar != bar and time.monotonic() >= self._cf_retry_at:
+            tick = time.monotonic()
+            if self.auto_cfg.get('cf_on'):
+                due = self._cf_last_run_at is None or tick - self._cf_last_run_at >= self.CF_AUTO_REFRESH_SEC
+            else:
+                due = self._cf_bar != bar
+            if due and now.minute >= 1 and tick >= self._cf_retry_at:
                 self._cf_run()
         finally:
-            self.root.after(60000, self._cf_tick)
+            self.root.after(15000, self._cf_tick)
 
     @staticmethod
     def _cf_now_kst():
@@ -1411,6 +1419,7 @@ class TradingClient:
         if self._cf_busy:
             return
         self._cf_busy = True
+        self._cf_last_run_at = time.monotonic()
         self._cfg(self._cf_info, text="예측 계산 중…", fg="#555555")
 
         def work():
@@ -1483,17 +1492,23 @@ class TradingClient:
                                f" / 롱 {sum(v[0] == 'long' for v in entry_sig.values())}")
         self._cfg(self._cf_info, fg="#555555",
                   text=f"기준봉 {ts:%m-%d %H:%M} KST · 다음 {h}h 시장대비 · {len(rows)}종목 · "
-                       f"급락 후보≥{ps:g} {n_s}{entry_info}")
-        if self._cf_bar == ts:
-            return
-        consecutive = self._cf_bar == ts - timedelta(hours=1)
+                       f"급락 후보≥{ps:g} {n_s}{entry_info} · 갱신 {now:%H:%M}")
         self._cf_bar = ts
         self._cf_retry_at = 0
-        prev = self._cf_prev
-        self._cf_prev = ({(c, v[0]) for c, v in entry_sig.items()}
-                         if entry_p is not None or 'entry_probabilities' not in R.attrs else None)
-        if self._cf_prev is None:
+        if self._cf_signal_bar == ts or (entry_p is None and 'entry_probabilities' in R.attrs):
             return
+        consecutive = self._cf_signal_bar == ts - timedelta(hours=1)
+        enabled = self.auto_cfg.get('cf_on')
+        prev = self._cf_prev
+        current = {(coin, side) for coin, (side, _) in entry_sig.items()}
+        market_rows = []
+        if enabled and consecutive and prev is not None and current - prev:
+            market_rows, _ = self._status_rows("binance")
+            if not market_rows or any(row.get("interval") != "1h" for row in market_rows):
+                self._cfg(self._cf_info, text="예측 갱신 완료 · 바이낸스 1시간 시세 대기 중", fg="#555555")
+                return
+        self._cf_signal_bar = ts
+        self._cf_prev = current
         new = []
         now_ts = time.time()
         for ticker, (side, probability) in entry_sig.items():
@@ -1501,14 +1516,11 @@ class TradingClient:
             if prev is not None and (ticker, side) not in prev and not recent:
                 new.append((ticker, side.upper(), probability))
         self._save_auto_seen()
-        if not self.auto_cfg.get('cf_on') or not consecutive or not new:
-            return
-        rows, _ = self._status_rows("binance")
-        if not rows or any(row.get("interval") != "1h" for row in rows):
+        if not enabled or not consecutive or not new:
             return
         new.sort(key=lambda item: (-item[2], item[0]))
         self._submit_auto_signals("binance", [(ticker, side) for ticker, side, _ in new[:self.CF_MAX_PER_HOUR]],
-                                  {row["ticker"]: row for row in rows}, source="예측")
+                                  {row["ticker"]: row for row in market_rows}, source="예측")
 
     # ── [2026-11-26 수동, 사용자 요청] 상황 탭 ─────────────────────────
     # 빗썸·업비트·바이낸스 스냅샷을 모두 읽어서, 지금 롱/숏 판정이 떠 있는 코인(→ 자동진입 가능 여부)과
