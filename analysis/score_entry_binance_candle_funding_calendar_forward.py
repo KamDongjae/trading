@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS funding_calendar_paper_trial (
 )
 """
 INCLUDED = frozenset({"below_hourly_tail", "regime_slot_occupied"})
+ADDITIONAL_SCORE_FLOORS = (.60, .625)
 
 
 def connect_readonly(path):
@@ -50,7 +51,57 @@ def score_quality(offered):
             "by_regime_and_direction": by_context}
 
 
-def compare(official, extra, snapshots, start, observed):
+def settlement_delta(reference, challenger, observed):
+    original_due, trial_due = [rows.loc[rows.complete_at.le(observed)] for rows in (reference, challenger)]
+    overdue = sum(int((rows.settled_at.isna() | rows.net_pct.isna()).sum()) for rows in (original_due, trial_due))
+    comparable = overdue == 0 and len(trial_due) > 0
+    delta = float(trial_due.net_pct.sum() - original_due.net_pct.sum()) if comparable else None
+    months = sorted(set(original_due.block_start.unique()) | set(trial_due.block_start.unique()))
+    omit = {}
+    if comparable:
+        for month in months:
+            base = original_due.loc[original_due.block_start.ne(month), "net_pct"]
+            trial = trial_due.loc[trial_due.block_start.ne(month), "net_pct"]
+            omit[month.strftime("%Y-%m")] = {"net_delta_pct": float(trial.sum() - base.sum()), "expanded": observed_target(trial)}
+    return overdue, delta, omit
+
+
+def score_thresholds(visible, candidates, start, observed):
+    def latest(rows):
+        return rows.loc[rows.signal_at.gt(start) & rows.sealed_at.gt(start)]
+
+    source = latest(candidates)
+    original = source.loc[source.cohort.eq("original")]
+    extra = source.loc[source.cohort.eq("observed")]
+    baseline = regime.EXECUTION.DISJOINT(original)
+    full = regime.EXECUTION.DISJOINT(source)
+    probes = latest(visible)
+    settled = probes.loc[probes.cohort.eq("observed") & probes.settled_at.notna() & probes.net_pct.notna()]
+    arms = {}
+    for floor in ADDITIONAL_SCORE_FLOORS:
+        above = extra.loc[extra.probability.ge(floor)]
+        booked = regime.EXECUTION.DISJOINT(pd.concat([original, above]))
+        additions = booked.loc[booked.cohort.eq("observed")]
+        displaced = baseline.loc[~baseline.index.isin(booked.index)]
+        stats = regime.outcomes(booked)
+        additional_stats = regime.outcomes(additions)
+        overdue, delta, omit = settlement_delta(baseline, booked, observed)
+        _, delta_vs_floor, _ = settlement_delta(full, booked, observed)
+        arms[f"{100 * floor:g}"] = {"probability_floor": floor, "eligible_extra_candidates": len(above),
+                                     "eligible_contexts": {f"{market}/{side}": int(count) for (market, side), count in
+                                                           above.groupby(["market_regime", "verdict"]).size().items()},
+                                     "verified_probe_accuracy": funding.audit.score_accuracy(settled.loc[settled.probability.ge(floor)], "probability"),
+                                     "book": stats, "additional_positions": additional_stats, "displaced_positions": regime.outcomes(displaced),
+                                     "overdue_settlements": overdue, "matured_net_delta_vs_original_pct": delta,
+                                     "matured_net_delta_vs_expanded_55_pct": delta_vs_floor, "matured_omit_each_month": omit,
+                                     "passes_forward_validation": bool(stats["passes_forward_validation"] and additional_stats["passes_forward_validation"]
+                                                                       and delta is not None and delta > 0. and len(omit) >= 2
+                                                                       and all(item["net_delta_pct"] > 0. for item in omit.values()))}
+    return {"registered_at_kst": start.isoformat(), "observable_extra_clocks": int(probes.cohort.eq("observed").sum()),
+            "original_weekly": regime.outcomes(baseline), "expanded_55": regime.outcomes(full), "thresholds_pct": arms}
+
+
+def compare(official, extra, snapshots, start, observed, *, threshold_start=None):
     """Book both paper portfolios from a flat position at trial registration."""
     official = regime.normalize_book(official, observed).assign(cohort="original", observation_reason=None)
     extra = regime.normalize_book(extra, observed).assign(cohort="observed")
@@ -96,29 +147,22 @@ def compare(official, extra, snapshots, start, observed):
         funnel[name] = {"verified_clocks_after_start": int(offers.cohort.eq(name).sum()), "covered_by_weekly_plan": len(scanned),
                         "above_55_percent": int(scanned.probability.ge(TARGET).sum()), "passed_weekly_rule": int(candidates.cohort.eq(name).sum()),
                         "booked": len(bought), "settled": int(bought.settled_at.notna().sum())}
-    original_due, wider_due = [rows.loc[rows.complete_at.le(observed)] for rows in (earlier, wider)]
-    overdue = int(original_due.settled_at.isna().sum() + wider_due.settled_at.isna().sum())
-    settled_comparable = overdue == 0 and len(wider_due) > 0
-    delta = float(wider_due.net_pct.sum() - original_due.net_pct.sum()) if settled_comparable else None
-    months = sorted(set(original_due.block_start.unique()) | set(wider_due.block_start.unique()))
-    omit = {}
-    if settled_comparable:
-        for month in months:
-            base = original_due.loc[original_due.block_start.ne(month), "net_pct"]
-            trial = wider_due.loc[wider_due.block_start.ne(month), "net_pct"]
-            omit[month.strftime("%Y-%m")] = {"net_delta_pct": float(trial.sum() - base.sum()), "expanded": observed_target(trial)}
+    overdue, delta, omit = settlement_delta(earlier, wider, observed)
     expanded_stats = regime.outcomes(wider)
-    qualified = bool(settled_comparable and expanded_stats["passes_forward_validation"] and delta > 0.
+    qualified = bool(delta is not None and expanded_stats["passes_forward_validation"] and delta > 0.
                      and len(omit) >= 2 and all(item["net_delta_pct"] > 0. for item in omit.values()))
     by_context = {f"{state}/{side}": regime.outcomes(wider.loc[wider.market_regime.eq(state) & wider.verdict.eq(side)])
                   for state in funding.audit.REGIMES for side in funding.audit.SIDES}
-    return {"funnel": funnel, "duplicate_clock_observations_ignored": len(after_start) - len(offers),
+    result = {"funnel": funnel, "duplicate_clock_observations_ignored": len(after_start) - len(offers),
             "recent_55_candidates": recent, "score_quality_before_wick_and_capacity": quality,
             "original_weekly": regime.outcomes(earlier), "expanded_weekly": expanded_stats,
             "added_observation_positions": regime.outcomes(active), "displaced_original_positions": regime.outcomes(displaced),
             "expanded_by_regime_and_direction": by_context,
             "overdue_settlement_slots_across_both_books": overdue, "matured_net_delta_pct": delta, "matured_omit_each_month": omit,
             "passes_forward_validation": qualified}
+    if threshold_start is not None:
+        result["additional_score_comparison"] = score_thresholds(visible, candidates, threshold_start, observed)
+    return result
 
 
 def review(funding_report, primary, observation_report, observed_rows, now, *, journal, official_path=funding.DB):
@@ -138,11 +182,15 @@ def review(funding_report, primary, observation_report, observed_rows, now, *, j
     if not snapshots:
         return {"status": "awaiting_weekly_decisions"}
     start = registered_at(journal, revision, observed)
+    threshold_revision = sha256(json.dumps(("additional_score_floors_v1", revision, ADDITIONAL_SCORE_FLOORS)).encode()).hexdigest()
+    threshold_start = registered_at(journal, threshold_revision, observed)
+    comparison = compare(primary, observed_rows, snapshots, start, observed, threshold_start=threshold_start)
+    comparison["additional_score_comparison"]["revision"] = threshold_revision
     return {"status": "prospective_calendar_comparison", "revision": revision, "registered_at_kst": start.isoformat(),
             "observed_at_kst": observed.isoformat(), "original_weekly_revision": weekly["revision"],
             "win_floor": TARGET, "entry_delay_minutes": entry, "hold_minutes": hold, "position_limit": 1, "starts_flat": True,
             "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP,
-            **compare(primary, observed_rows, snapshots, start, observed)}
+            **comparison}
 
 
 def replay_current(control, plans, path, observed):
