@@ -14,7 +14,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as forward
-from score_entry_net_policy_audit import kst_now, observed_target, score_win_order
+from score_entry_net_policy_audit import STATES, kst_now, observed_target, score_win_order
 from simulation_review import write_json
 
 
@@ -220,6 +220,40 @@ def refresh_candles(frames, catalog, onboard, memes):
     return end, now, len(refresh), changed
 
 
+def execution_quotes(frames, ticker, started):
+    bars = frames.get(ticker)
+    if bars is None:
+        return np.nan, np.nan
+    candles = bars.reindex(pd.date_range(started, periods=4, freq="h"))[["open", "close", "volume"]]
+    if not (candles.gt(0) & np.isfinite(candles)).all().all():
+        return np.nan, np.nan
+    return float(candles.open.iat[0]), float(candles.close.iat[-1])
+
+
+def published_execution(recorded, frames, observed_at, threshold):
+    published = pd.to_datetime(recorded.published_at, format="ISO8601")
+    # Require the score before the next open and exclude earlier signals first seen in a later scan.
+    fresh = recorded.loc[published.ge(recorded.timestamp) & published.lt(recorded.timestamp + HOUR)].copy()
+    fresh["timestamp"] += HOUR
+    fresh["complete_at"] = fresh.timestamp + 4 * HOUR
+    due = fresh.loc[fresh.complete_at.le(observed_at)].copy()
+    quotes = pd.DataFrame([execution_quotes(frames, row.ticker, row.timestamp) for row in due.itertuples(index=False)],
+                          columns=["entry", "exit"], index=due.index, dtype=float)
+    _, due["net_pct"] = archive.entry_returns(due.verdict, quotes.entry, quotes.exit)
+    known = due.loc[due.net_pct.notna()]
+    accepted = known.loc[known.probability.ge(threshold)]
+    pending = fresh.loc[fresh.complete_at.gt(observed_at)]
+    return {"modeled_execution": "first_hour_open_strictly_after_score_publication_hold_4h",
+            "sealed_in_signal_hour": len(fresh), "excluded_outside_signal_hour": len(recorded) - len(fresh),
+            "settled": len(known), "due_missing_quotes": len(due) - len(known), "pending": len(pending),
+            "pending_55": int(pending.probability.ge(threshold).sum()), "all_outcomes": observed_target(known.net_pct),
+            "accepted_55": observed_target(accepted.net_pct),
+            "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
+            "accepted_55_by_regime": {state: observed_target(accepted.loc[accepted.market_regime.eq(state), "net_pct"])
+                                      for state in STATES if state != "unknown"},
+            "score_order": score_win_order(known, "probability", (*study.CONTEXT, "block_start"))}
+
+
 def settle_recorded(journal, frames, revision, observed_at):
     due = journal.execute("""
         SELECT signal_at, ticker, setup, verdict FROM paper_score
@@ -227,14 +261,9 @@ def settle_recorded(journal, frames, revision, observed_at):
     """, (revision, observed_at.isoformat())).fetchall()
     verified = []
     for signal_at, ticker, setup, verdict in due:
-        bars = frames.get(ticker)
-        if bars is None:
-            continue
-        times = pd.date_range(pd.Timestamp(signal_at), periods=4, freq="h")
-        candles = bars.reindex(times)
-        if not candles[["open", "close", "volume"]].gt(0).all().all():
-            continue
-        verified.append((signal_at, ticker, setup, verdict, float(candles.open.iat[0]), float(candles.close.iat[-1])))
+        entry, exit_ = execution_quotes(frames, ticker, pd.Timestamp(signal_at))
+        if np.isfinite(entry):
+            verified.append((signal_at, ticker, setup, verdict, entry, exit_))
     if verified:
         prices = pd.DataFrame(verified, columns=["signal_at", "ticker", "setup", "verdict", "entry", "exit"])
         _, prices["net"] = archive.entry_returns(prices.verdict, prices.entry, prices.exit)
@@ -245,9 +274,8 @@ def settle_recorded(journal, frames, revision, observed_at):
               for row in prices.itertuples(index=False)])
 
 
-def record_pre_settlement(scored, frames, plan, published_at, observed_at):
+def record_pre_settlement(scored, frames, plan, observed_at):
     revision = plan["revision"]
-    current = scored.loc[scored.complete_at.gt(published_at)]
     with closing(sqlite3.connect(publication_db, timeout=30)) as journal, journal:
         journal.execute("""
             CREATE TABLE IF NOT EXISTS paper_score (
@@ -257,6 +285,9 @@ def record_pre_settlement(scored, frames, plan, published_at, observed_at):
                 net_pct REAL, PRIMARY KEY (revision, signal_at, ticker, setup, verdict)
             )
         """)
+        journal.execute("BEGIN IMMEDIATE")
+        published_at = kst_now()
+        current = scored.loc[scored.complete_at.gt(published_at)]
         journal.executemany("""
             INSERT OR IGNORE INTO paper_score (revision, signal_at, ticker, setup, verdict, regime,
                                                 published_at, complete_at, probability)
@@ -264,9 +295,10 @@ def record_pre_settlement(scored, frames, plan, published_at, observed_at):
         """, [(revision, row.timestamp.isoformat(), row.ticker, row.setup, row.verdict, row.market_regime,
                published_at.isoformat(), row.complete_at.isoformat(), float(row.probability))
               for row in current.itertuples(index=False)])
+        journal.commit()
         settle_recorded(journal, frames, revision, observed_at)
         recorded = pd.read_sql_query("""
-            SELECT signal_at, complete_at, ticker, setup, verdict, regime AS market_regime, probability, net_pct
+            SELECT signal_at, complete_at, published_at, ticker, setup, verdict, regime AS market_regime, probability, net_pct
             FROM paper_score WHERE revision=?
         """, journal, params=(revision,))
     recorded["timestamp"] = pd.to_datetime(recorded.signal_at, format="ISO8601")
@@ -279,6 +311,7 @@ def record_pre_settlement(scored, frames, plan, published_at, observed_at):
             "all_outcomes": observed_target(known.net_pct), "accepted_55": observed_target(accepted.net_pct),
             "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
             "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
+            "after_publication_open": published_execution(recorded, frames, observed_at, plan["threshold"]),
             "score_order": score_win_order(known, "probability", (*study.CONTEXT, "block_start"))}
 
 
@@ -299,7 +332,7 @@ def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False, r
     scored = study.score(raw, saved["models"])
     settled = scored.loc[scored.complete_at.le(now) & scored.net_pct.notna()]
     accepted = settled.loc[settled.probability.ge(plan["threshold"])]
-    publications = {"pre_settlement": record_pre_settlement(scored, frames, plan, kst_now(), now)} if publish else {}
+    publications = {"pre_settlement": record_pre_settlement(scored, frames, plan, now)} if publish else {}
     return {**future, **publications, "status": "collecting" if len(settled) else "awaiting_settled_signals",
             "scored_signals": len(scored), "scored_settled": len(settled),
             "pending_55": int((scored.probability.ge(plan["threshold"]) & scored.complete_at.gt(now)).sum()),
@@ -309,13 +342,15 @@ def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False, r
             "score_order": score_win_order(settled, "probability", (*study.CONTEXT, "block_start"))}
 
 
-def agreement_metrics(plan, observed_at):
-    columns = ["signal_at", "complete_at", "ticker", "setup", "verdict", "market_regime", "probability", "net_pct", "extended_net"]
+def agreement_metrics(plan, frames, observed_at):
+    columns = ["signal_at", "complete_at", "published_at", "ticker", "setup", "verdict", "market_regime", "probability",
+               "net_pct", "extended_net"]
     joined = pd.DataFrame(columns=columns)
     if publication_db.is_file():
         with closing(sqlite3.connect(publication_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as journal:
             joined = pd.read_sql_query("""
                 SELECT a.signal_at, a.complete_at, a.ticker, a.setup, a.verdict, a.regime AS market_regime,
+                       max(a.published_at,b.published_at) AS published_at,
                        min(a.probability,b.probability) AS probability, a.net_pct, b.net_pct AS extended_net
                 FROM paper_score AS a JOIN paper_score AS b
                   ON b.revision=? AND a.signal_at=b.signal_at AND a.ticker=b.ticker AND a.setup=b.setup
@@ -336,6 +371,7 @@ def agreement_metrics(plan, observed_at):
             "both_settled": len(known), "pending_55": int(pending.sum()), "settlement_disagreements": int((~parity).sum()),
             "accepted_55": observed_target(accepted.net_pct), "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
             "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
+            "after_publication_open": published_execution(joined, frames, observed_at, plan["threshold"]),
             "score_order": score_win_order(known, "probability", (*study.CONTEXT, "block_start"))}
 
 
@@ -366,7 +402,7 @@ def compare_forward(saved, frames, onboard, memes, end, now):
             if ((plan["original_revision"], plan["extended_revision"]) != (original["revision"], challenger["revision"])
                     or plan["threshold"] != original["threshold"]):
                 raise ValueError("Active score revisions differ from the registered agreement trial")
-            report["agreement_trial"] = agreement_metrics(plan, now)
+            report["agreement_trial"] = agreement_metrics(plan, frames, now)
         except (KeyError, ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             report["agreement_trial"] = {"status": "unavailable", "failure": str(error)}
     return report

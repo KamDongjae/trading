@@ -33,12 +33,14 @@ def price_paths(year, rows):
             candles = usable.reindex(pd.date_range(stamp, periods=4, freq="h"))
             if candles.notna().all().all():
                 paths[key] = candles.to_numpy()
-                assert np.isclose(paths[key][0, 0], group.loc[key, "fill_price"], rtol=1e-10)
-                assert np.isclose(paths[key][-1, 3], group.loc[key, "exit_price"], rtol=1e-10)
+                if "fill_price" in group:
+                    assert np.isclose(paths[key][0, 0], group.loc[key, "fill_price"], rtol=1e-10)
+                if "exit_price" in group:
+                    assert np.isclose(paths[key][-1, 3], group.loc[key, "exit_price"], rtol=1e-10)
     return paths
 
 
-def exit_price(path, sign, take=None, stop=None):
+def exit_price(path, sign, take=None, stop=None, *, take_first=False):
     entry = path[0, 0]
     take_level = entry * (sign + take / 100) if take is not None else float("inf")
     stop_level = entry * (sign - stop / 100) if stop is not None else -float("inf")
@@ -51,15 +53,19 @@ def exit_price(path, sign, take=None, stop=None):
         if at_open >= take_level:
             return sign * take_level, hour, "take", False
         if worst <= stop_level:
-            return sign * stop_level, hour, "stop", best >= take_level
+            both = best >= take_level
+            if both and take_first:
+                return sign * take_level, hour, "take", True
+            return sign * stop_level, hour, "stop", both
         if best >= take_level:
             return sign * take_level, hour, "take", False
     return path[-1, 3], 4, "held_4h", False
 
 
-def simulate(rows, paths, take, stop):
+def simulate(rows, paths, take, stop, *, take_first=False):
     side = rows.verdict.map({"LONG": 1, "SHORT": -1})
-    result = pd.DataFrame([exit_price(paths[key], direction, take, stop) for key, direction in side.items()],
+    result = pd.DataFrame([exit_price(paths[key], direction, take, stop, take_first=take_first)
+                           for key, direction in side.items()],
                           columns=["barrier_exit", "reserved_hours", "exit_reason", "both_in_one_bar"], index=rows.index)
     _, net = entry_returns(rows.verdict, rows.fill_price, result.barrier_exit)
     return rows.assign(net_pct=net, complete_at=rows.timestamp + pd.to_timedelta(result.reserved_hours, unit="h"),
