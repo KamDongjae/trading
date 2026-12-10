@@ -13,6 +13,7 @@ from threadpoolctl import threadpool_limits
 import score_entry_binance_candle_funding_action_rank as rank
 import score_entry_binance_candle_funding_components as components
 import score_entry_binance_candle_funding_directional_confirmation as context
+import score_entry_binance_candle_funding_downside as downside
 import score_entry_binance_candle_funding_overlap as overlap
 import score_entry_binance_candle_funding_refresh_timing as timing
 from score_entry_context_calibration import weighted_windows
@@ -187,12 +188,8 @@ def compare(rows, prior, weekly, reference, year):
     return reports
 
 
-def main(proposal_cache, baseline_cache, expanded_cache):
+def score_archive(proposal_cache, expanded_cache):
     hashes, frozen, reference, counts = overlap.references(proposal_cache)
-    original = joblib.load(baseline_cache)
-    week = json.loads(timing.OUTPUT.read_text(encoding="utf-8"))
-    if any(value != hashes["funding_sha256"] for value in (original["source_sha256"], week["reference_sha256"])):
-        raise ValueError("Both registered benchmarks must match the frozen paired forecasts")
     pieces = []
     for year, base in sorted(frozen.items()):
         cached = overlap.cached_proposals(expanded_cache, year, hashes)
@@ -206,6 +203,44 @@ def main(proposal_cache, baseline_cache, expanded_cache):
         raise ValueError("The original and restored proposal sets must not duplicate any origin clock")
     with threadpool_limits(limits=2):
         scores, evidence = score_months(proposals)
+    return hashes, reference, scores, evidence
+
+
+def original_weekly(scores, weekly):
+    paired = scores.loc[scores[overlap.ORIGINAL]]
+    forecasts = {name: rank.best(prospective_actions(paired, name), "probability") for name in MODES}
+    comparisons = {}
+    for year, rows in forecasts["existing"].groupby(forecasts["existing"].signal_at.dt.year):
+        reference = weekly["results"][str(year)]
+        prior = rank.BOOK(downside.weekly_choices(rows.loc[rows.probability.ge(TARGET)], reference))
+        baseline = components.summarize(prior)
+        if baseline["portfolio"] != reference["policies"]["week_monday"]["one_position"]:
+            raise ValueError("The original weekly settlement book must reproduce the published rule")
+        modes = {"existing": {"portfolio": baseline, "net_delta_pct": 0.}}
+        for name in MODES[1:]:
+            history = forecasts[name]
+            offered = history.loc[history.signal_at.dt.year.eq(year) & history.probability.ge(TARGET)]
+            booked = rank.BOOK(rank.weekly_eligible(history, offered))
+            portfolio = components.summarize(booked)
+            months = sorted(set(prior.block_start.unique()) | set(booked.block_start.unique()))
+            omissions = {month.date().isoformat(): float(booked.loc[booked.block_start.ne(month), "net_pct"].sum()
+                                                        - prior.loc[prior.block_start.ne(month), "net_pct"].sum()) for month in months}
+            delta = float(booked.net_pct.sum() - prior.net_pct.sum())
+            modes[name] = {"portfolio": portfolio, "net_delta_pct": delta, "omit_each_month_delta_pct": omissions,
+                           "passes_relative_to_published": bool(portfolio["holdout_55_profit_and_omissions"] and delta > 0
+                                                                and omissions and min(omissions.values()) > 0)}
+        comparisons[str(year)] = modes
+        print(year, "original weekly results", {name: (v["portfolio"]["portfolio"]["n"], v["portfolio"]["portfolio"]["wins"],
+                                                        round(v["portfolio"]["portfolio"]["sum_net_pct"], 2)) for name, v in modes.items()}, flush=True)
+    return comparisons
+
+
+def main(proposal_cache, baseline_cache, expanded_cache):
+    hashes, reference, scores, evidence = score_archive(proposal_cache, expanded_cache)
+    original = joblib.load(baseline_cache)
+    week = json.loads(timing.OUTPUT.read_text(encoding="utf-8"))
+    if any(value != hashes["funding_sha256"] for value in (original["source_sha256"], week["reference_sha256"])):
+        raise ValueError("Both registered benchmarks must match the frozen paired forecasts")
     reports = {}
     for year, rows in scores.groupby(scores.signal_at.dt.year, sort=True):
         result = compare(rows, original["forecasts"][year], week["results"][str(year)], reference[str(year)], year)
@@ -215,7 +250,9 @@ def main(proposal_cache, baseline_cache, expanded_cache):
             long = value["sides"]["LONG"]
             print(year, mode, "longs above 55", long["55_before_wick"], "score order", long["score_order_same_instruments"]["winning_score_higher_pct"],
                   "combined", balance["n"], balance["wins"], round(balance["sum_net_pct"], 2), flush=True)
-    write_json(OUTPUT, {"references": hashes, "fit_receipts": evidence, "results": reports, "win_floor": TARGET,
+    own_weekly = original_weekly(scores, week)
+    write_json(OUTPUT, {"references": hashes, "fit_receipts": evidence, "results": reports,
+                        "original_calendar_adaptive_weekly": own_weekly, "win_floor": TARGET,
                         "entry_delay_minutes": PLAN.TWO.cohort.PRIMARY_DELAY, "hold_minutes": PLAN.TWO.movement.minute.HOLD_MINUTES,
                         "fee_per_side": PLAN.funding.ARCHIVE.FEE, "slippage_per_side": PLAN.funding.ARCHIVE.SLIP,
                         "protocol": ("Use the same four-hour USD-M outcomes on the original and restored proposal clocks. Make long net win, "
@@ -223,7 +260,8 @@ def main(proposal_cache, baseline_cache, expanded_cache):
                                      "settled forecast rows over the trailing year. Compare free-standing and previous-probability offsets with "
                                      "an optional partially pooled adjustment by regime. Keep signed, pre-entry trend evidence monotone within "
                                      "the same regime. Check rankings on the same instruments and apply unchanged 55% admission, quotes, costs "
-                                     "and sequential one-position capacity. Earlier-only weekly rules use the original registered forecasts.")})
+                                     "and sequential one-position capacity. Compare frozen weekly rules on the wider clock set and a separate "
+                                     "original-calendar run that refits the weekly conditions on each direct model's prior settled forecasts.")})
 
 
 if __name__ == "__main__":
