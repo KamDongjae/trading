@@ -119,7 +119,7 @@ def forecasts(offers):
     probability, fit = components.fit_component(trained, "strength_prior", "won", for_scoring)
     if not fit["fitted"]:
         raise ValueError("The monotone breakout score needs sufficient pre-2025 settled observations")
-    scored = for_scoring.assign(forecast=probability, median_net=0., net_pct=for_scoring.proxy_net_pct)
+    scored = for_scoring.assign(probability=probability, forecast=probability, net_pct=for_scoring.proxy_net_pct)
     sorted_scores = scored.sort_values(["market_regime", "signal_strength"])
     if sorted_scores.groupby("market_regime").forecast.diff().lt(-1e-12).any():
         raise ValueError("A stronger breakout lowered the score within its regime")
@@ -158,9 +158,13 @@ def execute(arms, natives, existing, observed):
     prices = {key: (tape[0, 0], tape[-1, 3]) for key, (tape, _) in paths.items()}
     prices_frame = pd.DataFrame.from_dict(prices, orient="index", columns=["entry", "exit"]).reindex(covered.index)
     _, net = native.cash.entry_returns(covered.verdict, prices_frame.entry, prices_frame.exit)
+    if net.isna().any():
+        raise ValueError("The verified minute prices must align with the original signal clocks")
+    print("Complete five-minute entry and four-hour exit paths", len(covered), "of", len(unique), flush=True)
     results = {}
     for name, offers in arms.items():
-        matched = offers.loc[offers.index.isin(covered.index)].assign(net_pct=net)
+        matched = offers.loc[offers.index.isin(covered.index)]
+        matched = matched.assign(net_pct=net.reindex(matched.index))
         booked = BOOK(matched)
         results[name] = {"offered": len(offers), "minute_quote_coverage": len(matched),
                          "price_costs": native.outcome(matched),

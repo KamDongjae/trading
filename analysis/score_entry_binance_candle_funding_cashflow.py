@@ -91,7 +91,8 @@ def cut_diagnostics(rows):
 def receipts(rows):
     fields = ["signal_at", "ticker", "contract", "market_regime", "verdict", "probability", "net_pct",
               *CASH_FIELDS]
-    view = rows.reindex(columns=fields).assign(signal_at=lambda frame: frame.signal_at.map(pd.Timestamp.isoformat)).astype(object)
+    view = rows.reindex(columns=fields).assign(
+        signal_at=lambda frame: frame.signal_at.map(pd.Timestamp.isoformat, na_action="ignore")).astype(object)
     return view.where(view.notna(), None).to_dict("records")
 
 

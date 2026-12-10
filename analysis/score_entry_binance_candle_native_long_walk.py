@@ -176,7 +176,8 @@ def add_exact_funding(arms, observed):
     settled = settled.loc[exact]
     adjusted = {}
     for name, offers in arms.items():
-        matched = offers.loc[offers.index.isin(settled.index)].assign(net_pct=settled.all_in_net_pct.reindex(offers.index))
+        matched = offers.loc[offers.index.isin(settled.index)]
+        matched = matched.assign(net_pct=settled.all_in_net_pct.reindex(matched.index))
         actual = outcome(matched)
         full = len(matched) == len(offers)
         adjusted[name] = {"price_outcome_on_same_candidates": outcome(offers.loc[offers.index.isin(settled.index)]),
