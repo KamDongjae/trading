@@ -60,13 +60,7 @@ def outcomes(booked):
             "omit_signal_month": omissions, "passes_forward_validation": passed}
 
 
-def review(db, verified, base_revision, now):
-    observed = now()
-    month = observed.to_period("M").start_time
-    methods = (fit, eligible, pooled.forecast_month, pooled.choose_evidence, pooled.evidence,
-               pooled.guards.independently_validate, pooled.guards.wick_rule, EXECUTION.DISJOINT)
-    revision = joblib.hash((base_revision, LOOKBACK_MONTHS, TARGET, MIN_CALIBRATION, audit.REGIMES, audit.SIDES,
-                            [inspect.getsource(method) for method in methods]))
+def normalize_book(verified, observed):
     rows = verified.rename(columns={"regime": "market_regime", "fill_at": "timestamp"})
     for field in ("signal_at", "timestamp", "complete_at", "sealed_at", "settled_at"):
         rows[field] = pd.to_datetime(rows[field], format="ISO8601")
@@ -75,6 +69,17 @@ def review(db, verified, base_revision, now):
     rows.loc[future_settlements, "settled_at"] = pd.NaT
     rows.loc[future_settlements, "net_pct"] = float("nan")
     rows["block_start"] = rows.signal_at.dt.to_period("M").dt.start_time
+    return rows
+
+
+def review(db, verified, base_revision, now):
+    observed = now()
+    month = observed.to_period("M").start_time
+    methods = (fit, eligible, pooled.forecast_month, pooled.choose_evidence, pooled.evidence,
+               pooled.guards.independently_validate, pooled.guards.wick_rule, EXECUTION.DISJOINT)
+    revision = joblib.hash((base_revision, LOOKBACK_MONTHS, TARGET, MIN_CALIBRATION, audit.REGIMES, audit.SIDES,
+                            [inspect.getsource(method) for method in methods]))
+    rows = normalize_book(verified, observed)
     db.execute(SCHEMA)
     if not db.execute("SELECT 1 FROM funding_regime_month WHERE revision=? AND month_start=?",
                       (revision, month.isoformat())).fetchone():

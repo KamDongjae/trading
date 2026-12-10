@@ -13,6 +13,7 @@ import score_entry_binance_candle_combined_forward as combined
 import score_entry_binance_candle_funding as funding
 import score_entry_binance_candle_funding_paper_plan as plan_store
 import score_entry_binance_candle_funding_regime_review as regime_review
+import score_entry_binance_candle_funding_weekly_forward as weekly_review
 import score_entry_binance_candle_paper_audit as audit
 import score_entry_binance_candle_paper_pairs as comparison
 from simulation_review import write_json
@@ -305,19 +306,26 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
                                  "FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id", db)
         check = audit_report(book, plans, control, now(), active)
         adaptive = None
+        weekly = None
         if journal == DB:
+            valid = audit.verified_rows(book, check["violations"])
             try:
-                adaptive = regime_review.review(db, audit.verified_rows(book, check["violations"]),
-                                                control["metadata"]["revision"], now)
+                adaptive = regime_review.review(db, valid, control["metadata"]["revision"], now)
                 preview = adaptive["next_month_preview"]
                 preview["scoring_plan_registered"] = any(plan["metadata"]["month_kst"] == preview["month_kst"]
                                                          for plan in plans.values())
             except (KeyError, ValueError, sqlite3.Error) as error:
                 adaptive = {"status": "unavailable", "detail": str(error)}
+            try:
+                weekly = weekly_review.review(db, valid, control["metadata"]["revision"], now)
+            except (KeyError, OSError, ValueError, sqlite3.Error) as error:
+                weekly = {"status": "unavailable", "detail": str(error)}
     report = {"status": status, "audited_at_kst": now().isoformat(), "active_plan": active["metadata"] if active else None,
               "paper_audit": check, "quote_errors": errors}
     if adaptive is not None:
         report["adaptive_regime_forward"] = adaptive
+    if weekly is not None:
+        report["weekly_regime_forward"] = weekly
     if output is not None:
         write_json(output, report)
     return report
