@@ -1,12 +1,13 @@
 """Test closed-minute range and adverse-wick vetoes on fixed Binance actions."""
 import argparse
+from functools import partial
 
 import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_pair_gate as pair
 import score_entry_binance_candle_prefill_loss_filter as controls
-from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET
+from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, score_win_order
 from score_entry_policy_stability_audit import target_hit
 from simulation_review import write_json
 
@@ -18,6 +19,7 @@ FIELDS = {"atr_ceiling": "atr_pct", "range_ceiling": "range_to_atr", "wick_ceili
 CEILINGS = (.50, .65, .80)
 FLOORS = (.45, .50, TARGET)
 OHLC = ["open", "high", "low", "close"]
+COHORTS = {2024: TWO.earlier_clocks, 2025: partial(TWO.earlier_clocks, years=(2024, 2025)), 2026: TWO.modern_clocks}
 
 
 def range_measurements(bars, atr):
@@ -146,6 +148,7 @@ def replay(quoted, start):
     return {"holdout_from_kst": start.isoformat(), "last_signal_kst": future.signal_at.max().isoformat(),
             "clocks": len(future), "slots": len(future_slots), "missing_range_features": int(future.range_to_atr.isna().sum()),
             "model_fit": {"prior_h2": h2_fit, "previous_year": forward_fit}, "preset_h2_rules": fixed_rules,
+            "same_state_direction_win_order": score_win_order(future_slots, "probability", ("block_start", "market_regime", "verdict")),
             "frozen_learned_rule": best, "monthly_calibration": audit,
             "policies": {name: {**pair.policy_summary(rows), "risk": outcome(pair.EXECUTION.DISJOINT(rows))}
                          for name, rows in policies.items()},
@@ -153,15 +156,18 @@ def replay(quoted, start):
                                        for name, guard in fixed_rules.items()}}
 
 
-def main():
+def main(year=None):
     results, sources = {}, {}
-    for year, build in ((2024, TWO.earlier_clocks), (2026, TWO.modern_clocks)):
-        selected, _ = build()
-        quoted, sources[str(year)] = TWO.load_paths(selected, fourth_minute=True, extra_features=attach_ranges, ranges=True)
-        report = results[str(year)] = replay(quoted, pd.Timestamp(year, 1, 1))
-        print(year, {name: (policy["risk"]["n"], policy["risk"]["wins"], round(policy["risk"]["sum_net_pct"], 2),
-                            policy["risk"]["losses_at_least_5_pct"]) for name, policy in report["policies"].items()}, flush=True)
-    write_json(OUTPUT, {"stage": "prior_closed_minute_range_and_wick_vetoes", "results": results, "source_coverage": sources,
+    years = tuple(COHORTS) if year is None else (year,)
+    output = OUTPUT if year is None else OUTPUT.with_stem(f"{OUTPUT.stem}_{year}")
+    for holdout in years:
+        selected, _ = COHORTS[holdout]()
+        quoted, sources[str(holdout)] = TWO.load_paths(selected, fourth_minute=True, extra_features=attach_ranges, ranges=True)
+        report = results[str(holdout)] = replay(quoted, pd.Timestamp(holdout, 1, 1))
+        print(holdout, {name: (policy["risk"]["n"], policy["risk"]["wins"], round(policy["risk"]["sum_net_pct"], 2),
+                               policy["risk"]["losses_at_least_5_pct"]) for name, policy in report["policies"].items()}, flush=True)
+    write_json(output, {"stage": "prior_closed_minute_range_and_wick_vetoes", "results": results, "source_coverage": sources,
+                        "candidate_model_training_cutoffs_kst": {str(y): "2023-01-01" if y < 2026 else "2025-01-01" for y in years},
                         "entry_delay_minutes": TWO.cohort.PRIMARY_DELAY, "hold_minutes": TWO.movement.minute.HOLD_MINUTES,
                         "fee_per_side": TWO.movement.archive.FEE, "slippage_per_side": TWO.movement.archive.SLIP,
                         "protocol": ("Freeze the prior-year cost-aware action choice and 4-hour quotes. Test ceilings on hourly ATR, "
@@ -173,5 +179,6 @@ def main():
 
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--year", type=int, choices=tuple(COHORTS), help="Write a separate report for one holdout")
+    main(parser.parse_args().year)
