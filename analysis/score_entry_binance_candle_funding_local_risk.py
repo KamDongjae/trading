@@ -24,7 +24,7 @@ LOCAL_MONTHS = 3
 LOOKBACK = pd.DateOffset(months=12)
 
 
-def score_history(ticker, clocks, year, latest, preceding):
+def full_score_history(ticker, clocks, year, latest, preceding):
     start = pd.Timestamp(year, 1, 1)
     jan, july, until = start - LOOKBACK, start - pd.DateOffset(months=6), start + LOOKBACK
     ticker, clocks = ticker.loc[ticker.signal_at.le(latest)], clocks.loc[clocks.signal_at.le(latest)]
@@ -35,7 +35,11 @@ def score_history(ticker, clocks, year, latest, preceding):
     ledger = pd.concat([prior, seed, future])
     if not ledger.index.is_unique:
         raise ValueError("Duplicate candidate proposals in the earlier scoring history")
-    mixed = BLEND.monthly(ledger, ledger)[1]
+    return BLEND.monthly(ledger, ledger)[1], future
+
+
+def score_history(ticker, clocks, year, latest, preceding):
+    mixed, future = full_score_history(ticker, clocks, year, latest, preceding)
     return BLEND.direction.action(mixed), future
 
 
