@@ -111,10 +111,11 @@ def probabilities(rows, anchored, params):
     return pd.DataFrame(scored, index=rows.index, columns=CLASSES)
 
 
-def score_months(ledger):
+def score_months(ledger, *, months=None):
     book, evidence = [], []
     prior = np.zeros(len(DIRECTION) + len(MOVEMENT) + 2)
-    for month, rows in ledger.groupby("block_start", sort=True):
+    offered = ledger if months is None else ledger.loc[ledger.block_start.isin(months)]
+    for month, rows in offered.groupby("block_start", sort=True):
         history = ledger.loc[ledger.complete_at.lt(month) & ledger.signal_at.ge(month - components.LOOKBACK)]
         scores = {"existing": rows[list(CLASSES)]}
         receipts, fit_by_mode = {}, {}
@@ -188,7 +189,7 @@ def compare(rows, prior, weekly, reference, year, *, modes=MODES):
     return reports
 
 
-def score_archive(proposal_cache, expanded_cache):
+def verified_archive(proposal_cache, expanded_cache):
     hashes, frozen, reference, counts = overlap.references(proposal_cache)
     pieces = []
     for year, base in sorted(frozen.items()):
@@ -201,6 +202,11 @@ def score_archive(proposal_cache, expanded_cache):
     proposals = pd.concat(pieces)
     if not proposals.index.is_unique:
         raise ValueError("The original and restored proposal sets must not duplicate any origin clock")
+    return hashes, reference, proposals
+
+
+def score_archive(proposal_cache, expanded_cache):
+    hashes, reference, proposals = verified_archive(proposal_cache, expanded_cache)
     with threadpool_limits(limits=2):
         scores, evidence = score_months(proposals)
     return hashes, reference, scores, evidence
