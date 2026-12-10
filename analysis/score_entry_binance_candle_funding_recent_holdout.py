@@ -13,6 +13,7 @@ import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_hourly_shock as shock
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_movement_forward as movement
+from score_entry_binance_candle_funding_direction_forward import probability_components
 from score_entry_context import entry_returns
 from score_entry_net_policy_audit import TARGET, kst_now, observed_target, score_win_order
 from simulation_review import write_json
@@ -117,6 +118,7 @@ def replay(control, plan, candidates, observed):
         tapes = {name: frames[signal, name].iloc[:4] for name in names}
         try:
             choice, weight, receipt = funding.paper_action(plan, control, row, tapes, funding_event)
+            cost_move, conditional = probability_components(choice)
         except (KeyError, RuntimeError, ValueError) as error:
             errors.append({"signal_at_kst": signal.isoformat(), "detail": str(error)})
             continue
@@ -138,6 +140,7 @@ def replay(control, plan, candidates, observed):
         output.append({"signal_at": signal, "timestamp": signal + COMBINED.ENTRY, "complete_at": signal + COMBINED.ENTRY + COMBINED.HOLD,
                        "block_start": signal.to_period("M").start_time, "scope": scope, "market_regime": market, "verdict": choice.verdict,
                        "ticker": choice.ticker, "probability": float(choice.probability), "net_pct": float(net.iat[0]),
+                       "cost_move_probability": cost_move, "direction_probability": conditional,
                        "opposite_direction_net_pct": float(net.iat[1]), "monthly_eligible": bool(eligible), "monthly_decision": reason,
                        "applied_funding_weight": float(choice.applied_weight), "strength_probe_violations": violations})
     return pd.DataFrame(output), errors

@@ -17,6 +17,13 @@ def signature(plan):
     return sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def probability_components(choice):
+    cost_move = float(choice.p_native + choice.p_reverse)
+    if not isfinite(cost_move) or not 0. < cost_move <= 1. or not 0. <= choice.probability <= cost_move:
+        raise ValueError("The trade-win score must be bounded by the cost-sized movement probability")
+    return cost_move, float(choice.probability / cost_move)
+
+
 def select(book, control, plans, observed, *, path=PLAN):
     if not path.is_file():
         return book, {"status": "not_registered"}
@@ -40,12 +47,10 @@ def select(book, control, plans, observed, *, path=PLAN):
     for row in available.itertuples():
         features = pd.DataFrame(json.loads(row.funding_receipt)["score_inputs"])
         replay = funding.rank_actions(current, control, features, row.requested_weight)
-        cost_move = float(replay.p_native + replay.p_reverse)
-        if (not 0. < cost_move <= 1. or not isfinite(cost_move)
-                or row.contract != replay.contract or row.verdict != replay.verdict
+        if (row.contract != replay.contract or row.verdict != replay.verdict
                 or not isclose(row.probability, replay.probability, abs_tol=1e-12, rel_tol=0.)):
             raise ValueError("The conditional probability must reproduce the sealed direction and instrument")
-        probability = float(replay.probability / cost_move)
+        _, probability = probability_components(replay)
         rule = trial["decisions"].get(f"{row.market_regime}/{row.verdict}", {}).get("rule")
         qualifies = rule is not None and probability >= rule["cut"]
         if qualifies:
