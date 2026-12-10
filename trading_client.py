@@ -853,6 +853,7 @@ class TradingClient:
         self._auto_pos = self._load_auto_pos()   # 자동진입 포지션 {티커: {t, side, ex, hold_h}}
         self._auto_closing = set()
         self._auto_opening = set()
+        self._auto_pending_entries = {}
         self._auto_seen = {}       # (거래소, 티커) -> 직전 판정
         self._auto_primed = set()  # 첫 스냅샷을 이미 본 거래소(켤 때 떠 있던 신호는 안 삼)
         self._auto_last_seen = self._load_auto_seen()  # [2026-11-23] (거래소, 티커, 방향) -> 마지막으로 본 시각(파일 유지)
@@ -1343,14 +1344,14 @@ class TradingClient:
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_MAX_PER_HOUR = 3
     # 손절 시뮬(reports/chart_forecast_stop_log.txt): 숏 상위 0.5% + 가격 20% 손절이 4구간 모두 플러스(평균 +1.23%), 5~10%는 흔들려 손해
-    CF_STOP_PCT = 20
+    AUTO_PRICE_STOP_PCT = 20
 
     def _build_forecast_panel(self):
         self.forecast_panel = tk.Frame(self.root)
         top = tk.Frame(self.forecast_panel)
         top.pack(side="top", fill="x")
         self.btn_cf_auto = tk.Button(top, font=("Arial", self.FONT_SMALL, "bold"), fg="white", padx=8, pady=2,
-                                     command=self._toggle_cf_auto)
+                                     command=self.open_auto_entry_dialog)
         self.btn_cf_auto.pack(side="left", padx=4, pady=2)
         tk.Button(top, text="지금 예측", font=("Arial", self.FONT_SMALL), padx=6, pady=2,
                   command=self._cf_run).pack(side="left", padx=2)
@@ -1389,13 +1390,8 @@ class TradingClient:
 
     def _highlight_cf_auto(self):
         on = self.auto_cfg.get('cf_on')
-        self._cfg(self.btn_cf_auto, text=f"예측 자동진입 {'ON' if on else 'OFF'}", bg="#2fa84f" if on else "#555555")
-
-    def _toggle_cf_auto(self):
-        self.auto_cfg['cf_on'] = not self.auto_cfg.get('cf_on')
-        self._save_auto_entry()
-        self._cf_prev = None
-        self._highlight_cf_auto()
+        self._cfg(self.btn_cf_auto, text=f"자동진입 설정 · 예측 {'ON' if on else 'OFF'}",
+                  bg="#2fa84f" if on else "#555555")
 
     def _cf_tick(self):
         try:
@@ -1480,34 +1476,23 @@ class TradingClient:
         prev = self._cf_prev
         self._cf_prev = ({(c, v[0]) for c, v in entry_sig.items()}
                          if entry_p is not None or 'entry_probabilities' not in R.attrs else None)
-        if not self.auto_cfg.get('cf_on') or prev is None or self._cf_prev is None or not consecutive:
+        if self._cf_prev is None:
             return
-        new = sorted(((c, v) for c, v in entry_sig.items() if (c, v[0]) not in prev), key=lambda x: -x[1][1])
-        self._cf_auto_enter(new[:self.CF_MAX_PER_HOUR], h)
-
-    def _cf_auto_enter(self, new, hold_h):
-        c = self.auto_cfg
-        usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), int(c.get('lev', AUTO_ENTRY_LEVERAGE))
-        if AUTO_ENTRY_LEV_MAX and lev > AUTO_ENTRY_LEV_MAX:
-            lev = AUTO_ENTRY_LEV_MAX
-        held = {p['ticker'] for p in (self._account[2] if self._account else [])}
-        for t, (ptype, prob) in new:
-            if t in held:
-                self._auto_log('binance', t, ptype, "skip", "예측: 포지션 보유 중")
-                continue
-            if self._liq_block_until(t, ptype):
-                self._auto_log('binance', t, ptype, "skip", f"예측: 강제청산 후 {AUTO_LIQ_BLOCK_H:g}h 차단")
-                continue
-            try:
-                cmd_id = send_command('auto_open', t, usd, lev, ptype, exchange='binance')
-            except Exception as e:
-                self._auto_log('binance', t, ptype, "fail", f"예측: 명령 전송 실패: {e}")
-                continue
-            self._auto_opening.add(cmd_id)
-            self._auto_log('binance', t, ptype, 'submitted', f'예측 {prob:.2f} 명령 ID {cmd_id}', usd, lev, 'open')
-            held.add(t)
-            self._cfg(self.auto_entry_status, text=f"예측 {t} {ptype.upper()} 진입 요청…", fg="#c9a800")
-            self._auto_wait(cmd_id, 'binance', t, ptype, tries=16, usd=usd, lev=lev, action='open', hold_h=hold_h, stop=self.CF_STOP_PCT)
+        new = []
+        now_ts = time.time()
+        for ticker, (side, probability) in entry_sig.items():
+            recent = self._record_auto_signal("forecast:binance", ticker, side.upper(), now_ts)
+            if prev is not None and (ticker, side) not in prev and not recent:
+                new.append((ticker, side.upper(), probability))
+        self._save_auto_seen()
+        if not self.auto_cfg.get('cf_on') or not consecutive or not new:
+            return
+        rows, _ = self._status_rows("binance")
+        if not rows or any(row.get("interval") != "1h" for row in rows):
+            return
+        new.sort(key=lambda item: (-item[2], item[0]))
+        self._submit_auto_signals("binance", [(ticker, side) for ticker, side, _ in new[:self.CF_MAX_PER_HOUR]],
+                                  {row["ticker"]: row for row in rows}, source="예측")
 
     # ── [2026-11-26 수동, 사용자 요청] 상황 탭 ─────────────────────────
     # 빗썸·업비트·바이낸스 스냅샷을 모두 읽어서, 지금 롱/숏 판정이 떠 있는 코인(→ 자동진입 가능 여부)과
@@ -3584,10 +3569,11 @@ class TradingClient:
 
     # ---------- [2026-11-21 추가] 자동진입 ----------
     def _load_auto_entry(self):
-        cfg = {'on': False, 'force': False, 'usd': AUTO_ENTRY_USD, 'lev': AUTO_ENTRY_LEVERAGE,
+        cfg = {'on': False, 'cf_on': False, 'force': False, 'usd': AUTO_ENTRY_USD, 'lev': AUTO_ENTRY_LEVERAGE,
                'amt_mode': AUTO_ENTRY_AMT_MODE, 'pct': AUTO_ENTRY_PCT,
                'rule': (sizing_rule.EXAMPLE if sizing_rule else ''), 'start_seed': 0,
-               'hold_h': AUTO_ENTRY_HOLD_H, 'skip_bear_long': AUTO_ENTRY_SKIP_BEAR_LONG, 'strong_x2': True}
+               'hold_h': AUTO_ENTRY_HOLD_H, 'stop_pct': self.AUTO_PRICE_STOP_PCT,
+               'skip_bear_long': AUTO_ENTRY_SKIP_BEAR_LONG, 'strong_x2': True}
         try:
             with open(AUTO_ENTRY_FILE, 'r', encoding='utf-8') as f:
                 cfg.update(json.load(f))
@@ -3623,13 +3609,14 @@ class TradingClient:
 
     def _highlight_auto_entry_button(self):
         c = self.auto_cfg
-        if c.get('on'):
+        if c.get('on') or c.get('cf_on'):
             mode = "잔고무시" if c.get('force') else "잔고내"
             hold = f" {c.get('hold_h', 0):g}h정리" if c.get('hold_h') else ""
             extra = (" 숏강2배" if c.get('strong_x2', True) else "") + (" 하락롱X" if c.get('skip_bear_long', True) else "")
             amt_txt = (f"현금{c.get('pct', AUTO_ENTRY_PCT):g}%" if c.get('amt_mode') == 'pct'
                        else "사용자규칙" if c.get('amt_mode') == 'rule' else f"${c['usd']:g}")
-            self._cfg(self.btn_auto_entry, text=f"자동진입 ON {amt_txt}×{c['lev']} {mode}{hold}{extra}",
+            enabled = "+".join(label for key, label in (("on", "일반"), ("cf_on", "예측")) if c.get(key))
+            self._cfg(self.btn_auto_entry, text=f"자동진입 {enabled} ON {amt_txt}×{c['lev']} {mode}{hold}{extra}",
                       bg="#c0392b" if c.get('force') else "#2fa84f", fg="white")
         else:
             self._cfg(self.btn_auto_entry, text="자동진입 OFF", bg="#555555", fg="white")
@@ -3644,6 +3631,7 @@ class TradingClient:
         body = tk.Frame(dlg, padx=14, pady=12)
         body.pack(fill="both", expand=True)
         on_var = tk.BooleanVar(value=bool(c.get('on')))
+        cf_on_var = tk.BooleanVar(value=bool(c.get('cf_on')))
         force_var = tk.StringVar(value="force" if c.get('force') else "limit")
         usd_var = tk.StringVar(value=f"{c.get('usd', AUTO_ENTRY_USD):g}")
         amt_mode_var = tk.StringVar(value=c.get('amt_mode', AUTO_ENTRY_AMT_MODE))
@@ -3653,12 +3641,15 @@ class TradingClient:
         seed_var = tk.StringVar(value=f"{_seed0:g}")
         lev_var = tk.StringVar(value=str(c.get('lev', AUTO_ENTRY_LEVERAGE)))
         hold_var = tk.StringVar(value=f"{c.get('hold_h', AUTO_ENTRY_HOLD_H):g}")
+        stop_var = tk.StringVar(value=f"{c.get('stop_pct', self.AUTO_PRICE_STOP_PCT):g}")
         bear_var = tk.BooleanVar(value=bool(c.get('skip_bear_long', AUTO_ENTRY_SKIP_BEAR_LONG)))
         strong_var = tk.BooleanVar(value=bool(c.get('strong_x2', True)))
 
-        tk.Label(body, text="판정 롱/숏이 새로 뜨면 바로 진입 (클라이언트가 켜져 있을 때만)",
+        tk.Label(body, text="두 자동진입은 아래 설정을 함께 사용합니다. 클라이언트가 켜진 동안 새 신호에 진입합니다.",
                  font=("Arial", fs), fg="gray").pack(anchor="w", pady=(0, 8))
-        tk.Checkbutton(body, text="신호 뜨면 자동 구매", variable=on_var,
+        tk.Checkbutton(body, text="일반 자동진입", variable=on_var,
+                       font=("Arial", fs + 1, "bold")).pack(anchor="w")
+        tk.Checkbutton(body, text="예측 자동진입", variable=cf_on_var,
                        font=("Arial", fs + 1, "bold")).pack(anchor="w")
 
         box = tk.LabelFrame(body, text=" 잔고 ", font=("Arial", fs, "bold"), padx=8, pady=6)
@@ -3684,6 +3675,11 @@ class TradingClient:
         tk.Entry(row2, textvariable=hold_var, width=4, font=("Arial", fs)).pack(side="left", padx=2)
         tk.Label(row2, text="시간 지나면 자동 정리 (0 = 안 함, 자동진입 포지션만)",
                  font=("Arial", fs)).pack(side="left")
+        row_stop = tk.Frame(body)
+        row_stop.pack(fill="x", pady=(4, 0))
+        tk.Label(row_stop, text="가격 손절", font=("Arial", fs)).pack(side="left")
+        tk.Entry(row_stop, textvariable=stop_var, width=4, font=("Arial", fs)).pack(side="left", padx=2)
+        tk.Label(row_stop, text="% 역행 시 정리 (0 = 안 함)", font=("Arial", fs)).pack(side="left")
         tk.Checkbutton(body, text="하락장이면 롱 자동진입 안 함", variable=bear_var,
                        font=("Arial", fs)).pack(anchor="w", pady=(6, 0))
         tk.Checkbutton(body, text=f"강한 숏(4h예상 {AUTO_ENTRY_STRONG_SHORT_EXP4:g}% 이하)은 진입 금액 {AUTO_ENTRY_STRONG_MULT:g}배",
@@ -3737,11 +3733,14 @@ class TradingClient:
                 pct = float(pct_var.get() or AUTO_ENTRY_PCT)
                 lev = int(float(lev_var.get()))
                 hold_h = float(hold_var.get() or 0)
+                stop_pct = float(stop_var.get() or 0)
                 start_seed = float(seed_var.get() or 0)
-                if usd <= 0 or lev <= 0 or hold_h < 0 or not (0 < pct <= 100) or start_seed < 0:
+                if (not all(map(isfinite, (usd, pct, hold_h, stop_pct, start_seed)))
+                        or usd <= 0 or lev <= 0 or hold_h < 0 or not (0 < pct <= 100)
+                        or stop_pct < 0 or start_seed < 0):
                     raise ValueError
             except Exception:
-                messagebox.showwarning("입력 오류", "증거금·레버리지는 0보다 큰 숫자, %는 0~100, 정리 시간은 0 이상으로 넣어줘.", parent=dlg)
+                messagebox.showwarning("입력 오류", "증거금·레버리지는 0보다 큰 숫자, 현금 비율은 0 초과 100 이하, 정리 시간과 손절은 0 이상으로 넣어줘.", parent=dlg)
                 return
             rule_src = rule_txt.get("1.0", "end").strip()
             if amt_mode_var.get() == "rule" and not check_rule():
@@ -3749,18 +3748,27 @@ class TradingClient:
                                        "아래 빨간 글씨를 보고 고친 뒤 다시 저장해줘.", parent=dlg)
                 return
             was_on = bool(self.auto_cfg.get('on'))
-            self.auto_cfg = {'on': bool(on_var.get()), 'force': force_var.get() == "force", 'usd': usd, 'lev': lev,
+            was_cf_on = bool(self.auto_cfg.get('cf_on'))
+            self.auto_cfg.update({'on': bool(on_var.get()), 'cf_on': bool(cf_on_var.get()),
+                             'force': force_var.get() == "force", 'usd': usd, 'lev': lev,
                              'amt_mode': amt_mode_var.get(), 'pct': pct, 'rule': rule_src, 'start_seed': start_seed,
-                             'hold_h': hold_h, 'skip_bear_long': bool(bear_var.get()), 'strong_x2': bool(strong_var.get())}
+                             'hold_h': hold_h, 'stop_pct': stop_pct,
+                             'skip_bear_long': bool(bear_var.get()), 'strong_x2': bool(strong_var.get())})
             self.auto_cfg['lev_migrated_20261205'] = True
             self.auto_cfg['lev_migrated_20261207'] = True  # [2026-12-05] 설정 창에서 저장한 레버리지는 재시작 때 덮어쓰지 않음
             self._save_auto_entry()
             if self.auto_cfg['on'] and not was_on:
                 self._auto_primed = set()   # 켤 때 이미 떠 있던 신호는 사지 않음
                 self._cfg(self.auto_entry_status, text="켜짐 — 새 신호부터 진입", fg="#2f7fbf")
-            elif not self.auto_cfg['on']:
+            elif not (self.auto_cfg['on'] or self.auto_cfg['cf_on']):
                 self._cfg(self.auto_entry_status, text="")
+            if self.auto_cfg['cf_on'] != was_cf_on:
+                self._cf_prev = None
+                if self.auto_cfg['cf_on']:
+                    self._cfg(self.auto_entry_status, text="예측 켜짐 — 새 신호부터 진입", fg="#2f7fbf")
             self._highlight_auto_entry_button()
+            if hasattr(self, 'btn_cf_auto'):
+                self._highlight_cf_auto()
             dlg.destroy()
 
         btns = tk.Frame(body)
@@ -3831,6 +3839,12 @@ class TradingClient:
             path = EXCHANGE_SNAPSHOTS.get(ex)
             if not path:
                 return None
+
+    def _record_auto_signal(self, channel, ticker, verdict, now_ts):
+        key = (channel, ticker, verdict)
+        last = self._auto_last_seen.get(key)
+        self._auto_last_seen[key] = now_ts
+        return last is not None and AUTO_RESIGNAL_GAP_H and now_ts - last < AUTO_RESIGNAL_GAP_H * 3600
             rg = None
             with open(path, 'r', newline='', encoding='utf-8') as f:
                 for r in csv.DictReader(f):
@@ -3879,9 +3893,7 @@ class TradingClient:
                 reason = 'client_net_return' if ex == 'bithumb' and verdict in ('LONG', 'SHORT') else 'no_signal'
                 decisions[t] = (v, reason)
                 continue
-            last = self._auto_last_seen.get((ex, t, v))
-            self._auto_last_seen[(ex, t, v)] = now_ts
-            recent = last is not None and AUTO_RESIGNAL_GAP_H and now_ts - last < AUTO_RESIGNAL_GAP_H * 3600
+            recent = self._record_auto_signal(ex, t, v, now_ts)
             if v != prev and primed and not recent:
                 new_signals.append((t, v))
             reason = ('first_snapshot' if not primed else 'unchanged_signal' if v == prev
@@ -3889,9 +3901,21 @@ class TradingClient:
             decisions[t] = (v, reason)
         self._write_auto_diagnostics(ex, data_list, decisions, '' if enabled else 'auto_disabled')
         self._save_auto_seen()
-        c = self.auto_cfg
-        if not new_signals or not c.get('on'):
+        if not new_signals or not enabled:
             return
+        if ex == 'bithumb':
+            new_signals.sort(key=lambda item: (-rows_by_t[item[0]][f'{item[1].lower()}_net4'], item[0]))
+        else:
+            new_signals.sort(key=lambda item: (
+                -rows_by_t[item[0]].get('prepump_score' if item[1] == 'LONG' else 'preshort_score', 0),
+                item[0],
+            ))
+        self._submit_auto_signals(ex, new_signals, rows_by_t, source="일반")
+
+    def _submit_auto_signals(self, ex, new_signals, rows_by_t, *, source):
+        if self._position_reset_pending:
+            return
+        c = self.auto_cfg
         usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), int(c.get('lev', AUTO_ENTRY_LEVERAGE))
         if AUTO_ENTRY_LEV_MAX and lev > AUTO_ENTRY_LEV_MAX:
             lev = AUTO_ENTRY_LEV_MAX  # [2026-12-07 사용자 요청] 자동진입 배율 상한 3배
@@ -3903,17 +3927,18 @@ class TradingClient:
         pct = float(c.get('pct', AUTO_ENTRY_PCT))
         cash = float(self._account[0]) if self._account else 0.0
         rule_mode = c.get('amt_mode') == 'rule'
-        n_open = len(held)
         # [2026-11-22 사용자 요청] 사용자 정의의 current_seed = 총자산(현금 + 포지션 증거금 + 평가손익)
         equity = cash + sum(float(p.get('amount') or 0) + float(p.get('pnl') or 0)
                             for p in (self._account[2] if self._account else []))
-        if ex == 'bithumb':
-            new_signals.sort(key=lambda item: (-rows_by_t[item[0]][f'{item[1].lower()}_net4'], item[0]))
-        else:
-            new_signals.sort(key=lambda item: (
-                -rows_by_t[item[0]].get('prepump_score' if item[1] == 'LONG' else 'preshort_score', 0),
-                item[0],
-            ))
+        for ticker, side, amount in self._auto_pending_entries.values():
+            if ticker not in held:
+                held[ticker] = side
+                cash -= amount
+        for ticker, info in self._auto_pos.items():
+            if ticker not in held and time.time() - info.get('t', 0) < 15:
+                held[ticker] = info['side']
+        n_open = len(held)
+        stop_pct = float(c.get('stop_pct', self.AUTO_PRICE_STOP_PCT) or 0)
         for t, v in new_signals:
             ptype = 'long' if v == "LONG" else 'short'
             # [2026-11-22 수동, 사용자 요청] 바이낸스 선물 없는 코인(NOFUT)은 롱·숏 모두 자동진입 안 함
@@ -3984,7 +4009,8 @@ class TradingClient:
             try:
                 cmd_id = send_command(f'auto_{action}', t, amt, lev, ptype, exchange=ex)
                 self._auto_opening.add(cmd_id)
-                self._auto_log(ex, t, ptype, 'submitted', f'명령 ID {cmd_id}', amt, lev, action)
+                self._auto_pending_entries[cmd_id] = (t, ptype, amt)
+                self._auto_log(ex, t, ptype, 'submitted', f'{source} 명령 ID {cmd_id}', amt, lev, action)
                 cash -= amt
                 n_open += 1
             except Exception as e:
@@ -3993,7 +4019,8 @@ class TradingClient:
             held[t] = ptype
             tag = f" 강한숏 ${amt:g}" if amt != usd else ""
             self._cfg(self.auto_entry_status, text=f"{t} {ptype.upper()} 진입 요청…{tag}", fg="#c9a800")
-            self._auto_wait(cmd_id, ex, t, ptype, tries=16, usd=amt, lev=lev, action=action)
+            self._auto_wait(cmd_id, ex, t, ptype, tries=16, usd=amt, lev=lev, action=action,
+                            hold_h=self._auto_hold_for(ex, ptype), stop=stop_pct)
 
     def _auto_hold_for(self, ex, ptype):
         # [2026-12-03 수동, 사용자 요청] 바이낸스 롱은 AUTO_ENTRY_BINANCE_LONG_HOLD_H(12h)와 설정값 중 짧은 쪽(설정 0=끔이면 그대로)
@@ -4007,6 +4034,7 @@ class TradingClient:
         res = find_result(cmd_id)
         if res:
             self._auto_opening.discard(cmd_id)
+            self._auto_pending_entries.pop(cmd_id, None)
             status, msg = res
             ok = status == 'ok'
             self._auto_log(ex, t, ptype, "ok" if ok else "fail", msg, usd, lev, action)
@@ -4015,7 +4043,7 @@ class TradingClient:
                                      'request_t': int(cmd_id.split('_', 1)[0]) / 1000,
                                      'hold_h': self._auto_hold_for(ex, ptype) if hold_h is None else hold_h}
                 if stop:
-                    self._auto_pos[t]['stop'] = stop   # 가격 기준 손절 %(예측 자동진입만)
+                    self._auto_pos[t]['stop'] = stop
                 self._save_auto_pos()
             self._cfg(self.auto_entry_status,
                       text=f"{time.strftime('%H:%M')} {t} {ptype.upper()} {'진입' if ok else '실패'}",
@@ -4023,6 +4051,7 @@ class TradingClient:
             return
         if tries <= 0:
             self._auto_opening.discard(cmd_id)
+            self._auto_pending_entries.pop(cmd_id, None)
             self._auto_log(ex, t, ptype, "fail", "서버 응답 없음", usd, lev, action)
             self._cfg(self.auto_entry_status, text=f"{t} 응답 없음(서버 확인)", fg="#e04040")
             return

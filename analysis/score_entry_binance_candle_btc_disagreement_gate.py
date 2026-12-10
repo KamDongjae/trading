@@ -19,7 +19,7 @@ TWO = pair.two
 OUTPUT = pair.OUTPUT.with_name("score_entry_binance_candle_btc_disagreement_gate.json")
 
 
-def candidates_2023():
+def candidates_2023(*, include_overlapping_pairs=False):
     prior = TWO.vintage.vintage.load_earlier()
     start = pd.Timestamp("2022-01-01")
     known = prior.loc[prior.complete_at.lt(start)]
@@ -29,7 +29,8 @@ def candidates_2023():
     with threadpool_limits(limits=4):
         short_model, short_evidence = TWO.cohort.study.fit_models(recent)
         long_model, long_evidence = TWO.cohort.study.fit_models(known)
-    candidates, cuts = TWO.opportunities(pd.concat([prior, forward], ignore_index=True), (short_model, long_model), start)
+    candidates, cuts = TWO.opportunities(pd.concat([prior, forward], ignore_index=True), (short_model, long_model), start,
+                                        include_overlapping_pairs=include_overlapping_pairs)
     return candidates, {"native_score_training_before_kst": start.isoformat(),
                         "first_native_training_signal_kst": known.timestamp.min().isoformat(),
                         "recent_model_fits": short_evidence, "full_model_fits": long_evidence,
