@@ -53,10 +53,11 @@ def screen(rows, field, floor):
     return rows.loc[rows[field].ge(floor)]
 
 
-def certify(history):
+def certify(history, floors=None):
     book = pair.EXECUTION.DISJOINT(history)
+    options = liquidity_floors(book).items() if floors is None else floors
     candidates = []
-    for field, floor in liquidity_floors(book).items():
+    for field, floor in options:
         keep = screen(book, field, floor)
         if len(keep) < MIN_CALIBRATION or keep.block_start.nunique() < 3:
             continue
@@ -74,7 +75,7 @@ def certify(history):
     return max(candidates, key=lambda item: item["worst_month_omission_delta_pct"], default=None)
 
 
-def monthly(ledger, future):
+def monthly(ledger, future, floors=None):
     result, audit = [], []
     for month, offered in future.groupby("block_start", sort=True):
         previous = ledger.loc[ledger.complete_at.lt(month) & ledger.signal_at.ge(month - pd.DateOffset(years=1))]
@@ -89,7 +90,7 @@ def monthly(ledger, future):
                     if direction is not None:
                         known = known.loc[known.verdict.eq(direction)]
                     slots = len(pair.EXECUTION.DISJOINT(known))
-                    cache[scope] = (slots, certify(known) if slots >= MIN_CALIBRATION else None)
+                    cache[scope] = (slots, certify(known, floors) if slots >= MIN_CALIBRATION else None)
                 slots, rule = cache[scope]
                 if slots >= MIN_CALIBRATION:
                     break
