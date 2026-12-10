@@ -76,7 +76,7 @@ def mark_fixed(predicted):
 
 
 def replay(selected, begins):
-    quoted, coverage = base.two.load_paths(selected, fourth_minute=True, extra_features=attach_flow)
+    quoted, coverage = base.two.load_paths(selected, fourth_minute=True, extra_features=attach_flow, flow=True)
     ticker, clock = base.pair_features(quoted)
     clock = flow_clocks(ticker, clock)
     previous_july = begins - pd.DateOffset(months=6)

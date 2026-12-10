@@ -55,9 +55,9 @@ def opportunities(panel, models, start, *, include_short_only=False):
     return baseline.sort_values("timestamp"), {f"{state}/{side}": value for (state, side), value in cut.items()}
 
 
-def load_paths(selected, *, fourth_minute=False, extra_features=None):
+def load_paths(selected, *, fourth_minute=False, extra_features=None, ranges=False, flow=False):
     rows, frames, lookup, archive = movement.minute.load_quote_windows(selected, market_contract=movement.confirmation.MARKET,
-                                                                       flow=extra_features is not None)
+                                                                       ranges=ranges, flow=flow)
     quotes, missing = movement.minute.price_delays(rows, frames, lookup)
     known, early_missing = movement.confirmation.observe(rows, quotes[0], frames)
     observed = rows.loc[known.index].join(known, validate="one_to_one")
