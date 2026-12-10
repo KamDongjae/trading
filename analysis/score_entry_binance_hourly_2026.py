@@ -1,5 +1,7 @@
 """Hold the hourly transfer score fixed and test admission on archived 2026 entries."""
 import argparse
+import json
+from pathlib import Path
 
 import pandas as pd
 from threadpoolctl import threadpool_limits
@@ -11,7 +13,20 @@ from score_entry_policy_stability_audit import target_hit
 from simulation_review import write_json
 
 OUTPUT = archive.ROOT / "results/score_entry_binance_hourly_2026.json"
-FORECAST_2026 = archive.CACHE / "binance_v3_preds_1-300_v2.pkl"
+FORECAST_DIRECTORY_FILE = archive.CACHE / "binance_forecast_cache_directory.json"
+
+
+def forecast_directory():
+    if not FORECAST_DIRECTORY_FILE.is_file():
+        return archive.CACHE
+    settings = json.loads(FORECAST_DIRECTORY_FILE.read_text(encoding="utf-8-sig"))
+    directory = Path(settings["directory"])
+    if not directory.is_absolute():
+        raise ValueError("The archived forecast cache directory must be an absolute path")
+    return directory
+
+
+FORECAST_2026 = forecast_directory() / "binance_v3_preds_1-300_v2.pkl"
 
 
 def disjoint(rows, *, score="probability"):
