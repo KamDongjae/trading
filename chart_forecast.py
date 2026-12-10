@@ -455,18 +455,16 @@ def fetch_live(top=UNIVERSE_SIZE, *, as_of=None):
 def predict_live(*, include_entry_signals=False):
     """(기준봉 시각, H, 시장대비 상위 확률 순 데이터프레임)."""
     M = load_model()
-    entry_model = M
     if include_entry_signals and M.get('balance_class_priors'):
         try:
-            entry_model = _load_model_files(LEGACY_MODEL_PATH, LEGACY_LITE_PATH)
-        except Exception:
-            entry_model = None
+            M = _load_model_files(LEGACY_MODEL_PATH, LEGACY_LITE_PATH)
+        except Exception as exc:
+            raise RuntimeError("진입용 예측 모델을 불러오지 못했습니다") from exc
     as_of = pd.Timestamp.now(tz='UTC')
     frames, funding = fetch_live(as_of=as_of)
-    features = set(M['features'])
-    required = features | (set(entry_model['features']) if entry_model is not None else set())
+    required = set(M['features'])
     shadow = None
-    if include_entry_signals and entry_model is not None:
+    if include_entry_signals:
         try:
             import chart_forecast_entry_shadow as shadow_module
             if shadow_module.ARTIFACT.is_file():
@@ -483,31 +481,22 @@ def predict_live(*, include_entry_signals=False):
     if 'fr_last' in required and X['fr_last'].notna().mean() < MIN_COVERAGE:
         raise RuntimeError(f"24시간 내 정산된 펀딩비 부족 ({X['fr_last'].count()}/{len(X)}종목)")
     P = M['model'].predict_proba(X[M['features']])
-    if M.get('balance_class_priors'):
+    if not include_entry_signals and M.get('balance_class_priors'):
         P = _balance_class_priors(P, X['ts'], M['q'])
     R = pd.DataFrame(P, columns=LABELS)
     R.insert(0, 'coin', X['ticker'].values)
     R['상승확률'] = R['상승'] + R['급등']
     R['예상'] = [LABELS[i] for i in P.argmax(1)]
     R = R.sort_values('상승확률', ascending=False).reset_index(drop=True)
-    if 'short_signal_p' in M:
+    if not include_entry_signals and 'short_signal_p' in M:
         R.attrs['short_signal_p'] = M['short_signal_p']
     if include_entry_signals:
-        entry_probabilities = None
-        entry_direction_probabilities = None
-        if entry_model is not None:
-            try:
-                entry_p = entry_model['model'].predict_proba(X[entry_model['features']]) if entry_model is not M else P
-                entry_probabilities = dict(zip(X['ticker'], entry_p[:, [0, 3]].tolist()))
-                direction_p = np.column_stack((entry_p[:, :2].sum(axis=1), entry_p[:, 2:].sum(axis=1)))
-                entry_direction_probabilities = dict(zip(
-                    X['ticker'], direction_p.tolist(),
-                ))
-            except (ValueError, KeyError, AttributeError):
-                pass
+        entry_probabilities = dict(zip(X['ticker'], P[:, [0, 3]].tolist()))
+        direction_p = np.column_stack((P[:, :2].sum(axis=1), P[:, 2:].sum(axis=1)))
         R.attrs['entry_probabilities'] = entry_probabilities
-        R.attrs['entry_direction_probabilities'] = entry_direction_probabilities
-        if shadow is not None and entry_probabilities is not None:
+        R.attrs['entry_direction_probabilities'] = dict(zip(X['ticker'], direction_p.tolist()))
+        R.attrs['uses_entry_model'] = True
+        if shadow is not None:
             try:
                 shadow.record(X, entry_probabilities, pd.Timestamp.now(tz='UTC'))
             except Exception:

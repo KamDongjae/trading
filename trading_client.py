@@ -1335,7 +1335,7 @@ class TradingClient:
     # ── [2026-12-07 수동, 사용자 요청] 예측 탭 ─────────────────────────
     # chart_forecast.py(1h봉 → 다음 H시간 시장대비 순위)로 매시 1분 이후 한 번,
     # 바이낸스 거래대금 상위 100 코인을 백그라운드에서 예측. '예측 자동진입' ON이면 급등(롱)/급락(숏) 확률이
-    # 예측 표는 최신 모델을, 바이낸스 모의 자동진입은 기존 모델과 CF_LONG_P / CF_SHORT_P를 사용.
+    # 예측 표와 바이낸스 모의 자동진입은 같은 진입용 모델과 확률을 사용.
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
@@ -1467,35 +1467,28 @@ class TradingClient:
             self._cf_retry_at = 0
             self._cfg(self._cf_info, text="새 기준봉 예측 대기 중", fg="#555555")
             return
-        ps = R.attrs.get('short_signal_p', self.CF_SHORT_P)
+        if not R.attrs.get('uses_entry_model'):
+            self._cfg(self._cf_info, text="진입용 예측 표를 사용할 수 없음 · 코드 버전 확인", fg="#e04040")
+            return
         rows = R.to_dict('records')
-        sig = self._cf_signals({r['coin']: (r['급락'], r['급등']) for r in rows}, ps)
-        entry_p = R.attrs.get('entry_probabilities')
-        if 'entry_probabilities' in R.attrs:
-            entry_sig = self._cf_entry_signals(entry_p or {}, R.attrs.get('entry_direction_probabilities') or {})
-        else:
-            entry_sig = self._cf_entry_signals(
-                {r['coin']: (r['급락'], r['급등']) for r in rows},
-                {r['coin']: (r['급락'] + r['하강'], r['급등'] + r['상승']) for r in rows},
-            )
+        entry_sig = self._cf_entry_signals(
+            {r['coin']: (r['급락'], r['급등']) for r in rows},
+            {r['coin']: (r['급락'] + r['하강'], r['급등'] + r['상승']) for r in rows},
+        )
         t = self.cf_tree
         t.delete(*t.get_children())
         for r in rows:
-            s = sig.get(r['coin'])
-            t.insert("", "end", values=[r['coin'], r['예상']] + [f"{r[c]:.2f}" for c in self._cf_cols[2:]],
+            s = entry_sig.get(r['coin'])
+            t.insert("", "end", values=[r['coin'], r['예상']] + [f"{r[c]:.4f}" for c in self._cf_cols[2:]],
                      tags=(s[0],) if s else ())
-        n_s = sum(v[0] == 'short' for v in sig.values())
-        entry_info = ""
-        if 'short_signal_p' in R.attrs:
-            entry_info = (" · 모의 신호 조회 실패" if entry_p is None
-                          else f" · 모의 숏 {sum(v[0] == 'short' for v in entry_sig.values())}"
-                               f" / 롱 {sum(v[0] == 'long' for v in entry_sig.values())}")
+        n_short = sum(side == 'short' for side, _ in entry_sig.values())
+        n_long = len(entry_sig) - n_short
         self._cfg(self._cf_info, fg="#555555",
-                  text=f"기준봉 {ts:%m-%d %H:%M} KST · 다음 {h}h 시장대비 · {len(rows)}종목 · "
-                       f"급락 후보≥{ps:g} {n_s}{entry_info} · 갱신 {now:%H:%M}")
+                  text=f"1시간봉 마감 {ts + timedelta(hours=1):%m-%d %H:%M} KST · 계산 {now:%H:%M} · "
+                       f"다음 {h}h 시장대비 · {len(rows)}종목 · 진입 후보 숏 {n_short} / 롱 {n_long}")
         self._cf_bar = ts
         self._cf_retry_at = 0
-        if self._cf_signal_bar == ts or (entry_p is None and 'entry_probabilities' in R.attrs):
+        if self._cf_signal_bar == ts:
             return
         consecutive = self._cf_signal_bar == ts - timedelta(hours=1)
         enabled = self.auto_cfg.get('cf_on')
