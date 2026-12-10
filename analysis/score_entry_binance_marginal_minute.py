@@ -129,7 +129,8 @@ def price_delays(rows, available, keys):
         if any(volume[offset] <= 0 or volume[offset + HOLD_MINUTES - 1] <= 0 for offset in DELAYS_MINUTES):
             missing[row.Index] = "no_volume_at_modeled_fill"
             continue
-        if not np.allclose([prices[0, 0], prices[HOLD_MINUTES - 1, 1]], [row.fill_price, row.exit_price], atol=0., rtol=1e-13):
+        if hasattr(row, "fill_price") and hasattr(row, "exit_price") and not np.allclose(
+                [prices[0, 0], prices[HOLD_MINUTES - 1, 1]], [row.fill_price, row.exit_price], atol=0., rtol=1e-13):
             missing[row.Index] = "original_hourly_fill_did_not_match_minute_quotes"
             continue
         if row.timestamp.year != (row.complete_at + pd.Timedelta(minutes=max(DELAYS_MINUTES))).year:
@@ -137,6 +138,14 @@ def price_delays(rows, available, keys):
             continue
         for offset in DELAYS_MINUTES:
             by_delay[offset][row.Index] = (prices[offset, 0], prices[offset + HOLD_MINUTES - 1, 1])
+    if not {"fill_price", "exit_price"}.issubset(rows.columns) and by_delay[0]:
+        original = pd.DataFrame.from_dict(by_delay[0], orient="index", columns=["entry", "exit"])
+        _, replayed = archive.entry_returns(rows.loc[original.index, "verdict"], original.entry, original.exit)
+        mismatched = original.index[~np.isclose(replayed, rows.loc[original.index, "net_pct"], rtol=0., atol=1e-10)]
+        for index in mismatched:
+            missing[index] = "original_hourly_net_did_not_match_minute_quotes"
+            for quotes in by_delay.values():
+                quotes.pop(index)
     return by_delay, missing
 
 
