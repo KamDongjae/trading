@@ -392,8 +392,12 @@ def refresh():
             score_status.update(score_trial.poll(db, score_plan, quotes.fetch_closed, exchange_clock))
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
         report = summarize(db, plan, prefill, info, errors, kst_now(), score_plan, score_status)
-        report["adaptive_market_regime_paper"] = (regime_trial.summarize(db, score_plan, policy_revision)
-                                                  if policy_revision is not None else policy_status)
+        if policy_revision is not None:
+            try:
+                policy_status = regime_trial.summarize(db, score_plan, policy_revision)
+            except (KeyError, ValueError, sqlite3.Error) as error:
+                policy_status = {"state": "unavailable", "detail": str(error)}
+        report["adaptive_market_regime_paper"] = policy_status
     write_json(REPORT, report)
     if cached is not None:
         try:

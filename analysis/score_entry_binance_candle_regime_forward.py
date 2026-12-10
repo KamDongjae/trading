@@ -123,6 +123,29 @@ def prospective(rows, calendar):
     return pd.concat(scoped) if scoped else empty, pd.concat(selected) if selected else empty
 
 
+def validation_evidence(settled, calendar):
+    research = {}
+    for regime, side in CELLS:
+        cell = f"{regime}/{side}"
+        subset = settled.loc[settled.market_regime.eq(regime) & settled.verdict.eq(side)]
+        evidence = loss.report(subset)
+        enough = evidence["one_position"]["n"] >= MIN_CALIBRATION and subset.block_start.nunique() >= 2
+        status = "collecting_forward_evidence"
+        if enough:
+            status = "passed_forward_check" if evidence["stability"] else "failed_forward_check"
+        months = {}
+        for snapshot in calendar:
+            rule = snapshot["criteria"][cell]["rule"]
+            if rule is None:
+                continue
+            month = pd.Timestamp(snapshot["month_start_kst"])
+            frame = subset.loc[subset.block_start.eq(month)]
+            months[month.strftime("%Y-%m")] = {"calibration_settlements": rule["calibration"],
+                                                "subsequent_settlements": loss.outcome(frame)}
+        research[cell] = {"status": status, "out_of_sample": evidence["one_position"], "months_with_rules": months}
+    return research
+
+
 def summarize(db, score_plan, policy_revision):
     current = ledger(db, score_plan["metadata"])
     history = db.execute("""SELECT month_start, registered_at, rules_json FROM movement_score_regime_month
@@ -138,9 +161,7 @@ def summarize(db, score_plan, policy_revision):
             "prospective_admissions": loss.report(settled),
             "same_eligible_clocks_fixed_55": loss.report(mature.loc[mature.probability.ge(TARGET)]),
             "same_eligible_clocks_direct_55": loss.report(mature.loc[mature.direct_probability.ge(TARGET)]),
-            "prospective_admissions_by_regime_and_side": {
-                f"{regime}/{side}": loss.report(settled.loc[settled.market_regime.eq(regime) & settled.verdict.eq(side)])
-                for regime, side in CELLS}}
+            "forward_validation_by_regime_and_side": validation_evidence(settled, snapshots)}
 
 
 def historical(base_plan, score_plan):
@@ -175,6 +196,7 @@ def historical(base_plan, score_plan):
     write_json(OUTPUT, {"stage": "historical_replay_of_prospective_monthly_regime_criteria", "score_revision": score_plan["metadata"]["revision"],
                         "policy_revision": revision(score_plan["metadata"]["revision"]), "clock_book_fingerprint": fingerprint,
                         "quote_coverage": coverage, "calendar": calendar, "results": outcomes,
+                        "forward_validation_by_regime_and_side": validation_evidence(chosen, calendar),
                         "protocol": ("Use fixed models trained before July 2025. For each month, determine rules solely from historical "
                                      "outcomes completed before the month began. Reconstruct the one-minute-before-fill scores from closed "
                                      "minute quotes. The replay treats an archival four-hour outcome as available at its close. The live "
