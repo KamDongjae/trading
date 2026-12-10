@@ -84,11 +84,11 @@ def apply(rows, rule):
     return rows.loc[eligible].assign(probability=lambda subset: subset.forecast)
 
 
-def choose(calibration):
+def choose(calibration, *, include_median_filter=True):
     cuts = sorted(set(ABSOLUTE_CUTS) | set(calibration.forecast.quantile(PAST_RANK_QUANTILES)))
     options, near = [], []
     for cut in cuts:
-        for positive_median in (False, True):
+        for positive_median in ((False, True) if include_median_filter else (False,)):
             rule = {"cut": cut, "positive_median": positive_median}
             offers = apply(calibration, rule)
             fills = BOOK(offers)
