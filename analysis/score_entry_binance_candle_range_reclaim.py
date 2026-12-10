@@ -110,7 +110,7 @@ def walk_forward(quoted):
     return scored, receipts
 
 
-def main(proposal_cache, expanded_cache):
+def verified_calendar(proposal_cache, expanded_cache):
     hashes, original, _, counts = overlap.references(proposal_cache)
     stored = []
     for year, before in sorted(original.items()):
@@ -123,16 +123,15 @@ def main(proposal_cache, expanded_cache):
     calendar = baseline[["signal_at", "market_regime"]].drop_duplicates().set_index("signal_at").sort_index()
     if not calendar.index.is_unique:
         raise ValueError("Each signal hour must have a single point-in-time regime")
-    offers, before_ranking = select_candidates(calendar)
-    quotes, failures, receipt = coverage.minute.load_quotes(offers)
-    exact = coverage.reprice(offers, quotes, coverage.PRIMARY_DELAY)
-    if exact.empty:
-        raise ValueError("No range reentry had a complete tradable minute window")
-    scored, calibration = walk_forward(exact)
-    weekly = json.loads(overlay.timing.OUTPUT.read_text(encoding="utf-8"))
+    weekly_content = overlay.timing.OUTPUT.read_bytes()
+    weekly = json.loads(weekly_content)
     if weekly["reference_sha256"] != hashes["funding_sha256"]:
         raise ValueError("The weekly benchmark must match the verified funding scores")
     benchmark = overlap.plan.blend.direction.action(pd.concat(original.values()))
+    return calendar, benchmark, weekly, {**hashes, "weekly_sha256": sha256(weekly_content).hexdigest()}
+
+
+def evaluate(scored, benchmark, weekly):
     results = {}
     for year, cohort in scored.groupby(scored.signal_at.dt.year):
         current = benchmark.loc[benchmark.signal_at.dt.year.eq(year) & benchmark.probability.ge(TARGET)]
@@ -161,7 +160,19 @@ def main(proposal_cache, expanded_cache):
                               "winning_score_order": score_win_order(cohort, "probability", ("block_start", "market_regime", "verdict"))}
         print(year, "quotes", len(cohort), "over 55", len(admitted), "booked", raw["one_position"]["n"],
               "net delta", round(delta, 2), flush=True)
-    write_json(OUTPUT, {"references": {**hashes, "weekly_sha256": sha256(overlay.timing.OUTPUT.read_bytes()).hexdigest()},
+    return results
+
+
+def main(proposal_cache, expanded_cache):
+    calendar, benchmark, weekly, hashes = verified_calendar(proposal_cache, expanded_cache)
+    offers, before_ranking = select_candidates(calendar)
+    quotes, failures, receipt = coverage.minute.load_quotes(offers)
+    exact = coverage.reprice(offers, quotes, coverage.PRIMARY_DELAY)
+    if exact.empty:
+        raise ValueError("No range reentry had a complete tradable minute window")
+    scored, calibration = walk_forward(exact)
+    results = evaluate(scored, benchmark, weekly)
+    write_json(OUTPUT, {"references": hashes,
                         "calendar_hours": len(calendar), "before_ranking": before_ranking, "ranked_before_pricing": len(offers),
                         "quote_coverage": {**receipt, "matched": len(exact), "price_failures": len(failures)},
                         "monthly_calibration": calibration, "annual": results, "range_hours": RANGE_HOURS,
