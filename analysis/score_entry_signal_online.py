@@ -9,8 +9,11 @@ import joblib
 import pandas as pd
 
 from score_entry_context import five_regimes, prefill_opportunities, snapshot_regimes
+from score_entry_coverage_shadow import readback as coverage_readback
 from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_revision_history
-from score_entry_opportunity_audit import BITHUMB_BUNDLE, blend_movement, magnitude_features
+from score_entry_opportunity_audit import (
+    BITHUMB_BUNDLE, LEGACY_BITHUMB_SCORE_RECIPE, bithumb_score_recipe, blend_movement, magnitude_features,
+)
 from score_entry_policy_shadow import save_and_settle, start_recording
 from score_entry_regime_audit import QUOTE_TOLERANCE, study_signals
 from score_entry_signal_model_audit import BUNDLE_PATH, FIELD_NAMES, blend, feature_rows
@@ -18,6 +21,7 @@ from replay_collector_auto_entry import FIELDS
 from simulation_review import write_json
 
 REPORT = ROOT / "results/score_entry_signal_shadow_binance.json"
+BITHUMB_REPORT = ROOT / "results/score_entry_signal_shadow_bithumb.json"
 LOOKBACK = pd.Timedelta(hours=12)
 PUBLICATION_WINDOW = pd.Timedelta(minutes=15)
 
@@ -121,17 +125,25 @@ def proposed_rows(market, bundle, now, started):
     )
 
 
+def shadow_model_revision(bundle, venue):
+    revision = bundle.get("revision") or joblib.hash({k: v for k, v in bundle.items() if k != "frozen_at"})
+    if venue == "bithumb":
+        current = bithumb_score_recipe()
+        if current != bundle.get("score_recipe", LEGACY_BITHUMB_SCORE_RECIPE):
+            revision = f"{revision}:{current}"
+    return hashlib.sha256((revision + f":{venue}_prefill_v1").encode()).hexdigest()
+
+
 def refresh(venue="binance"):
     now = kst_now()
-    report_path = REPORT if venue == "binance" else ROOT / "results/score_entry_signal_shadow_bithumb.json"
+    report_path = REPORT if venue == "binance" else BITHUMB_REPORT
     journal = report_path.with_suffix(".sqlite")
     bundle = joblib.load(BUNDLE_PATH if venue == "binance" else BITHUMB_BUNDLE)
     if bundle["venue"] != venue or tuple(bundle["features"]) != tuple(FIELD_NAMES):
         raise ValueError(f"{venue} candidate and live feature list differ")
     if not bundle["last_known_outcome"] < bundle["block_start"] <= bundle["frozen_at"] <= now:
         raise ValueError(f"{venue} model violates point-in-time constraints")
-    revision = bundle.get("revision") or joblib.hash({k: v for k, v in bundle.items() if k != "frozen_at"})
-    revision = hashlib.sha256((revision + f":{venue}_prefill_v1").encode()).hexdigest()
+    revision = shadow_model_revision(bundle, venue)
     started = start_recording(journal, now)
     market = recent_market(now, venue)
     active = now < bundle["expires_at"]
@@ -159,6 +171,11 @@ def refresh(venue="binance"):
         "capture_audit": capture,
         "projected_regime_policy": "fixed_probability" if venue == "bithumb" else "fixed_probability_and_positive_forecast",
     }
+    if venue == "bithumb":
+        try:
+            report["coverage_trials"] = coverage_readback(journal, venue, evidence, committed, revision)
+        except (KeyError, TypeError, ValueError) as error:
+            report["coverage_trial_error"] = str(error)
     write_json(report_path, report)
     print(report["published_at_kst"], report["status"], report["prospective"]["published"],
           report["prospective"]["pre_entry_settled"], flush=True)

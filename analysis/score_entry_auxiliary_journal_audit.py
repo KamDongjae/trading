@@ -1,19 +1,23 @@
 """Test earlier confirmed journal signals as training data for the six-hour verdict model."""
 import argparse
 
+import joblib
 import numpy as np
 import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_opportunity_audit as opportunity
-from score_entry_archive_audit import CONTEXT, EARLY, confirmed_journal
+from score_entry_archive_audit import CONTEXT, EARLY, SIGNAL_WINDOW, confirmed_journal
 from score_entry_context import snapshot_regimes
+from score_entry_coverage_shadow import register, registration
 from score_entry_directional_model_audit import same_count
 from score_entry_net_policy_audit import (
-    BLOCK, EXCHANGES, MIN_CALIBRATION, ROOT, TARGET, kst_now, performance, score_win_order,
+    BLOCK, EXCHANGES, MIN_CALIBRATION, ROOT, STATES, TARGET, kst_now, performance, score_win_order,
 )
-from score_entry_policy_stability_audit import START, choose_scores, policy_report
+from score_entry_policy_stability_audit import START, choose_scores, policy_report, target_hit
 from score_entry_relative_cut_audit import comparison_groups
+from score_entry_signal_model_audit import FIELD_NAMES
+from score_entry_signal_online import BITHUMB_REPORT, shadow_model_revision
 from score_entry_signals import read_market
 from simulation_review import write_json
 
@@ -158,10 +162,96 @@ def compare(rows, now):
             "coverage_calibrated_canonical_scores": benchmarks}
 
 
+def freeze_coverage(canonical, predictions, observed, *, bundle=None, journal=None, validation=None):
+    bundle = bundle if bundle is not None else joblib.load(opportunity.BITHUMB_BUNDLE)
+    journal = journal if journal is not None else BITHUMB_REPORT.with_suffix(".sqlite")
+    block, expires = bundle["block_start"], bundle["expires_at"]
+    if (bundle["venue"] != VENUE or bundle["kind"] != "movement_then_logged_side"
+            or tuple(bundle["features"]) != FIELD_NAMES or not block <= observed < expires
+            or block != EARLY + ((observed - EARLY) // BLOCK) * BLOCK):
+        raise ValueError("Coverage trial needs the current canonical Bithumb movement bundle")
+    train = canonical.loc[canonical.complete_at.lt(block)]
+    probes = train.loc[train.venue.eq(VENUE)]
+    if len(probes) != bundle["own_count"] or train.complete_at.max() != bundle["last_known_outcome"]:
+        raise ValueError("Frozen and replayed Bithumb models have different training horizons")
+    replayed = opportunity.blend_movement(opportunity.fit(train), opportunity.fit(probes), len(probes), probes)
+    sealed = opportunity.blend_movement(bundle["pooled"], bundle["own"], bundle["own_count"], probes)
+    if not np.allclose(replayed, sealed, rtol=1e-8, atol=1e-10):
+        raise ValueError("Frozen Bithumb scores differ from the reference used to calibrate coverage")
+    history = predictions.loc[predictions.timestamp.ge(START) & predictions.complete_at.lt(block)]
+    if len(history) < MIN_CALIBRATION or history.block_start.nunique() < 2:
+        raise ValueError("Coverage trial needs at least two earlier forecast blocks with settled labels")
+    cuts = {}
+    for state in STATES:
+        cuts[state] = {}
+        for side in ("LONG", "SHORT"):
+            cut, source, n, target, selected = matched_coverage_cut(history, state, side, "nonoverlapping")
+            cuts[state][side] = {"cut": cut, "source": source, "calibration_signals": n,
+                                 "target_calibration_count": target, "actual_calibration_count": selected}
+    plan = {
+        "candidate": "canonical_cut_calibrated_to_nonoverlapping_auxiliary_model",
+        "baseline_cut": TARGET, "calibration_signals": len(history),
+        "latest_calibration_outcome_kst": history.complete_at.max().isoformat(),
+        "reference_probability_checks": len(probes), "cuts": cuts,
+    }
+    if validation is not None:
+        plan["renewal_validation"] = validation
+    return register(journal, exchange=VENUE, block=block,
+                    revision=shadow_model_revision(bundle, VENUE), frozen_at=kst_now(), expires=expires, plan=plan)
+
+
+def renewal_gate(predictions, block):
+    complete = predictions.loc[predictions.timestamp.ge(START)
+                               & predictions.block_start.add(BLOCK + SIGNAL_WINDOW).le(block)
+                               & predictions.complete_at.lt(block)]
+    if complete.empty:
+        return {"passed": False, "reasons": ["no_completed_walkforward_blocks"], "evaluated": 0}
+    reference = performance(complete.loc[complete.reference.ge(TARGET), "logged_net"])
+    check = coverage_benchmark(complete, "nonoverlapping", block)["policy"]
+    candidate = check["all"]
+    omissions = check["leave_one_selected_test_block_out"]
+    reasons = []
+    if candidate["n"] < MIN_CALIBRATION or len(omissions) < 2:
+        reasons.append("too_few_selected_signals_or_blocks")
+    if not candidate["n"] or candidate["win_pct"] < TARGET * 100 or candidate["sum_net_pct"] <= 0:
+        reasons.append("coverage_cut_misses_win_or_profit_target")
+    if any(not result["n"] or result["win_pct"] < TARGET * 100 or result["sum_net_pct"] <= 0
+           for result in omissions.values()):
+        reasons.append("target_fails_after_omitting_a_selected_block")
+    if (candidate["sum_net_pct"] < reference["sum_net_pct"] or
+            (reference["n"] and candidate["n"] and candidate["win_pct"] < reference["win_pct"])):
+        reasons.append("below_fixed_baseline")
+    return {"passed": not reasons, "reasons": reasons, "evaluated": len(complete),
+            "candidate": candidate, "fixed_baseline": reference, "leave_one_selected_block_out": omissions}
+
+
+def renew_coverage(canonical, market, now, *, bundle=None, journal=None):
+    bundle = bundle if bundle is not None else joblib.load(opportunity.BITHUMB_BUNDLE)
+    journal = journal if journal is not None else BITHUMB_REPORT.with_suffix(".sqlite")
+    block = bundle["block_start"]
+    existing = registration(journal, VENUE, block)
+    if existing is not None:
+        return {"status": "already_registered", **existing}
+    _, outcomes = confirmed_journal(VENUE, market, now)
+    auxiliary, _ = auxiliary_signals(market, outcomes)
+    predictions, _ = forecasts(canonical, auxiliary, now)
+    gate = renewal_gate(predictions, block) if not predictions.empty else {
+        "passed": False, "reasons": ["no_walkforward_forecasts"], "evaluated": 0,
+    }
+    if not gate["passed"]:
+        return {"status": "historical_gate_failed", "block_start_kst": block.isoformat(), "validation": gate}
+    trial = freeze_coverage(canonical, predictions, now, bundle=bundle, journal=journal, validation=gate)
+    return {"status": "registered", **trial}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--as-of", type=pd.Timestamp)
+    parser.add_argument("--freeze-coverage", action="store_true",
+                        help="Register a one-time Bithumb shadow comparison against the active score bundle.")
     args = parser.parse_args()
+    if args.freeze_coverage and args.as_of is not None:
+        parser.error("--freeze-coverage needs the current KST clock; omit --as-of")
     now = args.as_of if args.as_of is not None else kst_now()
     with threadpool_limits(limits=4):
         canonical = []
@@ -174,14 +264,16 @@ def main():
                 _, outcomes = confirmed_journal(venue, market, now)
                 auxiliary, source = auxiliary_signals(market, outcomes)
                 print("confirmed extra", len(auxiliary), flush=True)
-        predictions, training = forecasts(pd.concat(canonical, ignore_index=True), auxiliary, now)
+        data = pd.concat(canonical, ignore_index=True)
+        predictions, training = forecasts(data, auxiliary, now)
+        trial = freeze_coverage(data, predictions, now) if args.freeze_coverage else None
     report = {
         "stage": "research_only", "venue": VENUE, "observed_at_kst": now.isoformat(), "target_win_rate": TARGET,
         "protocol": "Compare the existing Bithumb movement/direction score with versions trained on either all confirmed extra one-hour-rearm journal events or a subset whose same-ticker outcome windows do not overlap canonical training or one another. Auxiliary events require timestamp, tape verdict, displayed price and score agreement. All model fitting uses only settled prior labels. Hold the canonical six-hour test events, input features, outcomes, costs, fit recipe and venue weighting fixed. The main period uses October 23 and later forecasts for cutoff calibration; the earlier period is reported separately.",
         "coverage_benchmark_protocol": "For each future 3-day block, find a cutoff for the canonical score that approximately reproduces the count selected by each augmented model at 55 on only the already settled preceding forecasts. Calibrate within the same state and direction, falling back to the same direction or venue with at least 12 rows across two blocks. Keep the original 55 cutoff when no preceding reference qualifies. Ties can cause different calibration counts. No future entry count or outcomes are used.",
         "auxiliary_source": {**source, "all_outcomes": performance(auxiliary.logged_net),
                              "before_oct23": performance(auxiliary.loc[auxiliary.timestamp.lt(START), "logged_net"])},
-        "training": training, "periods": {},
+        "training": training, "periods": {}, "prospective_coverage_trial": trial,
     }
     if not predictions.empty:
         report["periods"] = {

@@ -22,6 +22,15 @@ VENUES = ("bithumb", "upbit")
 FEATURES = ("score", *COMPONENTS, "is_short", "is_upbit", *(f"state_{name}" for name in STATES))
 
 
+def read_trigger_log():
+    columns = ["signal_id", "opened_ts", "exchange", "ticker", "direction", "entry_price", "score", "regime", *COMPONENTS]
+    log = pd.read_csv(SOURCE, usecols=columns).rename(columns={"opened_ts": "timestamp"})
+    log.timestamp = pd.to_datetime(log.timestamp)
+    for column in ["entry_price", "score", *COMPONENTS]:
+        log[column] = pd.to_numeric(log[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    return log
+
+
 def prepare(log, venue, market, now):
     raw = log.loc[log.exchange.eq(venue) & log.timestamp.le(now - SIGNAL_WINDOW)
                   & log.entry_price.gt(0) & log.direction.isin(("long", "short"))
@@ -104,11 +113,7 @@ def main():
     parser.add_argument("--as-of", type=pd.Timestamp)
     args = parser.parse_args()
     now = args.as_of if args.as_of is not None else kst_now()
-    columns = ["signal_id", "opened_ts", "exchange", "ticker", "direction", "entry_price", "score", "regime", *COMPONENTS]
-    log = pd.read_csv(SOURCE, usecols=columns).rename(columns={"opened_ts": "timestamp"})
-    log.timestamp = pd.to_datetime(log.timestamp)
-    for column in ["entry_price", "score", *COMPONENTS]:
-        log[column] = pd.to_numeric(log[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    log = read_trigger_log()
     reports, signals = {}, []
     with threadpool_limits(limits=4):
         for venue in VENUES:

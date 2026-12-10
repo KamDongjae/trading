@@ -1,19 +1,22 @@
 """Separate cost-sized market movement from direction for 4h entry validation."""
 import argparse
+import ast
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+import pickle
 
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from score_entry_context import entry_returns, five_regimes, snapshot_regimes
+from score_entry_context import FEE, SLIP, entry_returns, five_regimes, snapshot_regimes
 from score_entry_net_policy_audit import (BLOCK, EXCHANGES, HORIZON, MIN_CALIBRATION, QUOTE_TOLERANCE,
                                          ROOT, STATES, TARGET, criterion_table, kst_now,
                                          performance, score_bands)
@@ -38,6 +41,15 @@ STRATEGIES = (
     ("adaptive_model_side", "model_net"),
 )
 BITHUMB_BUNDLE = ROOT / "results/.cache/score_entry_opportunity_bithumb.joblib"
+# The first frozen Bithumb bundle predates recipe metadata.
+LEGACY_BITHUMB_SCORE_RECIPE = "2bbabbaa749f10785164fb48b321a2bbc5405b6f7eb50982439c932658765899"
+SCORE_RECIPE_SYMBOLS = {
+    "score_entry_context.py": {"entry_returns", "five_regimes", "snapshot_regimes", "prefill_opportunities"},
+    "score_entry_opportunity_audit.py": {"MAGNITUDES", "ABSOLUTE", "apply", "blend_movement", "magnitude_features"},
+    "score_entry_signal_model_audit.py": {"FIELD_NAMES", "feature_rows"},
+    "score_entry_signal_online.py": {"LOOKBACK", "PUBLICATION_WINDOW", "recent_file", "recent_market", "proposed_rows"},
+    "replay_collector_auto_entry.py": {"FIELDS"},
+}
 
 
 def prepare(venue, now, *, use_official_upbit_exits=False, market=None):
@@ -193,6 +205,75 @@ def evaluate(data, start, now):
     }, rules, pooled
 
 
+def pipeline_score_state(pipeline):
+    """Retain fitted inference parameters independently of pickle object sharing."""
+    imputer, scaler, predictor = (step for _, step in pipeline.steps)
+    if (type(imputer) is not SimpleImputer or type(scaler) is not StandardScaler
+            or type(predictor) not in (LogisticRegression, Ridge)):
+        raise ValueError("Unexpected Bithumb score pipeline")
+    arrays = (
+        imputer.statistics_, imputer.indicator_.features_, imputer.feature_names_in_,
+        scaler.mean_, scaler.scale_, predictor.coef_, predictor.intercept_, getattr(predictor, "classes_", None),
+    )
+    normalized = [(np.asarray(value).dtype.str, np.asarray(value).tolist()) if value is not None else None
+                  for value in arrays]
+    return (
+        tuple((name, type(step).__name__, step.get_params(deep=False)) for name, step in pipeline.steps),
+        str(imputer._fit_dtype), normalized,
+    )
+
+
+@lru_cache(maxsize=1)
+def bithumb_score_recipe():
+    """Identify the code used to produce an online score, ignoring unrelated source changes."""
+    folder = Path(__file__).parent
+    recipe = []
+    for name, wanted in SCORE_RECIPE_SYMBOLS.items():
+        syntax = ast.parse((folder / name).read_text(encoding="utf-8"))
+        body = []
+        for statement in syntax.body:
+            if isinstance(statement, ast.FunctionDef) and statement.name in wanted:
+                body.append(ast.dump(statement))
+            elif isinstance(statement, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in wanted for target in statement.targets
+            ):
+                body.append(ast.dump(statement))
+        recipe.append((name, body))
+    return hashlib.sha256(repr((FEE, SLIP, recipe)).encode("utf-8")).hexdigest()
+
+
+def score_bundle_digest(bundle):
+    fields = ("venue", "kind", "block_start", "expires_at", "last_known_outcome", "features", "own_count", "criteria")
+    common = [bundle[field] for field in fields]
+    groups = (
+        bundle["pooled"], bundle["own"] if bundle["own"] is not None else (), (bundle["mean"],),
+    )
+    models = [tuple(pipeline_score_state(model) for model in group) for group in groups]
+    recipe = bundle.get("score_recipe", LEGACY_BITHUMB_SCORE_RECIPE)
+    return joblib.hash((common, models, recipe))
+
+
+def save_bithumb_bundle(path, bundle):
+    reused = False
+    if path.is_file():
+        try:
+            current = joblib.load(path)
+            reused = score_bundle_digest(current) == score_bundle_digest(bundle)
+        except (AttributeError, EOFError, ImportError, IndexError, KeyError, OSError,
+                TypeError, ValueError, pickle.UnpicklingError) as error:
+            print(f"Rebuilding unreadable Bithumb shadow bundle: {error}", flush=True)
+        if reused:
+            bundle = current
+    if not reused:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        joblib.dump(bundle, temporary, compress=3)
+        temporary.replace(path)
+    return {"revision": bundle["revision"], "frozen_at_kst": bundle["frozen_at"].isoformat(),
+            "expires_at_kst": bundle["expires_at"].isoformat(), "criteria": bundle["criteria"],
+            "reused_existing_bundle": reused}
+
+
 def freeze_bithumb(data, scored, start, now):
     boundary = start + ((now - start) // BLOCK) * BLOCK
     training = data.loc[data.complete_at.lt(boundary)]
@@ -214,13 +295,9 @@ def freeze_bithumb(data, scored, start, now):
         "block_start": boundary, "expires_at": boundary + BLOCK, "frozen_at": kst_now(),
         "last_known_outcome": training.complete_at.max(), "features": FIELD_NAMES,
         "pooled": pooled, "own": fit(own), "own_count": len(own), "mean": mean[1], "criteria": criteria,
+        "score_recipe": bithumb_score_recipe(),
     }
-    BITHUMB_BUNDLE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = BITHUMB_BUNDLE.with_name(f"{BITHUMB_BUNDLE.name}.{os.getpid()}.tmp")
-    joblib.dump(bundle, temporary, compress=3)
-    temporary.replace(BITHUMB_BUNDLE)
-    return {"revision": revision, "frozen_at_kst": bundle["frozen_at"].isoformat(),
-            "expires_at_kst": bundle["expires_at"].isoformat(), "criteria": criteria}
+    return save_bithumb_bundle(BITHUMB_BUNDLE, bundle)
 
 
 def main():
@@ -235,6 +312,8 @@ def main():
         parser.error("--freeze-bithumb needs the current KST clock; omit --as-of")
     if args.freeze_bithumb and args.upbit_official_recovery:
         parser.error("Keep Upbit official-quote recovery separate from the frozen Bithumb candidate")
+    if args.freeze_bithumb:
+        bithumb_score_recipe()
     now = args.as_of if args.as_of is not None else kst_now()
     venues, regimes = [], {}
     with threadpool_limits(limits=4):

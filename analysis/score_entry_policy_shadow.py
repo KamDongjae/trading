@@ -34,6 +34,15 @@ def connect(path):
             net_pct REAL,
             PRIMARY KEY (exchange, signal_at, ticker)
         );
+        CREATE TABLE IF NOT EXISTS policy_coverage_trial (
+            exchange TEXT NOT NULL,
+            block_start TEXT NOT NULL,
+            score_revision TEXT NOT NULL,
+            registered_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            plan TEXT NOT NULL,
+            PRIMARY KEY (exchange, block_start)
+        );
         """
     )
     columns = {row[1] for row in database.execute("PRAGMA table_info(policy_signal)")}
