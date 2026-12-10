@@ -48,8 +48,11 @@ def add_path(rows):
     rows = rows.reset_index(drop=True)
     epoch = rows.ts.dt.year.where(rows.ts.dt.year.le(2023), 2024)
     parts = []
-    for (year, ticker), cohort in rows.groupby([epoch, "ticker"], sort=False):
-        bars = archive.history(year, ticker, ranges=True)
+    for (_, ticker), cohort in rows.groupby([epoch, "ticker"], sort=False):
+        through_year = int(cohort.ts.dt.year.max())
+        bars = archive.history(through_year, ticker, ranges=True)
+        if not cohort.ts.isin(bars.index).all():
+            raise ValueError(f"Missing signal-hour candles for {ticker} through {through_year}")
         path = candle_path(bars).reindex(cohort.ts)
         path.index = cohort.index
         parts.append(path)
@@ -135,8 +138,9 @@ def evaluate(candidates, bundle):
         annual = {str(year): annual_scores(group) for year, group in prediction.groupby(prediction.timestamp.dt.year)
                   if year >= 2024}
         result[name] = {"decisions": decisions, "annual": annual}
-    return {"first_forecast_month_kst": earliest_issue.isoformat(),
-            "path_feature_coverage": rows[list(PATH)].notna().sum().to_dict(), "methods": result}
+    coverage = {str(year): {"offered": len(group), **group[list(PATH)].notna().sum().to_dict()}
+                for year, group in rows.groupby(rows.ts.dt.year)}
+    return {"first_forecast_month_kst": earliest_issue.isoformat(), "path_feature_coverage_by_year": coverage, "methods": result}
 
 
 def main():
