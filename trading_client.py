@@ -1339,9 +1339,10 @@ class TradingClient:
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
-    # 롱≥0.2는 2구간 마이너스(-0.99%, -2.09%) → 롱 자동진입 끔(1.01 = 안 뜸). 표의 초록 표시도 같이 꺼짐.
+    # 기존 단일 급등 확률 기준은 비활성화 상태이며, 진입에는 방향 합계도 별도로 적용한다.
     CF_LONG_P = 1.01
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
+    CF_DIRECTION_P = 0.75
     CF_MAX_PER_HOUR = 3
     # 두 자동진입에 적용하는 기본 가격 손절률. 설정에서 변경할 수 있다.
     AUTO_PRICE_STOP_PCT = 20
@@ -1430,6 +1431,15 @@ class TradingClient:
                 signals[coin] = ('short', down)
         return signals
 
+    def _cf_entry_signals(self, probabilities, direction_probabilities):
+        signals = self._cf_signals(probabilities, self.CF_SHORT_P)
+        for coin, (down, up) in direction_probabilities.items():
+            if down > self.CF_DIRECTION_P:
+                signals[coin] = ('short', down)
+            elif up > self.CF_DIRECTION_P:
+                signals[coin] = ('long', up)
+        return signals
+
     def _cf_poll(self):
         if self._cf_result is None:
             self.root.after(1000, self._cf_poll)
@@ -1452,8 +1462,13 @@ class TradingClient:
         rows = R.to_dict('records')
         sig = self._cf_signals({r['coin']: (r['급락'], r['급등']) for r in rows}, ps)
         entry_p = R.attrs.get('entry_probabilities')
-        entry_sig = (sig if 'entry_probabilities' not in R.attrs
-                     else self._cf_signals(entry_p or {}, self.CF_SHORT_P))
+        if 'entry_probabilities' in R.attrs:
+            entry_sig = self._cf_entry_signals(entry_p or {}, R.attrs.get('entry_direction_probabilities') or {})
+        else:
+            entry_sig = self._cf_entry_signals(
+                {r['coin']: (r['급락'], r['급등']) for r in rows},
+                {r['coin']: (r['급락'] + r['하강'], r['급등'] + r['상승']) for r in rows},
+            )
         t = self.cf_tree
         t.delete(*t.get_children())
         for r in rows:
@@ -1464,7 +1479,8 @@ class TradingClient:
         entry_info = ""
         if 'short_signal_p' in R.attrs:
             entry_info = (" · 모의 신호 조회 실패" if entry_p is None
-                          else f" · 모의 숏 {sum(v[0] == 'short' for v in entry_sig.values())}")
+                          else f" · 모의 숏 {sum(v[0] == 'short' for v in entry_sig.values())}"
+                               f" / 롱 {sum(v[0] == 'long' for v in entry_sig.values())}")
         self._cfg(self._cf_info, fg="#555555",
                   text=f"기준봉 {ts:%m-%d %H:%M} KST · 다음 {h}h 시장대비 · {len(rows)}종목 · "
                        f"급락 후보≥{ps:g} {n_s}{entry_info}")

@@ -494,13 +494,19 @@ def predict_live(*, include_entry_signals=False):
         R.attrs['short_signal_p'] = M['short_signal_p']
     if include_entry_signals:
         entry_probabilities = None
+        entry_direction_probabilities = None
         if entry_model is not None:
             try:
                 entry_p = entry_model['model'].predict_proba(X[entry_model['features']]) if entry_model is not M else P
                 entry_probabilities = dict(zip(X['ticker'], entry_p[:, [0, 3]].tolist()))
+                direction_p = np.column_stack((entry_p[:, :2].sum(axis=1), entry_p[:, 2:].sum(axis=1)))
+                entry_direction_probabilities = dict(zip(
+                    X['ticker'], direction_p.tolist(),
+                ))
             except (ValueError, KeyError, AttributeError):
                 pass
         R.attrs['entry_probabilities'] = entry_probabilities
+        R.attrs['entry_direction_probabilities'] = entry_direction_probabilities
         if shadow is not None and entry_probabilities is not None:
             try:
                 shadow.record(X, entry_probabilities, pd.Timestamp.now(tz='UTC'))
