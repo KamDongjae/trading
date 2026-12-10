@@ -92,14 +92,19 @@ def _write_pickle(frame, path):
     temp.replace(path)
 
 
-def build(cache):
-    path = cache / 'features.pkl'
-    location = cache / 'features.location'
+def _cache_file(cache, name):
+    path = cache / name
+    location = path.with_suffix('.location')
     if location.is_file():
         path = Path(location.read_text(encoding='utf-8').strip())
-        if not path.is_absolute() or path.name != 'features.pkl':
-            raise ValueError('features.location must name an absolute features.pkl path')
+        if not path.is_absolute() or path.name != name:
+            raise ValueError(f'{location.name} must name an absolute {name} path')
         path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def build(cache):
+    path = _cache_file(cache, 'features.pkl')
     if path.exists():
         return pd.read_pickle(path)
     print('Building chronological features', flush=True)
@@ -144,7 +149,7 @@ def score_fold(x, fold):
 
 
 def prepare(cache, folds):
-    paths = [(fold, cache / f'fold{fold}.pkl') for fold in folds]
+    paths = [(fold, _cache_file(cache, f'fold{fold}.pkl')) for fold in folds]
     if all(path.exists() for _, path in paths):
         return
     data = build(cache)
@@ -192,7 +197,7 @@ def _new_payoff_model():
 
 
 def _payoff_training(cache, data=None):
-    path = cache / 'payoff_training.pkl'
+    path = _cache_file(cache, 'payoff_training.pkl')
     if path.exists():
         return pd.read_pickle(path)
     data = build(cache) if data is None else data
@@ -416,7 +421,7 @@ CANDIDATES = [
 
 
 def _read_fold(cache, fold, *, with_volatility=False):
-    x = pd.read_pickle(cache / f'fold{fold}.pkl')
+    x = pd.read_pickle(_cache_file(cache, f'fold{fold}.pkl'))
     base, current = x['base'], x['current']
     x['blend'] = (base + current) / 2
     x['legacy_weighted'] = .75 * base + .25 * current
@@ -632,7 +637,7 @@ def main():
     if args.diagnose:
         fold = len(BOUNDARIES) - 2
         prepare(args.cache, [fold])
-        diagnose(pd.read_pickle(args.cache / f'fold{fold}.pkl'))
+        diagnose(pd.read_pickle(_cache_file(args.cache, f'fold{fold}.pkl')))
     elif args.prepare:
         prepare(args.cache, args.prepare)
     elif args.prepare_payoff:
