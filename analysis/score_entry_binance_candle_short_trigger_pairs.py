@@ -21,7 +21,7 @@ ORIGINAL = TWO.ORIGINAL_CALENDAR
 OUTPUT = BLEND.OUTPUT.with_name("score_entry_binance_candle_short_trigger_pairs.json")
 
 
-def forecast(ticker, clocks, year, reference):
+def forecast_proposals(ticker, clocks, year, reference):
     start = pd.Timestamp(year, 1, 1)
     end = start + pd.DateOffset(years=1)
     latest = pd.Timestamp(reference["latest_signal_kst"])
@@ -35,8 +35,13 @@ def forecast(ticker, clocks, year, reference):
     keys = list(zip(scores.block_start, scores.market_regime, strict=True))
     requested = pd.Series([weights.get(key, 0.) for key in keys], index=scores.index)
     usable = scores[list(plan.funding.SIDE_FIELDS)].notna().all(axis=1)
-    selected = BLEND.direction.action(BLEND.blended(scores, requested.where(usable, 0.)))
-    return selected, {"training": fit, "native_proposals_without_a_weight_receipt": sum(key not in weights for key in keys)}
+    blended = BLEND.blended(scores, requested.where(usable, 0.))
+    return blended, {"training": fit, "native_proposals_without_a_weight_receipt": sum(key not in weights for key in keys)}
+
+
+def forecast(ticker, clocks, year, reference):
+    proposals, evidence = forecast_proposals(ticker, clocks, year, reference)
+    return BLEND.direction.action(proposals), evidence
 
 
 def compare(scored, control, reference, extra_history, year):
