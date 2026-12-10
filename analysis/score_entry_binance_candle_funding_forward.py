@@ -1,0 +1,225 @@
+"""Record and settle the funding challenger on the existing paper entry clock."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import sqlite3
+
+import numpy as np
+import pandas as pd
+import requests
+from threadpoolctl import threadpool_limits
+
+import score_entry_binance_candle_combined_forward as combined
+import score_entry_binance_candle_funding as funding
+import score_entry_binance_candle_funding_paper_plan as plan_store
+import score_entry_binance_candle_paper_audit as audit
+from simulation_review import write_json
+
+
+DB = combined.DB.with_name("score_entry_binance_candle_funding_forward.sqlite")
+REPORT = DB.with_suffix(".json")
+FUNDING_API = "https://fapi.binance.com/fapi/v1/fundingRate"
+DETAIL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS funding_decision (
+    signal_id INTEGER PRIMARY KEY REFERENCES combined_signal(id),
+    baseline_signal_id INTEGER NOT NULL,
+    monthly_admitted INTEGER NOT NULL CHECK (monthly_admitted IN (0,1)),
+    requested_weight REAL NOT NULL CHECK (requested_weight BETWEEN 0 AND 1),
+    applied_weight REAL NOT NULL CHECK (applied_weight BETWEEN 0 AND requested_weight),
+    funding_receipt TEXT NOT NULL
+);
+"""
+
+
+def recent_funding(contract, signal):
+    utc = (signal - funding.KST).tz_localize("UTC")
+    end = int(utc.timestamp() * 1000) - 1
+    duration = int(funding.MAX_AGE.total_seconds() * 1000)
+    response = requests.get(FUNDING_API, params={"symbol": contract, "startTime": end - duration + 1, "endTime": end, "limit": 100},
+                            timeout=(3, 4))
+    response.raise_for_status()
+    entries = response.json()
+    if not isinstance(entries, list):
+        raise ValueError("Unexpected Binance funding response")
+    if len(entries) == 100:
+        raise ValueError("The funding response did not cover the complete observation window")
+    rates = []
+    for item in entries:
+        stamp = int(item["fundingTime"])
+        rate = float(item["fundingRate"])
+        if item["symbol"] != contract or not end - duration < stamp <= end or not np.isfinite(rate):
+            raise ValueError("Unexpected funding event in the requested window")
+        rates.append((stamp, rate))
+    if not rates:
+        return None
+    stamp, rate = max(rates)
+    return pd.Timestamp(stamp, unit="ms") + funding.KST, rate
+
+
+def paper_action(plan, control, row, tapes, fetch_funding):
+    signal = pd.Timestamp(row["signal_at"])
+    features = combined.live_inputs(json.loads(row["candidates"]), tapes).assign(signal_at=signal)
+    weight = plan["metadata"]["weights"][row["regime"]]
+    observed = {}
+    if weight:
+        contracts = sorted({funding.MARKET, *features.contract})
+
+        def quote(contract):
+            try:
+                result = fetch_funding(contract, signal)
+                if result is not None:
+                    stamp, rate = result
+                    if not signal - funding.MAX_AGE <= stamp < signal or not np.isfinite(rate):
+                        raise ValueError("The funding observation was stale or unavailable at signal time")
+                return result
+            except (KeyError, TypeError, ValueError, requests.RequestException):
+                return None
+
+        with ThreadPoolExecutor(max_workers=len(contracts)) as pool:
+            observed = dict(zip(contracts, pool.map(quote, contracts), strict=True))
+        timelines = {name: pd.Series([value[1]], index=pd.DatetimeIndex([value[0]])) if value is not None
+                     else pd.Series(dtype=float, index=pd.DatetimeIndex([])) for name, value in observed.items()}
+        features = funding.attach(features, timelines)
+    with threadpool_limits(limits=1):
+        scored = combined.score_actions(control["models"], features)
+        scores = scored.assign(applied_weight=0.)
+        if weight:
+            magnitude, price_model = control["models"]
+            cost_move = magnitude.predict_proba(features[combined.strength.VOLATILITY_INPUTS])[:, 1]
+            price = price_model.predict_proba(features[combined.pair.DIRECTION])[:, 1]
+            funding_q = plan["funding_model"].predict_proba(features[plan_store.FUNDING_DIRECTION])[:, 1]
+            applied = weight * features[list(funding.SIDE_FIELDS)].notna().all(axis=1)
+            native = cost_move * ((1 - applied) * price + applied * funding_q)
+            scores = scored.assign(p_native=native, p_reverse=cost_move - native, applied_weight=applied)
+    picks = combined.guards.add_wick(combined.pair.apply_direction(scores, scores.p_reverse.gt(scores.p_native)))
+    chosen = picks.sort_values(["probability", "ticker"], ascending=[False, True], kind="stable").iloc[0]
+    receipts = {name: {"settled_at_kst": result[0].isoformat(), "rate": result[1]} if result is not None else None
+                for name, result in observed.items()}
+    return chosen, weight, receipts
+
+
+def monthly_eligible(meta, regime, side, probability, wick):
+    rule = meta["decisions"][f"{regime}/{side}"]["rule"]
+    if rule is None or probability < combined.TARGET:
+        return False
+    guard = rule["wick_rule"]
+    return guard is None or guard["minimum"] <= wick <= guard["maximum"]
+
+
+def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=recent_funding):
+    meta = plan["metadata"]
+    signal, ready, fill = (pd.Timestamp(row[key]) for key in ("signal_at", "ready_at", "fill_at"))
+    if now() < ready or now() >= fill or signal <= pd.Timestamp(meta["registered_at_kst"]):
+        return "outside_challenger_window"
+    if row["revision"] != meta["base_revision"] or row["regime"] not in meta["weights"]:
+        raise ValueError("The baseline candidate does not match the frozen challenger")
+    if db.execute("SELECT 1 FROM combined_signal WHERE revision=? AND signal_at=? AND regime=?",
+                  (meta["revision"], row["signal_at"], row["regime"])).fetchone():
+        return "already_sealed"
+    choice, weight, receipts = paper_action(plan, control, row, tapes, fetch_funding)
+    scored = now()
+    sealed = max(exchange_clock(), now())
+    if not ready <= scored <= sealed < fill:
+        return "challenger_missed_seal"
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        final = max(sealed, now())
+        if final >= fill:
+            db.rollback()
+            return "challenger_missed_seal"
+        busy = db.execute("""SELECT COALESCE(MAX(fixed_admitted),0),COALESCE(MAX(wick_admitted),0),COALESCE(MAX(monthly_admitted),0)
+                             FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id
+                             WHERE s.fill_at<? AND s.complete_at>?""", (row["complete_at"], row["fill_at"])).fetchone()
+        probability = float(choice.probability)
+        wick = float(choice.adverse_wick_to_atr)
+        passes = probability >= combined.TARGET
+        admits = (int(passes and not busy[0]), int(passes and wick <= meta["wick_rule"]["maximum"] and not busy[1]),
+                  int(monthly_eligible(meta, row["regime"], choice.verdict, probability, wick) and not busy[2]))
+        insert = db.execute("""INSERT OR IGNORE INTO combined_signal
+            (revision,signal_at,regime,candidates,booked_at,ready_at,fill_at,complete_at,ticker,contract,verdict,
+             probability,adverse_wick_to_atr,scored_at,sealed_at,fixed_admitted,wick_admitted)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (meta["revision"], row["signal_at"], row["regime"], row["candidates"], row["booked_at"], row["ready_at"],
+                             row["fill_at"], row["complete_at"], choice.ticker, choice.contract, choice.verdict,
+                             probability, wick, scored.isoformat(), final.isoformat(), *admits[:2]))
+        if insert.rowcount:
+            db.execute("INSERT INTO funding_decision VALUES (?,?,?,?,?,?)",
+                       (insert.lastrowid, row["id"], admits[2], weight, float(choice.applied_weight), json.dumps(receipts)))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return "sealed_before_fill" if insert.rowcount else "already_sealed"
+
+
+def audit_report(book, plans, observed, active):
+    first = min(plans.values(), key=lambda plan: plan["metadata"]["registered_at_kst"])["metadata"]
+    check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD)
+    if len(book):
+        monthly_positions = []
+        receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
+        for row in book.sort_values(["sealed_at", "id"]).itertuples():
+            metadata = plans[row.revision]["metadata"]
+            signal = pd.Timestamp(row.signal_at)
+            passed = monthly_eligible(metadata, row.regime, row.verdict, row.probability, row.adverse_wick_to_atr)
+            busy = any(start < row.complete_at and end > row.fill_at for start, end in monthly_positions)
+            if not pd.Timestamp(metadata["registered_at_kst"]) < signal or metadata["month_kst"] != signal.to_period("M").start_time.isoformat():
+                check["violations"].append({"signal_id": int(row.id), "reason": "funding_plan_not_registered_for_signal"})
+            if (row.requested_weight != metadata["weights"][row.regime]
+                    or row.applied_weight not in (0., row.requested_weight)):
+                check["violations"].append({"signal_id": int(row.id), "reason": "unexpected_funding_weight"})
+            receipts = json.loads(row.funding_receipt)
+            if any(item is not None and not signal - funding.MAX_AGE <= pd.Timestamp(item["settled_at_kst"]) < signal
+                   for item in receipts.values()):
+                check["violations"].append({"signal_id": int(row.id), "reason": "funding_event_not_known_before_signal"})
+            if row.applied_weight and any(receipts.get(contract) is None for contract in (row.contract, funding.MARKET)):
+                check["violations"].append({"signal_id": int(row.id), "reason": "funding_weight_without_observations"})
+            if bool(row.monthly_admitted) != bool(passed and not busy):
+                check["violations"].append({"signal_id": int(row.id), "reason": "monthly_admission_mismatch"})
+            if passed and not busy:
+                monthly_positions.append((row.fill_at, row.complete_at))
+            if row.signal_at in receipt_by_id:
+                receipt_by_id[row.signal_at]["admission"]["monthly_admitted"] = (
+                    "admitted" if passed and not busy else "position_slot_occupied" if passed else "monthly_rule_declined")
+    check["status"] = "failed" if check["violations"] else "passed"
+    valid = audit.verified_rows(book, check["violations"])
+    check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
+    check["active_revision"] = active["metadata"]["revision"] if active is not None else None
+    return check
+
+
+def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS, journal=DB, output=REPORT):
+    files = sorted(directory.glob("????-??.zip"))
+    if not files:
+        return {"status": "not_registered"}
+    plans = {}
+    for path in files:
+        plan = plan_store.load(path, control)
+        plans[plan["metadata"]["revision"]] = plan
+    current_month = now().to_period("M").start_time.isoformat()
+    active = next((plan for plan in plans.values() if plan["metadata"]["month_kst"] == current_month), None)
+    status = "no_shared_candidate" if active is not None else "current_month_not_registered"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(journal, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(combined.SCHEMA + DETAIL_SCHEMA)
+        if row is not None and active is not None:
+            signal = pd.Timestamp(row["signal_at"])
+            required = {combined.MARKET, *(candidate["contract"] for candidate in json.loads(row["candidates"]))}
+            if signal <= pd.Timestamp(active["metadata"]["registered_at_kst"]):
+                status = "before_challenger_registration"
+            elif len(json.loads(row["candidates"])) != 2 or not required.issubset(tapes):
+                status = "shared_quote_window_unavailable"
+            else:
+                status = record(db, active, control, row, tapes, exchange_clock, now)
+        errors = []
+        for revision in plans:
+            errors.extend(combined.settle(db, revision, fetch, now))
+        book = pd.read_sql_query("SELECT s.*,d.monthly_admitted,d.requested_weight,d.applied_weight,d.funding_receipt "
+                                 "FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id", db)
+        check = audit_report(book, plans, now(), active)
+    report = {"status": status, "audited_at_kst": now().isoformat(), "active_plan": active["metadata"] if active else None,
+              "paper_audit": check, "quote_errors": errors}
+    write_json(output, report)
+    return report

@@ -304,13 +304,20 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
         row = db.execute("""SELECT * FROM combined_signal WHERE revision=? AND sealed_at IS NULL AND fill_at>?
                            ORDER BY signal_at DESC LIMIT 1""", (meta["revision"], now().isoformat())).fetchone()
         errors = []
+        shared_tapes = {}
+
+        def shared_fetch(contract, signal, count, observed, **options):
+            candles = fetch(contract, signal, count, observed, **options)
+            shared_tapes[contract] = candles
+            return candles
+
         if row is not None and len(json.loads(row["candidates"])) == 2:
             delay = (pd.Timestamp(row["ready_at"]) - now()).total_seconds()
             if delay > 0:
                 wait(delay + .25)
             for attempt in range(2):
                 try:
-                    status = record(db, plan, row, fetch, exchange_clock, now)
+                    status = record(db, plan, row, shared_fetch, exchange_clock, now)
                     break
                 except (ValueError, RuntimeError, requests.RequestException) as error:
                     errors.append({"signal_at_kst": row["signal_at"], "detail": str(error)})
@@ -319,6 +326,17 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                         break
                     wait(2)
                     row = db.execute("SELECT * FROM combined_signal WHERE id=?", (row["id"],)).fetchone()
+        challenger = None
+        if path == PLAN and journal == DB:
+            try:
+                import score_entry_binance_candle_funding_forward as funding_forward
+
+                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now)
+                proof = auxiliary.get("paper_audit", {})
+                challenger = {"status": auxiliary["status"], "audited_signals": proof.get("audited_signals", 0),
+                              "monthly_paper_outcomes": proof.get("monthly_paper_outcomes")}
+            except Exception as failure:
+                challenger = {"status": "unavailable", "detail": str(failure)}
         errors.extend(settle(db, meta["revision"], fetch, now))
         book = pd.read_sql_query("SELECT * FROM combined_signal WHERE revision=?", db, params=(meta["revision"],))
         observed = now()
@@ -332,7 +350,7 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
         settled["complete_at"] = pd.to_datetime(settled.complete_at, format="ISO8601")
         report = {"status": status, "observed_at_kst": observed.isoformat(), "plan": meta, "booked": len(book),
                   "sealed": int(book.sealed_at.notna().sum()), "settled": len(settled), "quote_errors": errors,
-                  "ledger_audit": ledger_audit,
+                  "ledger_audit": ledger_audit, "funding_challenger": challenger,
                   "score_order": score_win_order(settled, "probability", ("block_start", "market_regime", "verdict")),
                   "paper_outcomes": {field: pair.policy_summary(settled.loc[settled[field].eq(1)])
                                      for field in ("fixed_admitted", "wick_admitted")}}
