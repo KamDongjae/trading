@@ -86,13 +86,13 @@ def weekly_levels(known, paused):
     return defaults, changes
 
 
-def walk(history, test, start):
-    assert history.complete_at.lt(start).all() and test.timestamp.ge(start).all()
+def walk(history, test, start, *, decision_timestamp="timestamp"):
+    assert history.complete_at.lt(start).all() and test[decision_timestamp].ge(start).all()
     base_cells = evidence(history.loc[history.probability.ge(TARGET)])
     paused = {cell for cell, item in base_cells.items() if item["status"] == "loss"}
     defaults = {cell: math.inf if cell in paused else TARGET for cell in CELLS}
     current = test.copy().reset_index(drop=True)
-    current["week"] = current.timestamp.dt.to_period("W-SUN").dt.start_time
+    current["week"] = current[decision_timestamp].dt.to_period("W-SUN").dt.start_time
     current["default_cut"] = [defaults.get((side, state), TARGET) for side, state in zip(current.verdict, current.market_regime)]
     pool = pd.concat([history, current], ignore_index=True)
     baseline = current.loc[current.probability.ge(current.default_cut)]
@@ -101,9 +101,9 @@ def walk(history, test, start):
     for week, offered in current.groupby("week", sort=True):
         begin = max(week, start)
         known = pool.loc[pool.complete_at.lt(begin)]
-        assert known.timestamp.lt(begin).all()
+        assert known[decision_timestamp].lt(begin).all()
         for name, months in LOOKBACKS.items():
-            recent = known if months is None else known.loc[known.timestamp.ge(begin - pd.DateOffset(months=months))]
+            recent = known if months is None else known.loc[known[decision_timestamp].ge(begin - pd.DateOffset(months=months))]
             levels, changes = weekly_levels(recent, paused)
             cuts = [levels.get((side, state), TARGET) for side, state in zip(offered.verdict, offered.market_regime)]
             selected[name].extend(offered.index[offered.probability.ge(cuts)])
