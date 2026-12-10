@@ -327,11 +327,12 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                     wait(2)
                     row = db.execute("SELECT * FROM combined_signal WHERE id=?", (row["id"],)).fetchone()
         challenger = None
+        auxiliary = None
         if path == PLAN and journal == DB:
             try:
                 import score_entry_binance_candle_funding_forward as funding_forward
 
-                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now)
+                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now, output=None)
                 proof = auxiliary.get("paper_audit", {})
                 challenger = {"status": auxiliary["status"], "audited_signals": proof.get("audited_signals", 0),
                               "monthly_paper_outcomes": proof.get("monthly_paper_outcomes")}
@@ -342,6 +343,13 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
         observed = now()
         ledger_audit = audit.integrity(book, meta, observed, PREFILL, ENTRY, HOLD)
         verified = audit.verified_rows(book, ledger_audit["violations"])
+        if auxiliary is not None:
+            try:
+                compared = funding_forward.publish_comparison(auxiliary, verified)
+                if compared is not None:
+                    challenger["prospective_comparison"] = {key: compared[key] for key in ("status", "paired_settled_clocks")}
+            except Exception as failure:
+                challenger["prospective_comparison"] = {"status": "unavailable", "detail": str(failure)}
         settled = verified.loc[verified.settled_at.notna()].copy()
         settled["net_pct"] = pd.to_numeric(settled.net_pct)
         settled["market_regime"] = settled.regime

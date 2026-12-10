@@ -13,6 +13,7 @@ import score_entry_binance_candle_combined_forward as combined
 import score_entry_binance_candle_funding as funding
 import score_entry_binance_candle_funding_paper_plan as plan_store
 import score_entry_binance_candle_paper_audit as audit
+import score_entry_binance_candle_paper_pairs as comparison
 from simulation_review import write_json
 
 
@@ -56,7 +57,7 @@ def recent_funding(contract, signal):
     return pd.Timestamp(stamp, unit="ms") + funding.KST, rate
 
 
-def rank_actions(plan, control, features, weight):
+def score_actions(plan, control, features, weight):
     with threadpool_limits(limits=1):
         scored = combined.score_actions(control["models"], features)
         scores = scored.assign(applied_weight=0.)
@@ -68,8 +69,28 @@ def rank_actions(plan, control, features, weight):
             applied = weight * features[list(funding.SIDE_FIELDS)].notna().all(axis=1)
             native = cost_move * ((1 - applied) * price + applied * funding_q)
             scores = scored.assign(p_native=native, p_reverse=cost_move - native, applied_weight=applied)
+    return scores
+
+
+def rank_actions(plan, control, features, weight):
+    scores = score_actions(plan, control, features, weight)
     picks = combined.guards.add_wick(combined.pair.apply_direction(scores, scores.p_reverse.gt(scores.p_native)))
     return picks.sort_values(["probability", "ticker"], ascending=[False, True], kind="stable").iloc[0]
+
+
+def probe_strength(plan, control, inputs, weight):
+    reference = score_actions(plan, control, inputs, weight)
+    results = {}
+    for field, increment in combined.strength.STRENGTH_PROBES:
+        raised = inputs[field] + increment
+        if field == "agreement":
+            raised = raised.clip(upper=1.)
+        changed = raised.gt(inputs[field])
+        scores = score_actions(plan, control, inputs.assign(**{field: raised}), weight)
+        results[field] = {"tested_candidates": int(changed.sum()),
+                          "native_decreased": int(scores.p_native.loc[changed].lt(reference.p_native.loc[changed] - 1e-12).sum()),
+                          "reverse_increased": int(scores.p_reverse.loc[changed].gt(reference.p_reverse.loc[changed] + 1e-12).sum())}
+    return results
 
 
 def paper_action(plan, control, row, tapes, fetch_funding):
@@ -160,6 +181,7 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
 def audit_report(book, plans, control, observed, active):
     first = min(plans.values(), key=lambda plan: plan["metadata"]["registered_at_kst"])["metadata"]
     check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD)
+    probes = {}
     if len(book):
         monthly_positions = []
         receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
@@ -195,6 +217,10 @@ def audit_report(book, plans, control, observed, active):
                         or not np.allclose([replay.probability, replay.adverse_wick_to_atr, replay.applied_weight],
                                            [row.probability, row.adverse_wick_to_atr, row.applied_weight], rtol=0, atol=1e-12)):
                     check["violations"].append({"signal_id": int(row.id), "reason": "recorded_score_does_not_reproduce"})
+                strength_check = probe_strength(plans[row.revision], control, inputs, row.requested_weight)
+                probes[row.id] = strength_check
+                if any(result["native_decreased"] or result["reverse_increased"] for result in strength_check.values()):
+                    check["violations"].append({"signal_id": int(row.id), "reason": "score_strength_direction_violation"})
             except (KeyError, TypeError, ValueError):
                 check["violations"].append({"signal_id": int(row.id), "reason": "invalid_score_receipt"})
             if bool(row.monthly_admitted) != bool(passed and not busy):
@@ -207,6 +233,12 @@ def audit_report(book, plans, control, observed, active):
     check["status"] = "failed" if check["violations"] else "passed"
     valid = audit.verified_rows(book, check["violations"])
     check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
+    check["strength_evidence"] = {
+        "tested_signals": len(probes),
+        "probes": {field: {name: sum(row[field][name] for row in probes.values())
+                           for name in ("tested_candidates", "native_decreased", "reverse_increased")}
+                   for field, _ in combined.strength.STRENGTH_PROBES},
+    }
     check["active_revision"] = active["metadata"]["revision"] if active is not None else None
     return check
 
@@ -244,5 +276,18 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
         check = audit_report(book, plans, control, now(), active)
     report = {"status": status, "audited_at_kst": now().isoformat(), "active_plan": active["metadata"] if active else None,
               "paper_audit": check, "quote_errors": errors}
-    write_json(output, report)
+    if output is not None:
+        write_json(output, report)
     return report
+
+
+def publish_comparison(report, baseline, *, journal=DB, output=REPORT):
+    if "paper_audit" not in report:
+        return None
+    with closing(sqlite3.connect(f"{journal.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        rows = pd.read_sql_query("SELECT s.*,d.baseline_signal_id,d.monthly_admitted FROM combined_signal s "
+                                 "JOIN funding_decision d ON d.signal_id=s.id", db)
+    valid = audit.verified_rows(rows, report["paper_audit"]["violations"])
+    compared = comparison.evidence(baseline, valid)
+    write_json(output, {**report, "prospective_comparison": compared})
+    return compared
