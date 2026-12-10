@@ -162,7 +162,7 @@ def summarize(rows, prices, missing):
     return result
 
 
-def main():
+def weekly_admissions():
     original, _, reference = execution.read_reference()
     selected = []
     for year in (2025, 2026):
@@ -172,9 +172,13 @@ def main():
         choices = execution.selected_rows(offers, receipt, begin)
         execution.check_original(choices, receipt, original.loc[original.complete_at.lt(begin)])
         selected.append(choices["recent_6_months"])
+    return pd.concat(selected), reference
+
+
+def load_quotes(signals):
     symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
     symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
-    rows = pd.concat(selected).assign(contract=lambda values: values.ticker.map(symbol_map))
+    rows = signals.assign(contract=signals.ticker.map(symbol_map))
     keys = windows(rows.loc[rows.contract.notna()])
     needed = sorted({day for group in keys.values() for day in group})
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -191,14 +195,19 @@ def main():
             if i % 50 == 0:
                 print("Archive days checked", i, "of", len(needed), flush=True)
     prices, missing = price_delays(rows, available, keys)
+    return prices, missing, {"required_symbol_days": len(needed), "missing_archive_days": errors, "rest_source_days": live_source}
+
+
+def main():
+    rows, reference = weekly_admissions()
+    prices, missing, source_coverage = load_quotes(rows)
     annual = summarize(rows, prices, missing)
     eligible = [str(offset) for offset in DELAYS_MINUTES if offset and annual["2025"]["by_entry_delay_minutes"][str(offset)]["holdout_55_profit_and_omissions"]]
     rule = min(eligible, key=int) if eligible else None
     result_2026 = annual["2026"]["by_entry_delay_minutes"][rule] if rule else None
     write_json(OUTPUT, {"stage": "retrospective_minute_execution_comparison", "score_revision": reference["score_revision"],
                         "source": SOURCE, "recent_days_rest_source": KLINES_API, "fee_per_side": archive.FEE,
-                        "slippage_per_side": archive.SLIP, "required_symbol_days": len(needed),
-                        "missing_archive_days": errors, "rest_source_days": live_source,
+                        "slippage_per_side": archive.SLIP, **source_coverage,
                         "offset_selected_on_2025_only": int(rule) if rule else None,
                         "independently_confirmed_in_2026": bool(result_2026 and result_2026["holdout_55_profit_and_omissions"]),
                         "annual": annual, "protocol": ("Keep the original six-month weekly strategy admissions. Read exchange USD-M "
