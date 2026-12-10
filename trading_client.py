@@ -1343,7 +1343,7 @@ class TradingClient:
     CF_LONG_P = 1.01
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_MAX_PER_HOUR = 3
-    # 손절 시뮬(reports/chart_forecast_stop_log.txt): 숏 상위 0.5% + 가격 20% 손절이 4구간 모두 플러스(평균 +1.23%), 5~10%는 흔들려 손해
+    # 두 자동진입에 적용하는 기본 가격 손절률. 설정에서 변경할 수 있다.
     AUTO_PRICE_STOP_PCT = 20
 
     def _build_forecast_panel(self):
@@ -3840,11 +3840,6 @@ class TradingClient:
             if not path:
                 return None
 
-    def _record_auto_signal(self, channel, ticker, verdict, now_ts):
-        key = (channel, ticker, verdict)
-        last = self._auto_last_seen.get(key)
-        self._auto_last_seen[key] = now_ts
-        return last is not None and AUTO_RESIGNAL_GAP_H and now_ts - last < AUTO_RESIGNAL_GAP_H * 3600
             rg = None
             with open(path, 'r', newline='', encoding='utf-8') as f:
                 for r in csv.DictReader(f):
@@ -3854,10 +3849,14 @@ class TradingClient:
         except Exception:
             return None
 
+    def _record_auto_signal(self, channel, ticker, verdict, now_ts):
+        key = (channel, ticker, verdict)
+        last = self._auto_last_seen.get(key)
+        self._auto_last_seen[key] = now_ts
+        return last is not None and AUTO_RESIGNAL_GAP_H and now_ts - last < AUTO_RESIGNAL_GAP_H * 3600
+
     def _auto_entry_check(self, data_list, ex=None):
-        """판정 롱/숏이 새로 뜬 코인을 $AUTO_ENTRY_USD×AUTO_ENTRY_LEVERAGE로 바로 진입(잔고 무시).
-        카드에 보이는 판정(확률필터 ON/OFF 설정 반영)을 기준으로 한다.
-        [2026-11-22] ex를 주면 그 거래소 기준(보고 있지 않은 거래소 백그라운드 체크용)."""
+        """Find new regular signals, then submit through the shared order checks."""
         ex = ex or self.current_exchange
         if self._position_reset_pending or not data_list:
             self._write_auto_diagnostics(ex, data_list, {}, 'position_reset' if self._position_reset_pending else 'empty_snapshot')
@@ -4810,12 +4809,13 @@ class TradingClient:
                     "지금 시점까지의 지표만 쓰는 예측이라 24h·3일 등락 칸(지난 등락)과는 다릅니다."),
             ("확률필터 ON/OFF 버튼", "ON(기본)이면 서버가 확률모델로 걸러낸 판정을, OFF면 걸러내기 전 원래 판정을 보여줍니다. "
                     "화면 표시만 바뀌고 서버 판정·수집 로그는 그대로입니다. 기기마다 따로 기억됩니다."),
-            ("자동진입 버튼", "누르면 설정 창이 뜹니다. '신호 뜨면 자동 구매'를 켜면 판정 롱/숏이 새로 뜰 때마다 "
-                    "정한 증거금·레버리지(기본 $30×3배)로 바로 진입합니다. '하락장이면 롱 자동진입 안 함'(기본 켬)을 켜면 바이낸스 시장 레짐이 하락장일 때 롱은 건너뛰고(빗썸·업비트 판정도 바이낸스 레짐으로 판단), '강한 숏 2배'(기본 켬)를 켜면 4h 예상이 -1% 이하인 숏은 금액을 2배로 넣습니다. 켜는 순간 이미 떠 있던 신호는 건너뛰고, "
+            ("자동진입 설정", "코인탭과 예측탭에서 같은 설정 창을 엽니다. '일반 자동진입'과 '예측 자동진입'을 각각 켤 수 있습니다. "
+                    "두 방식은 증거금·레버리지·잔고 모드·진입 제한·자동 정리 설정을 함께 사용합니다. "
+                    "'하락장이면 롱 자동진입 안 함'을 켜면 바이낸스 시장 레짐이 하락장일 때 롱을 건너뜁니다. "
+                    "'강한 숏 2배'를 켜면 조건을 충족한 숏의 증거금을 늘립니다. 켜는 순간 이미 떠 있던 신호는 건너뛰고, "
                     "같은 코인에 포지션이 있으면 건너뜁니다. 바이낸스 선물에 없는 코인(카드의 '선물 미상장')은 롱·숏 모두 자동진입하지 않습니다. 잔고 제한은 충전된 잔고 안에서만(부족하면 건너뜀), "
                     "잔고 무시는 부족해도 강제로 들어가서 잔고가 마이너스가 될 수 있습니다. 클라이언트가 켜져 있을 때만 "
-                    "동작하고, 결과는 버튼 옆과 auto_entry_log.csv에 남습니다. '진입 후 N시간 지나면 자동 정리'(기본 48, 0=안 함)는 "
-                    "시간 전이라도 가격 기준 이익이 15% 이상 났다가 최대 이익에서 3%p 되돌리면 먼저 정리합니다(수익 유지 컷, 기록엔 '수익유지'로 남음). "
+                    "동작하고, 결과는 버튼 옆과 auto_entry_log.csv에 남습니다. 공통 보유 시간과 가격 손절을 설정할 수 있습니다. "
                     "자동진입으로 산 포지션만 정리하며, 클라이언트가 꺼져 있다가 켜지면 시간이 지난 것부터 바로 정리합니다. "
                     "기기마다 따로 기억됩니다."),
             ("순위 탭", "서버 최종 롱·숏 판정이 있고 4h 시장 대비 예상 등락률이 계산된 코인을 방향별 최대 10개 표시합니다. "
