@@ -64,6 +64,7 @@ def evidence(reference, alternative):
     results["exit_reasons"] = alternative.exit_reason.value_counts().to_dict()
     results["ambiguous_minutes"] = int(alternative.both_barriers.sum())
     results["mean_minutes_held"] = float(alternative.exit_minute.mean()) if len(alternative) else None
+    results["severe_loss_counts"] = {str(size): int(alternative.net_pct.le(-size + 1e-10).sum()) for size in (5, 8)}
     if len(alternative):
         omissions = [alternative.loc[alternative.block_start.ne(m), "net_pct"] for m in alternative.block_start.unique()]
         results["omissions_keep_55_and_profit"] = len(omissions) >= 2 and all(target_hit(remaining) for remaining in omissions)
