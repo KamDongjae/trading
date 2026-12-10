@@ -328,6 +328,7 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                     row = db.execute("SELECT * FROM combined_signal WHERE id=?", (row["id"],)).fetchone()
         challenger = None
         auxiliary = None
+        funding_book = None
         continuity = None
         if path == PLAN and journal == DB:
             try:
@@ -338,7 +339,8 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                 needs_continuity = row is not None and funding_continuity.scheduled(registered, pd.Timestamp(row["signal_at"])) is None
                 if needs_continuity:
                     continuity = funding_continuity.collect(plan, registered, row, shared_tapes, fetch, exchange_clock, now)
-                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now, output=None, plans=registered)
+                auxiliary, funding_book = funding_forward.refresh_with_audit(plan, row, shared_tapes, fetch, exchange_clock, now,
+                                                                            output=None, plans=registered)
                 proof = auxiliary.get("paper_audit", {})
                 challenger = {"status": auxiliary["status"], "audited_signals": proof.get("audited_signals", 0),
                               "monthly_paper_outcomes": proof.get("monthly_paper_outcomes")}
@@ -383,7 +385,8 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
         if source is not None and book.signal_at.eq(source[0].isoformat()).any():
             observed_source = None
         try:
-            observation.refresh(plan, observed_source, queue_status, fetch, exchange_clock, now, wait)
+            observation.refresh(plan, observed_source, queue_status, fetch, exchange_clock, now, wait,
+                                funding_report=auxiliary, funding_book=funding_book)
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as failure:
             write_json(observation.REPORT, {"status": "unavailable", "observed_at_kst": now().isoformat(),
                                             "primary_hourly_status": queue_status, "detail": str(failure)})

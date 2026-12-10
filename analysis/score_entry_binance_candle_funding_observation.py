@@ -1,19 +1,21 @@
 """Observe paired candidates omitted by the primary hourly calendar."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 
 import joblib
 import pandas as pd
 import requests
 
 import score_entry_binance_candle_combined_forward as combined
+import score_entry_binance_candle_funding_calendar_forward as calendar_paper
 import score_entry_binance_candle_funding_forward as funding
 from simulation_review import write_json
 
 
 DB = combined.DB.with_name("score_entry_binance_candle_funding_observation.sqlite")
 REPORT = DB.with_suffix(".json")
-REASONS = {"below_hourly_tail", "regime_slot_occupied"}
+REASONS = calendar_paper.INCLUDED
 TWO = combined.TWO
 
 
@@ -71,7 +73,7 @@ def prepare(control, source, reason, observed):
             "fill_at": fill.isoformat(), "complete_at": (fill + combined.HOLD).isoformat(), "observation_reason": reason}
 
 
-def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journal=DB, output=REPORT):
+def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journal=DB, output=REPORT, funding_report=None, funding_book=None):
     row, tapes, errors = None, {}, []
     status = "no_rejected_shared_candidate"
     if source is not None and reason in REASONS and funding.plan_store.month_path(source[0], funding.plan_store.PLANS).is_file():
@@ -98,7 +100,7 @@ def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journa
                     if attempt or now() + pd.Timedelta(seconds=2) >= fill:
                         break
                     wait(2)
-    result = funding.refresh(control, row, tapes, fetch, exchange_clock, now, journal=journal, output=None)
+    result, observed_book = funding.refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, journal=journal, output=None)
     proof = result.get("paper_audit", {})
     recent = [{key: value for key, value in receipt.items() if key != "admission"}
               for receipt in proof.get("recent_signals", [])]
@@ -109,5 +111,10 @@ def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journa
               "by_rejection_reason": proof.get("rejected_candidates", {}), "recent_signals": recent,
               "short_trigger_paper": proof.get("short_trigger_paper"),
               "quote_errors": errors + result.get("quote_errors", [])}
+    if funding_report is not None:
+        try:
+            report["weekly_calendar_paper"] = calendar_paper.review(funding_report, funding_book, result, observed_book, now, journal=journal)
+        except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
+            report["weekly_calendar_paper"] = {"status": "unavailable", "detail": str(failure)}
     write_json(output, report)
     return report

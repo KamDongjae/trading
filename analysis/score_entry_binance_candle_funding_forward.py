@@ -277,11 +277,17 @@ def load_plans(control, directory=plan_store.PLANS, *, role=None):
     return {plan["metadata"]["revision"]: plan for plan in loaded}
 
 
-def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS, journal=DB, output=REPORT, plans=None):
+def read_book(db):
+    return pd.read_sql_query("SELECT s.*,d.monthly_admitted,d.requested_weight,d.applied_weight,d.funding_receipt "
+                             "FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id", db)
+
+
+def refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS,
+                       journal=DB, output=REPORT, plans=None):
     if plans is None:
         plans = load_plans(control, directory)
     if not plans:
-        return {"status": "not_registered"}
+        return {"status": "not_registered"}, None
     current_month = now().to_period("M").start_time.isoformat()
     active = next((plan for plan in plans.values() if plan["metadata"]["month_kst"] == current_month), None)
     status = "no_shared_candidate" if active is not None else "current_month_not_registered"
@@ -302,13 +308,12 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
         errors = []
         for revision in plans:
             errors.extend(combined.settle(db, revision, fetch, now))
-        book = pd.read_sql_query("SELECT s.*,d.monthly_admitted,d.requested_weight,d.applied_weight,d.funding_receipt "
-                                 "FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id", db)
+        book = read_book(db)
         check = audit_report(book, plans, control, now(), active)
+        valid = audit.verified_rows(book, check["violations"])
         adaptive = None
         weekly = None
         if journal == DB:
-            valid = audit.verified_rows(book, check["violations"])
             try:
                 adaptive = regime_review.review(db, valid, control["metadata"]["revision"], now)
                 preview = adaptive["next_month_preview"]
@@ -328,6 +333,12 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
         report["weekly_regime_forward"] = weekly
     if output is not None:
         write_json(output, report)
+    return report, valid
+
+
+def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS, journal=DB, output=REPORT, plans=None):
+    report, _ = refresh_with_audit(control, row, tapes, fetch, exchange_clock, now,
+                                   directory=directory, journal=journal, output=output, plans=plans)
     return report
 
 
