@@ -1,9 +1,11 @@
 """Refresh the frozen candle study from closed public Binance USDT-M bars."""
 import argparse
+from contextlib import closing
 import hashlib
 import inspect
 import json
 import os
+import sqlite3
 
 import joblib
 import numpy as np
@@ -23,6 +25,7 @@ history_source = archive.ROOT / "history_binance"
 candle_delta = archive.CACHE / "binance_candle_forward_delta.joblib"
 parity_report = archive.ROOT / "results/score_entry_binance_candle_feed_parity.json"
 feed_report = archive.ROOT / "results/score_entry_binance_candle_feed.json"
+publication_db = feed_report.with_suffix(".sqlite")
 API = "https://fapi.binance.com"
 HOUR = pd.Timedelta(hours=1)
 QUOTES = ["open", "high", "low", "close", "volume", "value"]
@@ -217,7 +220,41 @@ def refresh_candles(frames, catalog, onboard, memes):
     return end, now, len(refresh), changed
 
 
-def forward_metrics(saved, frames, onboard, memes, end, now):
+def record_pre_settlement(scored, settled, plan, published_at):
+    revision = plan["revision"]
+    current = scored.loc[scored.complete_at.gt(published_at)]
+    with closing(sqlite3.connect(publication_db, timeout=30)) as journal, journal:
+        journal.execute("""
+            CREATE TABLE IF NOT EXISTS paper_score (
+                revision TEXT NOT NULL, signal_at TEXT NOT NULL, ticker TEXT NOT NULL,
+                setup TEXT NOT NULL, verdict TEXT NOT NULL, regime TEXT NOT NULL,
+                published_at TEXT NOT NULL, complete_at TEXT NOT NULL, probability REAL NOT NULL,
+                net_pct REAL, PRIMARY KEY (revision, signal_at, ticker, setup, verdict)
+            )
+        """)
+        journal.executemany("""
+            INSERT OR IGNORE INTO paper_score (revision, signal_at, ticker, setup, verdict, regime,
+                                                published_at, complete_at, probability)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [(revision, row.timestamp.isoformat(), row.ticker, row.setup, row.verdict, row.market_regime,
+               published_at.isoformat(), row.complete_at.isoformat(), float(row.probability))
+              for row in current.itertuples(index=False)])
+        journal.executemany("""
+            UPDATE paper_score SET net_pct=? WHERE revision=? AND signal_at=? AND ticker=? AND setup=? AND verdict=?
+              AND regime=? AND complete_at=? AND net_pct IS NULL
+        """, [(float(row.net_pct), revision, row.timestamp.isoformat(), row.ticker, row.setup, row.verdict,
+               row.market_regime, row.complete_at.isoformat()) for row in settled.itertuples(index=False)])
+        recorded = pd.read_sql_query("""
+            SELECT signal_at, complete_at, ticker, setup, verdict, regime AS market_regime, probability, net_pct
+            FROM paper_score WHERE revision=?
+        """, journal, params=(revision,))
+    known = recorded.loc[recorded.net_pct.notna()]
+    accepted = known.loc[known.probability.ge(plan["threshold"])]
+    return {"published": len(recorded), "settled": len(known), "accepted_55": observed_target(accepted.net_pct),
+            "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct)}
+
+
+def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False):
     plan = saved["report"]
     registered = pd.Timestamp(plan["registered_at_kst"])
     future = {"status": "awaiting_new_candles", "modeled_execution": "next_hour_open_with_fixed_costs",
@@ -232,7 +269,8 @@ def forward_metrics(saved, frames, onboard, memes, end, now):
     scored = study.score(raw, saved["models"])
     settled = scored.loc[scored.complete_at.le(now) & scored.net_pct.notna()]
     accepted = settled.loc[settled.probability.ge(plan["threshold"])]
-    return {**future, "status": "collecting" if len(settled) else "awaiting_settled_signals",
+    publications = {"pre_settlement": record_pre_settlement(scored, settled, plan, kst_now())} if publish else {}
+    return {**future, **publications, "status": "collecting" if len(settled) else "awaiting_settled_signals",
             "scored_signals": len(scored), "scored_settled": len(settled),
             "pending_55": int((scored.probability.ge(plan["threshold"]) & scored.complete_at.gt(now)).sum()),
             "accepted_55": observed_target(accepted.net_pct),
@@ -261,8 +299,8 @@ def main():
             raise ValueError("The current candle recipe differs from the verified comparison")
         try:
             end, now, tracked, changed = refresh_candles(frames, catalog, onboard, memes)
-            report = forward_metrics(saved, frames, onboard, memes, end, now)
-        except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
+            report = forward_metrics(saved, frames, onboard, memes, end, now, publish=True)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, requests.RequestException) as error:
             prior = json.loads(feed_report.read_text(encoding="utf-8-sig")) if feed_report.is_file() else {}
             previous_ok = prior.get("last_successful_observation_kst", prior.get("observed_at_kst"))
             write_json(feed_report, {**prior, "status": "feed_unavailable", "observed_at_kst": kst_now().isoformat(),
