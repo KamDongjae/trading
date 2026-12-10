@@ -15,6 +15,7 @@ from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_entry_price_limit as price_limit
+import score_entry_binance_candle_regime_forward as regime_trial
 import score_entry_binance_candle_score_forward as score_trial
 import score_entry_binance_marginal_confirmation_shadow as quotes
 from score_entry_context import entry_returns
@@ -319,6 +320,7 @@ def refresh():
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         db.executescript(score_trial.SCHEMA)
+        db.executescript(regime_trial.SCHEMA)
         prefill = register_prefill(db, plan, kst_now())
         try:
             score_plan = score_trial.load(plan)
@@ -326,6 +328,14 @@ def refresh():
         except (OSError, EOFError, KeyError, ValueError) as error:
             score_plan = None
             score_status = {"state": "unavailable", "detail": str(error)}
+        policy_revision = None
+        policy_status = {"state": "waiting_for_score_plan"}
+        if score_plan is not None:
+            try:
+                policy_revision = regime_trial.monthly_snapshot(db, score_plan, kst_now())
+            except (KeyError, ValueError, sqlite3.Error) as error:
+                db.rollback()
+                policy_status = {"state": "unavailable", "detail": str(error)}
         try:
             signal, candidates, catalog, frames, info = history.scan()
             cached = (frames, info["warm_cache_parity"])
@@ -382,6 +392,8 @@ def refresh():
             score_status.update(score_trial.poll(db, score_plan, quotes.fetch_closed, exchange_clock))
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
         report = summarize(db, plan, prefill, info, errors, kst_now(), score_plan, score_status)
+        report["adaptive_market_regime_paper"] = (regime_trial.summarize(db, score_plan, policy_revision)
+                                                  if policy_revision is not None else policy_status)
     write_json(REPORT, report)
     if cached is not None:
         try:
@@ -398,6 +410,7 @@ if __name__ == "__main__":
     mode.add_argument("--freeze", action="store_true", help="Validate and register the historical rule only")
     mode.add_argument("--prepare", action="store_true", help="Build and validate the warm hourly cache only")
     mode.add_argument("--register-scores", action="store_true", help="Freeze the fixed-direction score comparison")
+    mode.add_argument("--replay-regimes", action="store_true", help="Replay the monthly market-regime proposal rules on archived quotes")
     args = parser.parse_args()
     if args.freeze:
         freeze()
@@ -406,5 +419,11 @@ if __name__ == "__main__":
     elif args.register_scores:
         plan = score_trial.register(freeze())
         print("Score comparison registered", plan["metadata"]["registered_at_kst"], plan["metadata"]["revision"], flush=True)
+    elif args.replay_regimes:
+        base = freeze()
+        plan = score_trial.load(base)
+        if plan is None:
+            raise ValueError("Register the fixed-direction scores first")
+        regime_trial.historical(base, plan)
     else:
         refresh()
