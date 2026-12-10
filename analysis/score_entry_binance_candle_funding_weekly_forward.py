@@ -78,6 +78,33 @@ def load_seed(path, base_revision):
     return settings, rows[list(FIELDS)].assign(settled_at=rows.complete_at)
 
 
+def calendar_revision(base_revision, settings):
+    methods = (regime.fit, regime.eligible, regime.pooled.forecast_month, regime.pooled.evidence,
+               regime.pooled.choose_evidence, regime.pooled.guards.independently_validate)
+    return joblib.hash((base_revision, settings["cache_sha256"], WEEK, TARGET, [inspect.getsource(method) for method in methods]))
+
+
+def stored_calendar(db, revision):
+    stored = db.execute("SELECT week_start, frozen_at, evidence FROM funding_regime_week WHERE revision=? ORDER BY week_start",
+                        (revision,)).fetchall()
+    return [{"week_kst": start, "frozen_at_kst": frozen, **json.loads(evidence)} for start, frozen, evidence in stored]
+
+
+def portfolio(live, calendar, observed):
+    covered, chosen = [], []
+    signal_week = live.signal_at.dt.to_period(WEEK).dt.start_time
+    for snapshot in calendar:
+        start, frozen = (pd.Timestamp(snapshot[field]) for field in ("week_kst", "frozen_at_kst"))
+        if frozen > observed:
+            continue
+        fresh = live.loc[signal_week.eq(start) & live.signal_at.gt(frozen) & live.sealed_at.gt(frozen)]
+        covered.append(fresh)
+        chosen.append(regime.eligible(fresh, snapshot["decisions"]))
+    common = pd.concat(covered) if covered else live.iloc[:0]
+    booked = regime.EXECUTION.DISJOINT(pd.concat(chosen) if chosen else live.iloc[:0])
+    return common, booked
+
+
 def review(db, verified, base_revision, now, *, seed=SEED, fetch=None):
     if not seed.is_file():
         return {"status": "historical_seed_not_registered"}
@@ -89,9 +116,7 @@ def review(db, verified, base_revision, now, *, seed=SEED, fetch=None):
     live = regime.normalize_book(verified, observed)
     if len(live):
         archive = archive.loc[archive.signal_at.lt(live.signal_at.min())]
-    methods = (regime.fit, regime.eligible, regime.pooled.forecast_month, regime.pooled.evidence,
-               regime.pooled.choose_evidence, regime.pooled.guards.independently_validate)
-    revision = joblib.hash((base_revision, settings["cache_sha256"], WEEK, TARGET, [inspect.getsource(method) for method in methods]))
+    revision = calendar_revision(base_revision, settings)
     db.execute(SCHEMA)
     if not db.execute("SELECT 1 FROM funding_regime_week WHERE revision=? AND week_start=?",
                       (revision, week.isoformat())).fetchone():
@@ -106,18 +131,8 @@ def review(db, verified, base_revision, now, *, seed=SEED, fetch=None):
             with db:
                 db.execute("INSERT OR IGNORE INTO funding_regime_week VALUES(?,?,?,?)",
                            (revision, week.isoformat(), frozen.isoformat(), json.dumps(evidence, allow_nan=False)))
-    stored = db.execute("SELECT week_start, frozen_at, evidence FROM funding_regime_week WHERE revision=? ORDER BY week_start",
-                        (revision,)).fetchall()
-    calendar = [{"week_kst": start, "frozen_at_kst": frozen, **json.loads(evidence)} for start, frozen, evidence in stored]
-    covered, chosen = [], []
-    signal_week = live.signal_at.dt.to_period(WEEK).dt.start_time
-    for snapshot in calendar:
-        start, frozen = (pd.Timestamp(snapshot[field]) for field in ("week_kst", "frozen_at_kst"))
-        fresh = live.loc[signal_week.eq(start) & live.signal_at.gt(frozen) & live.sealed_at.gt(frozen)]
-        covered.append(fresh)
-        chosen.append(regime.eligible(fresh, snapshot["decisions"]))
-    common = pd.concat(covered) if covered else live.iloc[:0]
-    booked = regime.EXECUTION.DISJOINT(pd.concat(chosen) if chosen else live.iloc[:0])
+    calendar = stored_calendar(db, revision)
+    common, booked = portfolio(live, calendar, observed)
     result = regime.outcomes(booked)
     reference = regime.outcomes(common.loc[common.monthly_admitted.eq(1)])
     report = {"status": "paper_comparison", "revision": revision, "source_plan_revision": settings["source_plan_revision"],

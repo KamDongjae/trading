@@ -1,0 +1,201 @@
+"""Reconcile realized USD-M payments on the verified forward paper journals."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import sqlite3
+
+import pandas as pd
+import requests
+
+import score_entry_binance_candle_funding_forward as funding
+import score_entry_binance_candle_funding_observation as observation
+import score_entry_binance_candle_funding_single_forward as single
+from score_entry_binance_funding_payments import BOUNDARY, FUNDING_API, MAX_PRIOR_AGE, cashflows, fetch_events, parse_events
+from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target, score_win_order
+from simulation_review import write_json
+
+
+DB = funding.DB.with_name("score_entry_binance_candle_funding_paper_costs.sqlite")
+REPORT = DB.with_suffix(".json")
+JOURNALS = {"official": (funding.DB, 2), "paired_observation": (observation.DB, 2), "single_origin": (single.DB, 1)}
+READY_LAG = 2 * BOUNDARY
+POLL_LIMIT = 12
+ERRORS = (KeyError, TypeError, ValueError, requests.RequestException)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_funding_payment_window (
+    contract TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    complete_at TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    query_through TEXT NOT NULL,
+    events TEXT,
+    error TEXT,
+    PRIMARY KEY (contract, signal_at, complete_at)
+);
+"""
+
+
+def verified_books(control, plans, journals, observed):
+    books, audits = {}, {}
+    for label, (path, origin_count) in journals.items():
+        try:
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as journal:
+                source = funding.read_book(journal)
+                proof = funding.audit_report(source, plans, control, observed, active=None, origin_count=origin_count)
+                valid = funding.audit.verified_rows(source, proof["violations"]).loc[lambda rows: rows.sealed_at.notna()]
+                audits[label] = {"status": proof["status"], "violations": proof["violations"]}
+                if label == "official":
+                    valid, audits[label]["weekly_calendar"] = weekly_selection(journal, valid, control, observed)
+            books[label] = valid.rename(columns={"fill_at": "timestamp"}).assign(
+                **{col: pd.to_datetime(valid[col], format="ISO8601") for col in ("signal_at", "complete_at", "settled_at")},
+                timestamp=pd.to_datetime(valid.fill_at, format="ISO8601"))
+        except (KeyError, OSError, ValueError, sqlite3.Error) as failure:
+            audits[label] = {"status": "unavailable", "detail": str(failure)}
+    return books, audits
+
+
+def weekly_selection(db, book, control, observed):
+    weekly = funding.weekly_review
+    if not weekly.SEED.is_file():
+        return book, {"status": "not_registered"}
+    try:
+        base = control["metadata"]["revision"]
+        seed, _ = weekly.load_seed(weekly.SEED, base)
+        if pd.Timestamp(seed["configured_at_kst"]) > observed:
+            return book, {"status": "not_registered"}
+        revision = weekly.calendar_revision(base, seed)
+        calendar = weekly.stored_calendar(db, revision)
+        live = funding.regime_review.normalize_book(book, observed)
+        covered, booked = weekly.portfolio(live, calendar, observed)
+        return book.assign(weekly_admitted=book.id.isin(booked.id)), {
+            "status": "reconciled", "revision": revision, "covered_clocks": len(covered), "admitted": len(booked),
+            "awaiting_price_settlement": int(booked.settled_at.isna().sum())}
+    except (KeyError, OSError, ValueError, sqlite3.Error) as failure:
+        return book, {"status": "unavailable", "detail": str(failure)}
+
+
+def payment_windows(db, rows, observed, exchange_clock, fetch):
+    windows = {(row.contract, row.signal_at.isoformat(), row.complete_at.isoformat()): row
+               for row in rows.itertuples() if pd.notna(row.settled_at)}
+    results, pending = {}, []
+    for key, row in windows.items():
+        cached = db.execute("SELECT attempted_at,query_through,events FROM paper_funding_payment_window "
+                            "WHERE contract=? AND signal_at=? AND complete_at=?", key).fetchone()
+        start = row.signal_at - MAX_PRIOR_AGE
+        if cached is not None and cached["events"] is not None:
+            try:
+                through = pd.Timestamp(cached["query_through"])
+                if not row.complete_at + READY_LAG <= through <= observed:
+                    raise ValueError("A cached funding query does not cover the closed position")
+                events = parse_events(json.loads(cached["events"]), row.contract, start, through)
+                cashflows(row, row.entry_price, events)
+                results[key] = (events, None)
+                continue
+            except ERRORS:
+                pass
+        pending.append((cached["attempted_at"] if cached is not None else "", key))
+        results[key] = (None, "waiting_for_funding_query")
+    candidates = [(attempt, key) for attempt, key in pending if windows[key].complete_at + READY_LAG <= observed]
+    if not candidates:
+        return results
+    try:
+        as_of = min(observed, exchange_clock())
+    except ERRORS as failure:
+        for _, key in candidates:
+            results[key] = (None, str(failure))
+        return results
+
+    def download(key):
+        row = windows[key]
+        through = row.complete_at + READY_LAG
+        try:
+            raw, events = fetch(row.contract, row.signal_at - MAX_PRIOR_AGE, through)
+            cashflows(row, row.entry_price, events)
+            return key, through, raw, events, None
+        except ERRORS as failure:
+            return key, through, None, None, str(failure)
+
+    eligible = [key for _, key in sorted(candidates) if windows[key].complete_at + READY_LAG <= as_of][:POLL_LIMIT]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        received = list(pool.map(download, eligible))
+    with db:
+        for key, through, raw, events, error in received:
+            db.execute("""INSERT INTO paper_funding_payment_window VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(contract,signal_at,complete_at) DO UPDATE SET attempted_at=excluded.attempted_at,
+                        query_through=excluded.query_through,events=excluded.events,error=excluded.error
+                        WHERE excluded.attempted_at>=paper_funding_payment_window.attempted_at
+                          AND (excluded.events IS NOT NULL OR paper_funding_payment_window.events IS NULL)""",
+                       (*key, observed.isoformat(), through.isoformat(), json.dumps(raw, allow_nan=False) if raw is not None else None, error))
+            results[key] = events, error
+    return results
+
+
+def paper_sample(rows, complete):
+    compared = rows.loc[rows.net_pct.notna()]
+    base, all_in = (observed_target(compared[name]) for name in ("price_net_pct", "net_pct"))
+    omit = {month.isoformat(): observed_target(compared.loc[compared.month.ne(month), "net_pct"])
+            for month in sorted(compared.month.unique())}
+    passed = (complete and len(compared) == len(rows) and len(compared) >= MIN_CALIBRATION and len(omit) >= 2
+              and all(period["meets_55_and_positive_net_in_this_sample"] for period in (all_in, *omit.values())))
+    return {"settled_candidates": len(rows), "verified_funding": len(compared), "price_only_on_same_candidates": base,
+            "with_funding": all_in, "funding_sum_pct": float(compared.funding_pct.sum()), "omit_each_month": omit,
+            "passes_55_and_positive_net_with_funding": bool(passed)}
+
+
+def summarize(book, payments, proof):
+    outcomes = []
+    known = book.loc[book.settled_at.notna()]
+    for row in known.itertuples():
+        key = (row.contract, row.signal_at.isoformat(), row.complete_at.isoformat())
+        events, error = payments[key]
+        cash = {} if events is None else cashflows(row, row.entry_price, events)
+        outcomes.append({"net_pct": cash.get("all_in_net_pct"), "funding_pct": cash.get("funding_pct"),
+                         "payments_while_open": cash.get("payments_while_open"), "funding_status": error})
+    columns = ("net_pct", "funding_pct", "payments_while_open", "funding_status")
+    settled = known.rename(columns={"net_pct": "price_net_pct"}).join(
+        pd.DataFrame(outcomes, index=known.index, columns=columns), validate="one_to_one")
+    settled = settled.assign(month=settled.signal_at.dt.to_period("M").dt.to_timestamp())
+    available = proof["status"] == "passed"
+    admission_columns = ("fixed_admitted", "wick_admitted", "monthly_admitted", "weekly_admitted")
+    arms = {"all": settled, "above_55": settled.loc[settled.probability.ge(TARGET)],
+            **{arm: settled.loc[settled[arm].eq(1)] for arm in admission_columns if arm in settled}}
+    fields = ["ticker", "contract", "verdict", "regime", "signal_at", "timestamp", "complete_at", "settled_at",
+              "probability", "price_net_pct", *columns]
+    detail = settled.sort_values("signal_at").loc[:, fields].tail(funding.audit.RECENT).copy()
+    for name in ("signal_at", "timestamp", "complete_at", "settled_at"):
+        detail[name] = detail[name].map(pd.Timestamp.isoformat)
+    detail = detail.astype(object)
+    return {**proof, "waiting_for_price_settlement": len(book) - len(settled),
+            "groups": {name: paper_sample(group, available) for name, group in arms.items()},
+            "by_regime_and_direction": {f"{state}/{side}": paper_sample(group, available)
+                                        for (state, side), group in arms["above_55"].groupby(["regime", "verdict"])},
+            "score_order_after_funding": score_win_order(settled, "probability", ("month", "regime", "verdict")),
+            "recent": detail.where(detail.notna(), None).to_dict("records")}
+
+
+def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNALS, journal=DB, output=REPORT):
+    control = funding.combined.load()
+    if control is None:
+        return {"status": "model_not_registered"}
+    plans = funding.load_plans(control)
+    if not plans:
+        return {"status": "funding_plan_not_registered"}
+    observed = now()
+    books, audits = verified_books(control, plans, journals, observed)
+    if books:
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(journal, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute(SCHEMA)
+            payments = payment_windows(db, pd.concat(books.values()), observed, exchange_clock, fetch)
+        audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
+    official = audits.get("official", {}).get("groups", {}).get("all", {})
+    count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
+    incomplete = any(book["status"] != "passed" or (book["groups"]["all"]["settled_candidates"]
+                                                   != book["groups"]["all"]["verified_funding"]) for book in audits.values())
+    summary = {"status": "partial" if incomplete else "verified" if count else "awaiting_settlement",
+               "observed_at_kst": observed.isoformat(), "verified_paper_candidates": count,
+               "verified_official_candidates": official.get("verified_funding", 0)}
+    write_json(output, {**summary, "funding_source": FUNDING_API, "win_floor": TARGET,
+                        "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits})
+    return summary

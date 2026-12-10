@@ -14,6 +14,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_combined_forward as combined_trial
+import score_entry_binance_candle_funding_paper_costs as funding_costs
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_entry_price_limit as price_limit
 import score_entry_binance_candle_regime_forward as regime_trial
@@ -411,6 +412,10 @@ def refresh():
                 policy_status = {"state": "unavailable", "detail": str(error)}
         report["adaptive_market_regime_paper"] = policy_status
         report["combined_score_paper"] = combined_status
+    try:
+        report["funding_cashflow_paper"] = funding_costs.refresh(exchange_clock)
+    except (KeyError, OSError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+        report["funding_cashflow_paper"] = {"status": "unavailable", "detail": str(error)}
     write_json(REPORT, report)
     if cached is not None:
         try:
@@ -429,6 +434,7 @@ if __name__ == "__main__":
     mode.add_argument("--register-scores", action="store_true", help="Freeze the fixed-direction score comparison")
     mode.add_argument("--replay-regimes", action="store_true", help="Replay the monthly market-regime proposal rules on archived quotes")
     mode.add_argument("--replay-regimes-current-archive", action="store_true", help="Replay updated archived clocks into a separate report")
+    mode.add_argument("--audit-funding-costs", action="store_true", help="Reconcile funding on already settled paper positions")
     args = parser.parse_args()
     if args.freeze:
         freeze()
@@ -443,5 +449,7 @@ if __name__ == "__main__":
         if plan is None:
             raise ValueError("Register the fixed-direction scores first")
         regime_trial.historical(base, plan, require_registered_book=not args.replay_regimes_current_archive)
+    elif args.audit_funding_costs:
+        print(json.dumps(funding_costs.refresh(exchange_clock)), flush=True)
     else:
         refresh()
