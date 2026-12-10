@@ -177,9 +177,9 @@ def gate(rows, minimum_probability, minimum_opportunity):
     return rows.loc[rows.probability.ge(minimum_probability) & rows.p_opportunity.ge(minimum_opportunity)]
 
 
-def learn_gate(scored, opportunity_floors):
+def learn_gate(scored, opportunity_floors, probability_floors=PROBABILITY_FLOORS):
     accepted = []
-    for probability in PROBABILITY_FLOORS:
+    for probability in probability_floors:
         for opportunity in opportunity_floors:
             signals = gate(scored, probability, opportunity)
             if len(signals) < MIN_CALIBRATION or not target_hit(signals.net_pct):
@@ -196,11 +196,11 @@ def use_gate(scored, policy):
     return gate(scored, policy["minimum_probability"], policy["minimum_opportunity"]) if policy else scored.iloc[:0]
 
 
-def validate_region_cuts(past, future):
+def validate_region_cuts(past, future, probability_floors=PROBABILITY_FLOORS):
     plans, accepted = {}, []
     for (state, side), rows in future.groupby(["market_regime", "verdict"]):
         history = past.loc[past.market_regime.eq(state) & past.verdict.eq(side)]
-        fitted = learn_gate(history, OPPORTUNITY_FLOORS)
+        fitted = learn_gate(history, OPPORTUNITY_FLOORS, probability_floors)
         plans[f"{state}/{side}"] = fitted
         accepted.append(use_gate(rows, fitted))
     return plans, pd.concat(accepted) if accepted else future.iloc[:0]

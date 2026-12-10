@@ -36,13 +36,13 @@ def quarterly(ticker, clock, begins, ends):
     return pd.concat(outputs).sort_index(), evidence
 
 
-def roll_regime_filters(ledger, future):
+def roll_regime_filters(ledger, future, probability_floors=pair.PROBABILITY_FLOORS):
     picks, evidence = [], []
     for month, orders in future.groupby("block_start", sort=True):
         earlier = ledger.loc[ledger.complete_at.lt(month) & ledger.signal_at.ge(month - pd.DateOffset(months=12))]
         if len(earlier) and earlier.complete_at.max() >= month:
             raise ValueError("A monthly decision cannot use an unsettled result")
-        rules, forecast = pair.validate_region_cuts(earlier, orders)
+        rules, forecast = pair.validate_region_cuts(earlier, orders, probability_floors)
         picks.append(forecast)
         evidence.append({"month_start_kst": month.isoformat(), "count_of_closed_predictions": len(earlier),
                          "newest_closed_outcome_kst": earlier.complete_at.max().isoformat() if len(earlier) else None,
