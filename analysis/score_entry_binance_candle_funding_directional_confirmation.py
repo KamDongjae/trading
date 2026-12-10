@@ -118,13 +118,13 @@ def newly_qualified(rows, side, wick_rule):
              "passes_frozen_wick": row.Index in qualified.index, "net_pct": float(row.net_pct)} for row in new.itertuples()]
 
 
-def compare(scored, ledger, reference, year):
+def compare(scored, ledger, reference, year, *, modes=MODES):
     published = reference_parity(scored, ledger, year)
     old_actions = components.actions(scored, "raw")
     wick_rule = reference["frozen_wick"]
     matches = {side: rank.best(old_actions.loc[old_actions.verdict.eq(side)], "probability") for side in SIDES}
     output = {}
-    for name in MODES:
+    for name in modes:
         share = scored[f"score_{name}"]
         offered = components.actions(scored.assign(calibrated_long_share=share), "direction_only")
         main = rank.best(offered, "probability")
