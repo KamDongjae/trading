@@ -17,6 +17,7 @@ from simulation_review import write_json
 
 BUNDLE = study.archive.CACHE / "binance_candle_score_forward.joblib"
 EXTENDED_BUNDLE = study.archive.CACHE / "binance_candle_score_extended_forward.joblib"
+AGREEMENT_PLAN = study.archive.CACHE / "binance_candle_agreement_forward.joblib"
 OUTPUT = study.archive.ROOT / "results/score_entry_binance_candle_forward.json"
 
 

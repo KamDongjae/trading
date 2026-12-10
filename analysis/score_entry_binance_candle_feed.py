@@ -309,6 +309,36 @@ def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False, r
             "score_order": score_win_order(settled, "probability", (*study.CONTEXT, "block_start"))}
 
 
+def agreement_metrics(plan, observed_at):
+    columns = ["signal_at", "complete_at", "ticker", "setup", "verdict", "market_regime", "probability", "net_pct", "extended_net"]
+    joined = pd.DataFrame(columns=columns)
+    if publication_db.is_file():
+        with closing(sqlite3.connect(publication_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as journal:
+            joined = pd.read_sql_query("""
+                SELECT a.signal_at, a.complete_at, a.ticker, a.setup, a.verdict, a.regime AS market_regime,
+                       min(a.probability,b.probability) AS probability, a.net_pct, b.net_pct AS extended_net
+                FROM paper_score AS a JOIN paper_score AS b
+                  ON b.revision=? AND a.signal_at=b.signal_at AND a.ticker=b.ticker AND a.setup=b.setup
+                 AND a.verdict=b.verdict AND a.regime=b.regime AND a.complete_at=b.complete_at
+                WHERE a.revision=? AND a.signal_at>?
+                  AND a.published_at<a.complete_at AND b.published_at<b.complete_at
+            """, journal, params=(plan["extended_revision"], plan["original_revision"], plan["registered_at_kst"]))
+    joined["timestamp"] = pd.to_datetime(joined.signal_at, format="ISO8601")
+    joined["complete_at"] = pd.to_datetime(joined.complete_at, format="ISO8601")
+    joined["block_start"] = joined.timestamp.dt.to_period("M").dt.start_time
+    complete = joined.loc[joined.complete_at.le(observed_at)].dropna(subset=["net_pct", "extended_net"])
+    parity = np.isclose(complete.net_pct.astype(float), complete.extended_net.astype(float), rtol=1e-9, atol=1e-9)
+    known = complete.loc[parity]
+    accepted = known.loc[known.probability.ge(plan["threshold"])]
+    pending = joined.complete_at.gt(observed_at) & joined.probability.ge(plan["threshold"])
+    status = "collecting" if len(known) else "awaiting_settlement" if len(joined) else "awaiting_joint_publications"
+    return {"status": status, "observed_at_kst": observed_at.isoformat(), "plan": plan, "both_published": len(joined),
+            "both_settled": len(known), "pending_55": int(pending.sum()), "settlement_disagreements": int((~parity).sum()),
+            "accepted_55": observed_target(accepted.net_pct), "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
+            "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
+            "score_order": score_win_order(known, "probability", (*study.CONTEXT, "block_start"))}
+
+
 def compare_forward(saved, frames, onboard, memes, end, now):
     original = saved["report"]
     registered = pd.Timestamp(original["registered_at_kst"])
@@ -329,6 +359,16 @@ def compare_forward(saved, frames, onboard, memes, end, now):
                                                                  publish=True, raw_candidates=raw)
         except (KeyError, ValueError, RuntimeError, sqlite3.Error, OSError) as error:
             report["extended_training_trial"] = {"status": "unavailable", "failure": str(error)}
+    if forward.AGREEMENT_PLAN.is_file():
+        try:
+            plan = joblib.load(forward.AGREEMENT_PLAN)
+            challenger = report["extended_training_trial"]["frozen"]
+            if ((plan["original_revision"], plan["extended_revision"]) != (original["revision"], challenger["revision"])
+                    or plan["threshold"] != original["threshold"]):
+                raise ValueError("Active score revisions differ from the registered agreement trial")
+            report["agreement_trial"] = agreement_metrics(plan, now)
+        except (KeyError, ValueError, RuntimeError, sqlite3.Error, OSError) as error:
+            report["agreement_trial"] = {"status": "unavailable", "failure": str(error)}
     return report
 
 

@@ -1,4 +1,7 @@
 """Compare model agreement and chronological candle-score choices by market context."""
+import argparse
+import json
+
 import joblib
 import pandas as pd
 from threadpoolctl import threadpool_limits
@@ -6,7 +9,8 @@ from threadpoolctl import threadpool_limits
 import score_entry_binance_candle_forward as forward
 import score_entry_binance_candle_score_stability as stability
 import score_entry_binance_candle_setups as study
-from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, observed_target, score_win_order
+import score_entry_binance_candle_vintages as vintages
+from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target, score_win_order
 from score_entry_policy_stability_audit import target_hit
 from simulation_review import write_json
 
@@ -125,7 +129,66 @@ def annual_report(scores):
             "rank_order": {mode: score_win_order(scores, mode, (*study.CONTEXT, "block_start")) for mode in POLICIES}}
 
 
+def register():
+    report = json.loads(OUTPUT.read_text(encoding="utf-8-sig"))
+    original = joblib.load(forward.BUNDLE)["report"]
+    extended = joblib.load(forward.EXTENDED_BUNDLE)["report"]
+    revisions = [original["revision"], extended["revision"]]
+    recipe = forward.signal_recipe()
+    if report["fixed_revisions"] != revisions or any(b["signal_recipe"] != recipe or b["threshold"] != TARGET
+                                                    for b in (original, extended)):
+        raise ValueError("The agreement trial must match the two archived score comparisons")
+    findings = {year: {"all": flags["fixed"]["agreement"]["all"],
+                       "one_position": flags["fixed"]["agreement"]["one_position"]}
+                for year, flags in report["annual"].items()}
+    plan = {"registered_at_kst": kst_now().isoformat(), "original_revision": revisions[0], "extended_revision": revisions[1],
+            "rule": "both_scores_at_fixed_cut", "threshold": TARGET, "status": "comparison_only", "archive": findings}
+    saved = forward.save_once(forward.AGREEMENT_PLAN, plan)
+    if (saved["original_revision"], saved["extended_revision"], saved["threshold"]) != (*revisions, TARGET):
+        raise ValueError("An agreement trial has already been registered for other scores")
+    report["forward_registration"] = saved
+    write_json(OUTPUT, report)
+    print("Agreement comparison registered", saved["registered_at_kst"], flush=True)
+
+
+def yearly_refits():
+    report = json.loads(OUTPUT.read_text(encoding="utf-8-sig"))
+    results = {}
+    with threadpool_limits(limits=4):
+        rows = pd.concat([vintages.load_earlier(), study.load_panel()], ignore_index=True)
+        for year in (2024, 2025, 2026):
+            cutoff = pd.Timestamp(f"{year}-01-01")
+            test = rows.loc[rows.timestamp.dt.year.eq(year)]
+            training = rows.loc[rows.complete_at.lt(cutoff)]
+            assert training.timestamp.lt(cutoff).all()
+            models, meta = study.fit_models(training)
+            recent = training.loc[training.timestamp.ge(cutoff - pd.DateOffset(years=2))]
+            second, recent_meta = study.fit_models(recent)
+            forecasts = add_combinations(study.score(test, models), study.score(test, second).probability)
+            annual = annual_report(forecasts)
+            if year == 2025:
+                for rebuilt, reference in (("original", "extended"), ("extended", "original"), ("agreement", "agreement")):
+                    if annual["fixed"][rebuilt]["all"] != report["annual"]["2025"]["fixed"][reference]["all"]:
+                        raise ValueError("The 2025 temporal refit did not reproduce its matching frozen model")
+            results[str(year)] = {"training_end_exclusive_kst": cutoff.isoformat(), "expanding_training": meta,
+                                  "two_year_training": recent_meta, **annual}
+            print(year, {key: (v["all"]["n"], v["all"]["wins"], round(v["all"]["sum_net_pct"], 2))
+                         for key, v in annual["fixed"].items()}, flush=True)
+    report["yearly_refit_stress"] = {"protocol": "The original column is an expanding annual fit and the extended column is an annual fit on the previous two years. Both use outcomes closed before the test year. Fixed agreement always requires both 55 percent scores.",
+                                     "years": results}
+    write_json(OUTPUT, report)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--register", action="store_true", help="Freeze the agreement rule for separate forward measurement")
+    mode.add_argument("--yearly-refits", action="store_true", help="Compare time-ordered annual score refits on earlier archives")
+    args = parser.parse_args()
+    if args.register:
+        return register()
+    if args.yearly_refits:
+        return yearly_refits()
     base = joblib.load(forward.BUNDLE)
     extended = joblib.load(forward.EXTENDED_BUNDLE)
     metadata = [b["report"] for b in (base, extended)]
