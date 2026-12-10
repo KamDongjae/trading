@@ -198,10 +198,16 @@ def modern_clocks(*, include_short_only=False):
     return opportunities(current, [r["models"] for r in bundles], cohort.START, include_short_only=include_short_only)
 
 
-def earlier_clocks(*, include_short_only=False, years=(2023, 2024)):
+def earlier_clocks(*, include_short_only=False, years=(2023, 2024), use_cached_panel=False):
     prior = vintage.vintage.load_earlier()
     known = prior.loc[prior.complete_at.lt(vintage.START)]
-    annual = pd.concat([cohort.study.year_rows(year) for year in years], ignore_index=True)
+    if use_cached_panel:
+        panel = joblib.load(cohort.study.CACHE)["rows"]
+        annual = panel.loc[panel.timestamp.dt.year.isin(years)]
+        if set(annual.timestamp.dt.year.unique()) != set(years):
+            raise ValueError("The cached candidate panel must cover each requested year")
+    else:
+        annual = pd.concat([cohort.study.year_rows(year) for year in years], ignore_index=True)
     with threadpool_limits(limits=4):
         short, _ = cohort.study.fit_models(known.loc[known.timestamp.ge("2022-01-01")])
         long, _ = cohort.study.fit_models(known)

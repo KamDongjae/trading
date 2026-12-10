@@ -76,7 +76,7 @@ def available_clock_features(ticker):
 
 
 def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_fields=DIRECTION, clock_fields=CLOCK_MOVES,
-                  monotonic_fields=("confirmation_pct", "signed_four")):
+                  monotonic_fields=("confirmation_pct", "signed_four"), strength_probes=()):
     past = ticker.loc[ticker.complete_at.lt(cutoff)]
     earlier_clock = clock.loc[clock.complete_at.lt(cutoff)]
     priced = ticker.loc[ticker.signal_at.ge(cutoff)].copy()
@@ -101,6 +101,7 @@ def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_
                 raise ValueError(f"Stronger directional evidence reduced the native-direction probability: {column}")
         priced["p_cost_move"] = magnitudes.predict_proba(priced[move_fields])[:, 1]
         offered["p_opportunity"] = availability.predict_proba(offered[clock_fields])[:, 1]
+        probe_report = full_score_probes(priced, magnitudes, directional, probabilities, move_fields, direction_fields, strength_probes)
     priced["p_native"] = priced.p_cost_move * probabilities
     priced["p_reverse"] = priced.p_cost_move - priced.p_native
     priced["p_opportunity"] = priced.index.droplevel("origin_key").map(offered.p_opportunity)
@@ -113,8 +114,37 @@ def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_
             gain = payoff_model(past, priced, observed, observed.gt(0), payoff_fields)
             loss = payoff_model(past, priced, -observed, observed.le(0), payoff_fields)
             priced[f"expected_{action}"] = priced[f"p_{action}"] * gain - (1 - priced[f"p_{action}"]) * loss
-    return priced, offered, {"training_latest_outcome_kst": past.complete_at.max().isoformat(), "training_clocks": len(earlier_clock),
-                             "training_ticker_candidates": len(past), "moving_training_candidates": len(moving)}
+    metadata = {"training_latest_outcome_kst": past.complete_at.max().isoformat(), "training_clocks": len(earlier_clock),
+                "training_ticker_candidates": len(past), "moving_training_candidates": len(moving)}
+    if probe_report:
+        metadata["full_score_strength_probes"] = probe_report
+    return priced, offered, metadata
+
+
+def full_score_probes(rows, magnitudes, directional, conditional, move_fields, direction_fields, probes):
+    """Check the two final action scores while varying strength and keeping other inputs fixed."""
+    if not probes:
+        return {}
+    report = {}
+    prior_native = rows.p_cost_move.to_numpy() * conditional
+    prior_reverse = rows.p_cost_move.to_numpy() - prior_native
+    for field, increment in probes:
+        higher = rows[field] + increment
+        if field == "agreement":
+            higher = higher.clip(upper=1.)
+        changed = higher.gt(rows[field]).to_numpy()
+        if not changed.any():
+            raise ValueError(f"No available increase for the strength probe: {field}")
+        rows_up = rows.assign(**{field: higher})
+        p_move = magnitudes.predict_proba(rows_up[move_fields])[:, 1]
+        p_native = p_move * directional.predict_proba(rows_up[direction_fields])[:, 1]
+        p_reverse = p_move - p_native
+        native_delta = (p_native - prior_native)[changed]
+        reverse_delta = (p_reverse - prior_reverse)[changed]
+        report[field] = {"tested_candidates": int(changed.sum()), "native_decreased": int((native_delta < -1e-12).sum()),
+                         "native_increased": int((native_delta > 1e-12).sum()), "reverse_increased": int((reverse_delta > 1e-12).sum()),
+                         "mean_native_change_pp": float(native_delta.mean() * 100)}
+    return report
 
 
 def payoff_model(training, offered, amounts, conditioned, fields):
