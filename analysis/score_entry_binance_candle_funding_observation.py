@@ -17,6 +17,30 @@ REASONS = {"below_hourly_tail", "regime_slot_occupied"}
 TWO = combined.TWO
 
 
+def short_trigger_review(verified, plans, control):
+    thresholds = control["metadata"]["source_thresholds"]
+    extra = verified.loc[verified.observation_reason.eq("below_hourly_tail")].copy()
+    supported = []
+    for row in extra.itertuples():
+        proposals = {item["verdict"]: funding.audit.finite_number(item.get("agreement")) for item in json.loads(row.candidates)}
+        long, short = (proposals.get(side) for side in TWO.SIDES)
+        if (long is not None and short is not None and long < thresholds[f"{row.regime}/LONG"]
+                and short >= thresholds[f"{row.regime}/SHORT"]):
+            supported.append(row.id)
+    extra = extra.loc[extra.id.isin(supported)]
+    extra["timestamp"] = pd.to_datetime(extra.fill_at, format="ISO8601")
+    extra["complete_at"] = pd.to_datetime(extra.complete_at, format="ISO8601")
+    groups = [combined.pair.EXECUTION.DISJOINT(block) for _, block in extra.groupby("regime")]
+    booked = pd.concat(groups) if groups else extra
+    enabled = [funding.monthly_eligible(plans[row.revision]["metadata"], row.regime, row.verdict,
+                                        row.probability, row.adverse_wick_to_atr) for row in booked.itertuples()]
+    monthly = combined.pair.EXECUTION.DISJOINT(booked.loc[pd.Series(enabled, index=booked.index, dtype=bool)])
+    return {"eligible_origin_pairs": len(extra), "independent_regime_clocks": len(booked),
+            "archived_monthly_rule": funding.audit.context_stats(monthly),
+            "archived_monthly_by_regime": {state: funding.audit.context_stats(monthly.loc[monthly.regime.eq(state)])
+                                           for state in funding.audit.REGIMES}}
+
+
 def prepare(control, source, reason, observed):
     signal, rows, catalog = source
     meta = control["metadata"]
@@ -83,6 +107,7 @@ def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journa
               "primary_hourly_status": reason, "audit_status": proof.get("status"), "audited_signals": proof.get("audited_signals", 0),
               "violations": proof.get("violations", []), "strength_evidence": proof.get("strength_evidence"),
               "by_rejection_reason": proof.get("rejected_candidates", {}), "recent_signals": recent,
+              "short_trigger_paper": proof.get("short_trigger_paper"),
               "quote_errors": errors + result.get("quote_errors", [])}
     write_json(output, report)
     return report

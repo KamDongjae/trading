@@ -37,7 +37,23 @@ def preferred_origins(panel, models, *, threads=4):
     return order.drop_duplicates(["timestamp", "market_regime", "verdict"])
 
 
-def opportunities(panel, models, start, *, include_short_only=False, include_overlapping_pairs=False):
+def short_trigger_pairs(later, clock_columns):
+    unqualified_long = later.loc[later.verdict.eq("LONG") & ~later.native_tail, clock_columns]
+    shorts = later.loc[later.verdict.eq("SHORT") & later.native_tail]
+    paired = pd.MultiIndex.from_frame(shorts[clock_columns]).isin(pd.MultiIndex.from_frame(unqualified_long))
+    eligible = shorts.loc[paired]
+    if eligible.empty:
+        return later.iloc[:0]
+    independent = pd.concat([cohort.execution.DISJOINT(group) for _, group in
+                             eligible.groupby([eligible.timestamp.dt.year, "market_regime"])])
+    clocks = pd.MultiIndex.from_frame(independent[clock_columns])
+    return later.loc[pd.MultiIndex.from_frame(later[clock_columns]).isin(clocks)]
+
+
+def opportunities(panel, models, start, *, include_short_only=False, include_overlapping_pairs=False,
+                  include_short_trigger_pairs=False):
+    if include_short_trigger_pairs and (include_short_only or include_overlapping_pairs):
+        raise ValueError("Compare the short trigger against the original paired calendar")
     preferred = preferred_origins(panel, models)
     settled = preferred.loc[preferred.complete_at.lt(start)]
     cut = {(state, side): float(group.agreement.quantile(cohort.QUANTILES[state]))
@@ -62,7 +78,10 @@ def opportunities(panel, models, start, *, include_short_only=False, include_ove
         short_clocks = pd.MultiIndex.from_frame(short_book[clock_columns])
         outside_long_calendar = short_book.loc[~short_clocks.isin(clocks)]
         baseline = pd.concat([baseline.assign(outside_long_calendar=False), outside_long_calendar.assign(outside_long_calendar=True)])
-    if include_overlapping_pairs:
+    if include_short_trigger_pairs:
+        extra = short_trigger_pairs(later, clock_columns)
+        baseline = pd.concat([baseline.assign(**{ORIGINAL_CALENDAR: True}), extra.assign(**{ORIGINAL_CALENDAR: False})])
+    elif include_overlapping_pairs:
         baseline[ORIGINAL_CALENDAR] = pd.MultiIndex.from_frame(baseline[clock_columns]).isin(original)
     return baseline.sort_values("timestamp"), {f"{state}/{side}": value for (state, side), value in cut.items()}
 
@@ -204,14 +223,15 @@ def experiment(selected, calibration, boundary, incumbent_models=None):
             "common_clocks": measure_match(books, boundary, False), "common_clocks_both_native_tails": measure_match(books, boundary, True)}
 
 
-def modern_clocks(*, include_short_only=False, include_overlapping_pairs=False):
+def modern_clocks(*, include_short_only=False, include_overlapping_pairs=False, include_short_trigger_pairs=False):
     current = joblib.load(cohort.study.CACHE)["rows"]
     bundles = [joblib.load(path) for path in (cohort.forward.BUNDLE, cohort.forward.EXTENDED_BUNDLE)]
     return opportunities(current, [r["models"] for r in bundles], cohort.START, include_short_only=include_short_only,
-                         include_overlapping_pairs=include_overlapping_pairs)
+                         include_overlapping_pairs=include_overlapping_pairs, include_short_trigger_pairs=include_short_trigger_pairs)
 
 
-def earlier_clocks(*, include_short_only=False, include_overlapping_pairs=False, years=(2023, 2024), use_cached_panel=False):
+def earlier_clocks(*, include_short_only=False, include_overlapping_pairs=False, include_short_trigger_pairs=False,
+                   years=(2023, 2024), use_cached_panel=False):
     prior = vintage.vintage.load_earlier()
     known = prior.loc[prior.complete_at.lt(vintage.START)]
     if use_cached_panel:
@@ -225,7 +245,8 @@ def earlier_clocks(*, include_short_only=False, include_overlapping_pairs=False,
         short, _ = cohort.study.fit_models(known.loc[known.timestamp.ge("2022-01-01")])
         long, _ = cohort.study.fit_models(known)
     return opportunities(pd.concat([known, annual], ignore_index=True), (short, long), vintage.START,
-                         include_short_only=include_short_only, include_overlapping_pairs=include_overlapping_pairs)
+                         include_short_only=include_short_only, include_overlapping_pairs=include_overlapping_pairs,
+                         include_short_trigger_pairs=include_short_trigger_pairs)
 
 
 def main():

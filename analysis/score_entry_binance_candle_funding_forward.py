@@ -249,6 +249,8 @@ def audit_report(book, plans, control, observed, active):
     valid = audit.verified_rows(book, check["violations"])
     check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
     if observation_reasons:
+        from score_entry_binance_candle_funding_observation import short_trigger_review
+
         valid = valid.assign(observation_reason=valid.id.map(observation_reasons))
         check["rejected_candidates"] = {
             reason: {"scored": len(group), "all_scores": audit.observed_target(group.net_pct.dropna()),
@@ -256,6 +258,7 @@ def audit_report(book, plans, control, observed, active):
                          group.loc[group.probability.ge(combined.TARGET), "net_pct"].dropna())}
             for reason, group in valid.groupby("observation_reason")
         }
+        check["short_trigger_paper"] = short_trigger_review(valid, plans, control)
     check["strength_evidence"] = {
         "tested_signals": len(probes),
         "probes": {field: {name: sum(row[field][name] for row in probes.values())
