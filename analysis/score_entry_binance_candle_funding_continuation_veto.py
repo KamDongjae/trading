@@ -55,9 +55,11 @@ def compare(base, selected):
         selected_month = selected.loc[selected.block_start.ne(month), "net_pct"]
         reference_month = reference.loc[reference.block_start.ne(month), "net_pct"]
         omissions[month.date().isoformat()] = {"same_count_net_delta_pct": float(selected_month.sum() - reference_month.sum()),
+                                              "same_count_losses_avoided": int(reference_month.lt(0.).sum() - selected_month.lt(0.).sum()),
                                               "same_count_deep_losses_avoided": int(reference_month.le(DEEP_LOSS).sum() - selected_month.le(DEEP_LOSS).sum())}
     return {"results": metrics(selected), "same_trade_count_control": metrics(reference), "excluded": metrics(base.loc[~base.index.isin(selected.index)]),
             "net_delta_vs_same_count_pct": float(selected.net_pct.sum() - reference.net_pct.sum()),
+            "same_count_losses_avoided": int(reference.net_pct.lt(0.).sum() - selected.net_pct.lt(0.).sum()),
             "deep_losses_avoided_vs_same_count": int(reference.net_pct.le(DEEP_LOSS).sum() - selected.net_pct.le(DEEP_LOSS).sum()),
             "omit_each_month": omissions}
 

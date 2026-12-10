@@ -48,7 +48,7 @@ def load_minutes(rows):
             flow = taker.flow_measurement(bars)
             closes = bars.close.iloc[[1, 3]].to_numpy()
             if flow is not None and np.isfinite(closes).all() and (closes > 0.).all():
-                values.append((key[0], start, flow[0], 100. * (closes[1] / closes[0] - 1.)))
+                values.append((key[0], start, flow[0], 100. * (closes[1] / closes[0] - 1.), float(bars.quote_volume.sum())))
         return values, None
 
     results, errors = [], []
@@ -60,7 +60,7 @@ def load_minutes(rows):
                 errors.append(error)
             if count % 500 == 0:
                 print("Taker-flow archive days checked", count, flush=True)
-    lookup = pd.DataFrame(results, columns=["contract", "signal_at", "imbalance", "archived_prefill_move"]).set_index(["contract", "signal_at"])
+    lookup = pd.DataFrame(results, columns=["contract", "signal_at", "imbalance", "archived_prefill_move", "quote_turnover"]).set_index(["contract", "signal_at"])
     return lookup, errors
 
 
