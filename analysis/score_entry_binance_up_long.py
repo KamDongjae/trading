@@ -62,7 +62,11 @@ def add_path(rows):
 
 
 def rising_rows(year, cohorts):
-    forecasts, panel, _ = archive.archive_panel(year, forecast_path=holdout.FORECAST_2026 if year == 2026 else None)
+    forecasts, panel, states = archive.archive_panel(year, forecast_path=holdout.FORECAST_2026 if year == 2026 else None)
+    breadth = (states.bull - states.bear) / (states.bull + states.bear).replace(0, np.nan)
+    contextual = states[["atr", "median1"]].rename(columns={"atr": "market_atr_pct", "median1": "market_median1"})
+    contextual["market_breadth"] = breadth
+    contextual["market_breadth_change4"] = breadth - breadth.reindex(breadth.index - pd.Timedelta(hours=4)).to_numpy()
     ordered = forecasts.sort_values(["ticker", "ts"])
     previous = ordered.groupby("ticker", sort=False).ts.shift()
     tradable = ordered.age_d.ge(600) & ordered.atr_pct.lt(3) & ordered.r168.lt(50)
@@ -76,7 +80,7 @@ def rising_rows(year, cohorts):
         offers = offers.loc[offers.price_matches & offers.market_regime.eq("up")].assign(verdict="LONG")
         gap = offers.groupby("ticker", sort=False).ts.diff()
         settled = archive.with_outcomes(offers.loc[gap.isna() | gap.ge(archive.COOLDOWN)], year).dropna(subset=["net_pct"])
-        yield name, settled
+        yield name, settled.join(contextual, on="ts", validate="many_to_one")
 
 
 def monthly_scores(rows, columns, months, *, earliest_issue):

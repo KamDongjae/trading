@@ -1032,6 +1032,12 @@ def write_report(path):
         long_revalidation = revalidate_journal(journal_path, cutoff, previous_longs)
     except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         long_revalidation = {**(previous_longs or {}), "error": str(exc)}
+    from score_bithumb_shadow_long import scheduled_shadow
+    prior_shadow = previous_report.get("bithumb_shadow_long") if isinstance(previous_report, dict) else None
+    try:
+        shadow_research = scheduled_shadow(cutoff, prior_shadow)
+    except (OSError, ValueError, KeyError) as exc:
+        shadow_research = {**(prior_shadow or {}), "error": str(exc)}
     if (isinstance(previous_report, dict)
             and previous_report.get("direction_accuracy_target") == DIRECTION_ACCURACY_TARGET
             and previous_report.get("prospective_journal") == journal_path.name):
@@ -1064,6 +1070,7 @@ def write_report(path):
         },
         "prospective_journal": journal_path.name,
         "long_revalidation": long_revalidation,
+        "bithumb_shadow_long": shadow_research,
         "exchanges": exchanges,
     }
     path.parent.mkdir(parents=True, exist_ok=True)

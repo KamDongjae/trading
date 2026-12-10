@@ -1,0 +1,127 @@
+"""Compare Bithumb long rankings at fixed observation times in an offline replay."""
+import argparse
+import json
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+from threadpoolctl import threadpool_limits
+
+from score_bithumb_persistence import attach_outcomes
+from score_entry_context import five_regimes
+from score_entry_regime_audit import ROOT, read_market
+
+
+def summary(rows):
+    net = rows.net_4h.dropna()
+    return {"signals": len(rows), "matched": len(net), "wins": int(net.gt(0).sum()),
+            "net_win_pct": float(100 * net.gt(0).mean()) if len(net) else None,
+            "mean_net_pct": float(net.mean()) if len(net) else None}
+
+
+def choose_by_recent_regime(base, challenger):
+    base = base.sort_values("timestamp").set_index("timestamp", drop=False)
+    challenger = challenger.set_index("timestamp", drop=False).reindex(base.index)
+    aligned = base[["state", "target", "net_4h"]].join(
+        challenger[["target", "net_4h"]], lsuffix="_base", rsuffix="_model")
+    ready = aligned[["target_base", "target_model"]].max(axis=1) + pd.Timedelta(minutes=7)
+    choose = []
+    for timestamp, state in base.state.items():
+        comparable = aligned.loc[(ready < timestamp) & aligned.state.eq(state)
+                                 & (aligned.index >= timestamp - pd.Timedelta(days=14))]
+        comparable = comparable.dropna(subset=["net_4h_base", "net_4h_model"])
+        prefer_model = (len(comparable) >= 10
+                        and comparable.net_4h_model.gt(0).sum() > comparable.net_4h_base.gt(0).sum())
+        choose.append(challenger.loc[timestamp] if prefer_model else base.loc[timestamp])
+    return pd.DataFrame(choose, columns=base.columns), sum(
+        row.ticker != ticker for row, ticker in zip(choose, base.ticker)
+    )
+
+
+def evaluate(market, as_of):
+    columns = ["long_score", "short_score", "rsi", "rsi_delta", "atr_pct", "exp4", "chg_30m_pct", "vol_z"]
+    quotes = market[["timestamp", "ticker", "price"]]
+    times = market.timestamp.drop_duplicates()
+    first = times[~times.dt.floor("h").duplicated()]
+    frame = market.loc[market.timestamp.isin(first)].copy()
+    frame["state"] = five_regimes(market).loc[frame.index]
+    frame["margin"] = frame.long_score - frame.short_score
+    columns.append("margin")
+    frame[columns] = frame[columns].replace([np.inf, -np.inf], np.nan)
+    frame["earliest"] = frame.timestamp + pd.Timedelta(minutes=7)
+    frame = pd.merge_asof(
+        frame, quotes.rename(columns={"timestamp": "fill_time", "price": "fill_price"}),
+        left_on="earliest", right_on="fill_time", by="ticker", direction="forward",
+        tolerance=pd.Timedelta(minutes=8),
+    )
+    frame["target"] = frame.fill_time + pd.Timedelta(hours=4)
+    outcomes = attach_outcomes(frame.dropna(subset=["fill_time"]), quotes, as_of)
+    frame = frame.drop(columns="target").merge(
+        outcomes[["timestamp", "ticker", "target", "net_4h"]],
+        on=["timestamp", "ticker"], how="left", validate="one_to_one",
+    )
+    eligible = frame.timestamp.ge("2026-11-12") & frame.timestamp.le(as_of - pd.Timedelta(hours=4, minutes=22))
+    # Sample fixed 4h slots to limit overlap. A missing fill remains a missed slot.
+    slots = frame.loc[eligible, "timestamp"].drop_duplicates()
+    slots = slots[~slots.dt.floor("4h").duplicated()]
+    testing = frame[frame.timestamp.isin(slots)].copy()
+    testing["cost_win"] = np.nan
+    testing["regime_cost_win"] = np.nan
+    for start in sorted(testing.timestamp.dt.floor("7D").unique()):
+        train = frame[frame.target.le(start - pd.Timedelta(minutes=7)) & frame.net_4h.notna()]
+        block = testing.timestamp.between(start, start + pd.Timedelta(days=7), inclusive="left")
+        for state in [None, *testing.loc[block, "state"].unique()]:
+            source = train if state is None else train[train.state.eq(state)]
+            active = block if state is None else block & testing.state.eq(state)
+            if len(source) < 500 or source.net_4h.gt(0).nunique() < 2:
+                if state is not None:
+                    testing.loc[active, "regime_cost_win"] = testing.loc[active, "cost_win"]
+                continue
+            model = HistGradientBoostingClassifier(max_iter=55, max_leaf_nodes=9, min_samples_leaf=100,
+                                                   l2_regularization=1.0, early_stopping=False)
+            with threadpool_limits(limits=3):
+                model.fit(source[columns], source.net_4h.gt(0))
+                dst = "cost_win" if state is None else "regime_cost_win"
+                testing.loc[active, dst] = model.predict_proba(testing.loc[active, columns])[:, 1]
+    picks = {col: testing.sort_values([col, "ticker"], ascending=[False, True]).drop_duplicates("timestamp")
+             for col in ("long_score", "cost_win", "regime_cost_win")}
+    picks["recent_regime_switch"], switches = choose_by_recent_regime(picks["long_score"], picks["regime_cost_win"])
+    base = picks["long_score"].set_index("timestamp")
+    last = base.index.max() - pd.Timedelta(days=7)
+    report = {}
+    for name, rows in picks.items():
+        rows = rows.set_index("timestamp")
+        common = base.net_4h.notna() & rows.net_4h.notna()
+        by_regime = {str(key): summary(group) for key, group in rows.groupby("state")}
+        report[name] = {
+            **summary(rows), "retention_pct": 100 * len(rows.net_4h.dropna()) / max(1, len(base.net_4h.dropna())),
+            "paired_baseline_wins": int(base.loc[common, "net_4h"].gt(0).sum()),
+            "paired_candidate_wins": int(rows.loc[common, "net_4h"].gt(0).sum()),
+            "by_regime": by_regime, "last_7d": summary(rows.loc[rows.index > last]),
+        }
+        stats = report[name]
+        stats["target_met"] = stats["retention_pct"] >= 80 and (stats["net_win_pct"] or 0) > 55
+    return {"as_of_kst": str(as_of), "slots": len(slots), "recent_regime_switch_changes": switches, "policies": report}
+
+
+def scheduled_shadow(cutoff, previous):
+    cached = previous
+    if not cached:
+        path = ROOT / "results/score_bithumb_shadow_long.json"
+        if path.is_file():
+            cached = json.loads(path.read_text(encoding="utf-8"))
+    lag = pd.Timedelta(hours=5)
+    if cached and cached.get("recent_regime_switch_changes") is not None:
+        previous_cutoff = pd.Timestamp(cached["as_of_kst"])
+        if (previous_cutoff - lag).floor("4h") == (cutoff - lag).floor("4h"):
+            return cached
+    return evaluate(read_market("bithumb", cutoff), cutoff)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--as-of", required=True, type=pd.Timestamp)
+    args = parser.parse_args()
+    report = evaluate(read_market("bithumb", args.as_of), args.as_of)
+    (ROOT / "results/score_bithumb_shadow_long.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
