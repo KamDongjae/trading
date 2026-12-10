@@ -396,6 +396,10 @@ def refresh():
         try:
             combined = combined_trial.refresh(combined_source, quotes.fetch_closed, exchange_clock)
             combined_status = {key: combined[key] for key in ("status", "booked", "sealed", "settled") if key in combined}
+            if "ledger_audit" in combined:
+                verified = combined["ledger_audit"]
+                combined_status["ledger_audit"] = {"status": verified["status"], "audited_signals": verified["audited_signals"],
+                                                    "violations": len(verified["violations"])}
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as error:
             combined_status = {"status": "unavailable", "detail": str(error)}
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))

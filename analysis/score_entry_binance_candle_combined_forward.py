@@ -15,6 +15,7 @@ from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_combined_guards as guards
 import score_entry_binance_candle_pair_gate as pair
+import score_entry_binance_candle_paper_audit as audit
 import score_entry_binance_candle_prefill_range as ranges
 import score_entry_binance_candle_strength_alignment as strength
 from score_entry_context import entry_returns
@@ -32,6 +33,7 @@ HOLD = TWO.movement.minute.HOLD_MINUTES * MINUTE
 PLAN = TWO.movement.archive.CACHE / "binance_candle_combined_forward.joblib"
 DB = TWO.OUTPUT.with_name("score_entry_binance_candle_combined_forward.sqlite")
 REPORT = DB.with_suffix(".json")
+AUDIT_REPORT = REPORT.with_stem(f"{REPORT.stem}_audit")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS combined_signal (
     id INTEGER PRIMARY KEY,
@@ -277,6 +279,18 @@ def settle(db, revision, fetch, now):
     return errors
 
 
+def audit_existing(path=PLAN, journal=DB, output=AUDIT_REPORT):
+    plan = load(path)
+    if plan is None:
+        raise ValueError("Register the combined paper strategy before auditing its journal")
+    meta = plan["metadata"]
+    with closing(sqlite3.connect(f"{journal.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        book = pd.read_sql_query("SELECT * FROM combined_signal WHERE revision=?", db, params=(meta["revision"],))
+    report = {"revision": meta["revision"], **audit.integrity(book, meta, kst_now(), PREFILL, ENTRY, HOLD)}
+    write_json(output, report)
+    return report
+
+
 def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path=PLAN, journal=DB, output=REPORT):
     plan = load(path)
     if plan is None:
@@ -307,13 +321,18 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                     row = db.execute("SELECT * FROM combined_signal WHERE id=?", (row["id"],)).fetchone()
         errors.extend(settle(db, meta["revision"], fetch, now))
         book = pd.read_sql_query("SELECT * FROM combined_signal WHERE revision=?", db, params=(meta["revision"],))
-        settled = book.loc[book.settled_at.notna()].copy()
+        observed = now()
+        ledger_audit = audit.integrity(book, meta, observed, PREFILL, ENTRY, HOLD)
+        verified = audit.verified_rows(book, ledger_audit["violations"])
+        settled = verified.loc[verified.settled_at.notna()].copy()
+        settled["net_pct"] = pd.to_numeric(settled.net_pct)
         settled["market_regime"] = settled.regime
         settled["block_start"] = pd.to_datetime(settled.signal_at, format="ISO8601").dt.to_period("M").dt.to_timestamp()
         settled["timestamp"] = pd.to_datetime(settled.fill_at, format="ISO8601")
         settled["complete_at"] = pd.to_datetime(settled.complete_at, format="ISO8601")
-        report = {"status": status, "observed_at_kst": now().isoformat(), "plan": meta, "booked": len(book),
+        report = {"status": status, "observed_at_kst": observed.isoformat(), "plan": meta, "booked": len(book),
                   "sealed": int(book.sealed_at.notna().sum()), "settled": len(settled), "quote_errors": errors,
+                  "ledger_audit": ledger_audit,
                   "score_order": score_win_order(settled, "probability", ("block_start", "market_regime", "verdict")),
                   "paper_outcomes": {field: pair.policy_summary(settled.loc[settled[field].eq(1)])
                                      for field in ("fixed_admitted", "wick_admitted")}}
@@ -323,7 +342,12 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--freeze", action="store_true", required=True, help="Check the holdout and register the model")
-    parser.parse_args()
-    plan = register()
-    print("Combined paper plan", json.dumps(plan["metadata"]), flush=True)
+    command = parser.add_mutually_exclusive_group(required=True)
+    command.add_argument("--freeze", action="store_true", help="Check the holdout and register the model")
+    command.add_argument("--audit", action="store_true", help="Verify the existing journal without fetching or changing prices")
+    if parser.parse_args().audit:
+        report = audit_existing()
+        print("Combined journal audit", report["status"], report["audited_signals"], AUDIT_REPORT, flush=True)
+    else:
+        plan = register()
+        print("Combined paper plan", json.dumps(plan["metadata"]), flush=True)
