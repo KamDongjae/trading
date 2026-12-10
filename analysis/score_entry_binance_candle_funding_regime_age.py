@@ -34,12 +34,14 @@ def regime_age(candidates):
     phase.loc[age.gt(EARLY_HOURS)] = "established"
     phase.loc[start_known & age.le(EARLY_HOURS)] = "first_four_hours"
     phase.loc[~valid_state] = "unknown_age"
-    return pd.DataFrame({"state": state, "phase": phase})
+    transition = state.index.to_series().groupby(runs, sort=False).transform("first").where(start_known)
+    return pd.DataFrame({"state": state, "phase": phase, "transition_at": transition})
 
 
 def attach(ledger, ages):
     matched = ledger.signal_at.map(ages.state).eq(ledger.market_regime)
-    return ledger.assign(regime_age_matched=matched, regime_phase=ledger.signal_at.map(ages.phase).where(matched).fillna("unknown_age"))
+    return ledger.assign(regime_age_matched=matched, regime_phase=ledger.signal_at.map(ages.phase).where(matched).fillna("unknown_age"),
+                         confirmed_transition_at=ledger.signal_at.map(ages.transition_at).where(matched))
 
 
 def fixed_same_count(fixed):
