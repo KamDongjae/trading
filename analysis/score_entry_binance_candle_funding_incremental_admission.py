@@ -10,6 +10,7 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_funding_rule_selection as election
+import score_entry_binance_candle_funding_protective_exits as protection
 from score_entry_binance_candle_funding_long_candidates import add_open_clocks
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, observed_target
 from score_entry_policy_stability_audit import target_hit
@@ -135,6 +136,54 @@ def filter_new(base, extras):
     return (pd.concat(accepted) if accepted else extras.iloc[:0]), receipts
 
 
+def describe_stops(base, novel, policies):
+    paths, coverage = protection.BRACKETS.minute_paths(novel)
+    observed = novel.loc[novel.index.isin(paths)]
+    if observed.empty:
+        raise ValueError("No incremental candidate has a complete four-hour traded path")
+    fixed = protection.STOP.apply_exits(observed, paths, {})
+    if not np.allclose(fixed.net_pct, observed.net_pct, rtol=0., atol=1e-10):
+        raise ValueError("The protective audit must reproduce each original four-hour payoff")
+    names = ("stop_2", "stop_3", "stop_5")
+    exits = {name: protection.STOP.apply_exits(observed, paths, protection.POLICIES[name]) for name in names}
+    reports = {}
+    for label, candidate in policies.items():
+        if label == "reconstructed_switch":
+            continue
+        eligible = candidate.loc[candidate.index.isin(observed.index)]
+        reports[label] = {}
+        for year in sorted(candidate.signal_at.dt.year.unique()):
+            before = BOOK(base.loc[base.signal_at.dt.year.eq(year)])
+            year_rows = candidate.loc[candidate.signal_at.dt.year.eq(year)]
+            original = BOOK(year_rows)
+            matched = original.index.intersection(eligible.index)
+            months = sorted(set(before.block_start.unique()) | set(original.block_start.unique()))
+            results = {}
+            for name, replacements in exits.items():
+                paid = original.net_pct.copy()
+                paid.loc[matched] = replacements.net_pct.loc[matched]
+                results[name] = {"portfolio": observed_target(paid),
+                                 "net_delta_vs_incumbent_4h_pct": float(paid.sum() - before.net_pct.sum()),
+                                 "net_delta_vs_same_entries_4h_pct": float(paid.sum() - original.net_pct.sum()),
+                                 "omit_booked_month_delta_pct": {month.isoformat(): float(paid.loc[original.block_start.ne(month)].sum()
+                                                                                         - before.loc[before.block_start.ne(month), "net_pct"].sum())
+                                                                 for month in months},
+                                 "protected_booked_trades": len(matched)}
+            reports[label][str(year)] = results
+    severe = observed.loc[observed.net_pct.le(-8.)]
+    receipts = [{"signal_at_kst": row.signal_at.isoformat(), "ticker": row.ticker, "side": row.verdict,
+                 "original_calendar": bool(row.on_original_calendar), "probability_pct": 100 * float(row.probability),
+                 "four_hour_net_pct": float(row.net_pct), "stops": {name: {"net_pct": float(result.loc[key, "net_pct"]),
+                              "exit_minute": int(result.loc[key, "exit_minute"]), "reason": result.loc[key, "exit_reason"]}
+                              for name, result in exits.items()}} for key, row in severe.iterrows()]
+    return {"complete_paths": len(observed), "quote_coverage": coverage, "fixed_cost_adjusted_stops": reports,
+            "severe_trade_receipts": receipts,
+            "protocol": ("Apply the previously published net stops to every available incremental candidate's traded-minute path. "
+                         "Keep incumbent exits and all four-hour capital reservations unchanged. The stop comparison is descriptive "
+                         "and does not change the fixed four-hour forecast label. Preserve the original four-hour payoff when a "
+                         "candidate has no complete minute path.")}
+
+
 def main(proposal_cache, baseline_cache, expanded_cache):
     snapshot = election.OUTPUT.read_bytes()
     registered = json.loads(snapshot)
@@ -162,11 +211,13 @@ def main(proposal_cache, baseline_cache, expanded_cache):
         results[year] = reports
         print(year, {name: (row["result"]["n"], row["result"]["wins"], round(row["net_delta_pct"], 2))
                      for name, row in reports.items()}, flush=True)
+    stops = describe_stops(base, novel, policies)
     write_json(OUTPUT, {"references": registered["references"], "selector_sha256": sha256(snapshot).hexdigest(),
                         "win_floor": registered["win_floor"], "entry_delay_minutes": registered["entry_delay_minutes"],
                         "hold_minutes": registered["hold_minutes"], "fee_per_side": registered["fee_per_side"],
                         "slippage_per_side": registered["slippage_per_side"], "novel_before_capacity": len(novel),
                         "novel_with_prior_evidence": len(vetted), "incremental_evidence": receipts, "annual": results,
+                        "protective_exit_sensitivity": stops,
                         "protocol": ("Reproduce the published rule switch trades, reconcile added and displaced results, and test "
                                      "preserving each incumbent at its own signal clock. Later incumbent trades may still be displaced "
                                      "by the one-position capacity rule. Within each regime, side and original or restored calendar "
