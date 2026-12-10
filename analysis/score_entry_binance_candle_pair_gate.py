@@ -22,7 +22,6 @@ OUTPUT = two.OUTPUT.with_name("score_entry_binance_candle_pair_gate.json")
 STATES = two.movement.STATE_FEATURES
 TICKER_MOVES = ["atr_pct", "volume_ratio", "signal_strength", "abs_two", "abs_four", "abs_market_four", *STATES]
 DIRECTION = [*two.FEATURES, "signed_four", "signed_market_four"]
-PAYOFF_FIELDS = list(dict.fromkeys([*DIRECTION, *TICKER_MOVES]))
 CLOCK_MOVES = ["atr_pct", "volume_ratio", "abs_two", "abs_four", "abs_market_four", "ticker_spread", *STATES]
 PROBABILITY_FLOORS = (.30, .35, .40, .45, .50, .55)
 OPPORTUNITY_FLOORS = (.55, .65, .75, .85)
@@ -57,7 +56,8 @@ def pair_features(quoted):
     return ticker.replace([np.inf, -np.inf], np.nan), clock.replace([np.inf, -np.inf], np.nan)
 
 
-def fit_and_score(ticker, clock, cutoff):
+def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_fields=DIRECTION, clock_fields=CLOCK_MOVES,
+                  monotonic_fields=("confirmation_pct", "signed_four")):
     past = ticker.loc[ticker.complete_at.lt(cutoff)]
     earlier_clock = clock.loc[clock.complete_at.lt(cutoff)]
     priced = ticker.loc[ticker.signal_at.ge(cutoff)].copy()
@@ -66,46 +66,47 @@ def fit_and_score(ticker, clock, cutoff):
     if moving.win_native.nunique() != 2 or past.complete_at.max() >= priced.signal_at.min():
         raise ValueError("The four-way score needs settled examples on both outcomes before the first test signal")
     with threadpool_limits(limits=4):
-        magnitudes = fit_classifier(past, TICKER_MOVES, "cost_sized_move", sample_weight=weighted_windows(past))
-        availability = fit_classifier(earlier_clock, CLOCK_MOVES, "any_net_win", sample_weight=weighted_windows(earlier_clock))
+        magnitudes = fit_classifier(past, move_fields, "cost_sized_move", sample_weight=weighted_windows(past))
+        availability = fit_classifier(earlier_clock, clock_fields, "any_net_win", sample_weight=weighted_windows(earlier_clock))
         if magnitudes is None or availability is None:
             raise ValueError("The earlier tape does not have both classes for the cost predictors")
         directional = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=6, min_samples_leaf=20, learning_rate=.05,
                                                        l2_regularization=8., early_stopping=False, random_state=0,
-                                                       monotonic_cst={"confirmation_pct": 1, "signed_four": 1})
-        directional.fit(moving[DIRECTION], moving.win_native, sample_weight=weighted_windows(moving))
-        scored_features = priced[DIRECTION]
+                                                       monotonic_cst={name: 1 for name in monotonic_fields})
+        directional.fit(moving[direction_fields], moving.win_native, sample_weight=weighted_windows(moving))
+        scored_features = priced[direction_fields]
         probabilities = directional.predict_proba(scored_features)[:, 1]
-        for column in ("confirmation_pct", "signed_four"):
+        for column in monotonic_fields:
             stronger = scored_features.assign(**{column: scored_features[column] + .15})
             if (directional.predict_proba(stronger)[:, 1] < probabilities - 1e-12).any():
                 raise ValueError(f"Stronger directional evidence reduced the native-direction probability: {column}")
-        priced["p_cost_move"] = magnitudes.predict_proba(priced[TICKER_MOVES])[:, 1]
-        offered["p_opportunity"] = availability.predict_proba(offered[CLOCK_MOVES])[:, 1]
+        priced["p_cost_move"] = magnitudes.predict_proba(priced[move_fields])[:, 1]
+        offered["p_opportunity"] = availability.predict_proba(offered[clock_fields])[:, 1]
     priced["p_native"] = priced.p_cost_move * probabilities
     priced["p_reverse"] = priced.p_cost_move - priced.p_native
     priced["p_opportunity"] = priced.index.droplevel("origin_key").map(offered.p_opportunity)
     if priced.p_opportunity.isna().any():
         raise ValueError("Every candidate must share its paired clock's availability score")
     past_payoff = {"native": past.net_pct, "reverse": past.long_return.where(past.verdict.eq("SHORT"), past.short_return)}
+    payoff_fields = list(dict.fromkeys([*direction_fields, *move_fields]))
     with threadpool_limits(limits=4):
         for action, observed in past_payoff.items():
-            gain = payoff_model(past, priced, observed, observed.gt(0))
-            loss = payoff_model(past, priced, -observed, observed.le(0))
+            gain = payoff_model(past, priced, observed, observed.gt(0), payoff_fields)
+            loss = payoff_model(past, priced, -observed, observed.le(0), payoff_fields)
             priced[f"expected_{action}"] = priced[f"p_{action}"] * gain - (1 - priced[f"p_{action}"]) * loss
     return priced, offered, {"training_latest_outcome_kst": past.complete_at.max().isoformat(), "training_clocks": len(earlier_clock),
                              "training_ticker_candidates": len(past), "moving_training_candidates": len(moving)}
 
 
-def payoff_model(training, offered, amounts, conditioned):
+def payoff_model(training, offered, amounts, conditioned, fields):
     sample = training.loc[conditioned]
     if sample.empty:
         raise ValueError("A payoff model requires prior wins and prior non-wins in both directions")
     observed = amounts.loc[sample.index]
     estimator = make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(), Ridge(alpha=40.))
     weights = weighted_windows(sample)
-    estimator.fit(sample[PAYOFF_FIELDS], observed.clip(upper=observed.quantile(.98)), ridge__sample_weight=weights / weights.mean())
-    return np.clip(estimator.predict(offered[PAYOFF_FIELDS]), 0., None)
+    estimator.fit(sample[fields], observed.clip(upper=observed.quantile(.98)), ridge__sample_weight=weights / weights.mean())
+    return np.clip(estimator.predict(offered[fields]), 0., None)
 
 
 def choose_action(scored, *, reverse, rank_by_payoff=False):

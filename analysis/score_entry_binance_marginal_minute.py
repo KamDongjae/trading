@@ -29,14 +29,23 @@ KST = pd.Timedelta(hours=9)
 WORKER = local()
 
 
-def day_prices(payload, *, ranges=False):
+def price_fields(ranges=False, flow=False):
+    fields = {1: "open", 4: "close", 5: "volume"}
+    if ranges:
+        fields.update({2: "high", 3: "low"})
+    if flow:
+        fields.update({7: "quote_volume", 8: "trades", 10: "taker_buy_quote"})
+    return dict(sorted(fields.items()))
+
+
+def day_prices(payload, *, ranges=False, flow=False):
+    fields = {0: "open_time", **price_fields(ranges, flow)}
     with ZipFile(io.BytesIO(payload)) as zipped:
         files = [name for name in zipped.namelist() if name.endswith(".csv")]
         if len(files) != 1:
             raise ValueError("Expected a single CSV in the USD-M minute archive")
         with zipped.open(files[0]) as csv:
-            all_rows = pd.read_csv(csv, header=None, usecols=[0, 1, 2, 3, 4, 5] if ranges else [0, 1, 4, 5])
-    all_rows.columns = ["open_time", "open", "high", "low", "close", "volume"] if ranges else ["open_time", "open", "close", "volume"]
+            all_rows = pd.read_csv(csv, header=None, usecols=list(fields)).rename(columns=fields)
     stamp = pd.to_numeric(all_rows.open_time, errors="coerce")
     result = all_rows.loc[stamp.notna(), all_rows.columns.drop("open_time")].astype(float)
     result.index = pd.to_datetime(stamp.dropna().astype("int64"), unit="ms") + KST
@@ -45,7 +54,7 @@ def day_prices(payload, *, ranges=False):
     return result
 
 
-def recent_day_prices(symbol, day, *, ranges=False):
+def recent_day_prices(symbol, day, *, ranges=False, flow=False):
     started = pd.Timestamp(day, tz="UTC")
     end = started + pd.Timedelta(days=1)
     stop = pd.Timestamp.now(tz="UTC").normalize()
@@ -62,18 +71,18 @@ def recent_day_prices(symbol, day, *, ranges=False):
     observed = pd.DatetimeIndex(pd.to_datetime(raw[0], unit="ms"))
     if not observed.equals(expected.as_unit(observed.unit)):
         raise ValueError("The public USD-M API minute timestamps did not match the requested UTC day")
-    fields = {1: "open", 2: "high", 3: "low", 4: "close", 5: "volume"} if ranges else {1: "open", 4: "close", 5: "volume"}
+    fields = price_fields(ranges, flow)
     prices = raw[list(fields)].astype(float).rename(columns=fields)
     return prices.set_axis(observed + KST)
 
 
-def acquire_day(key, *, ranges=False):
+def acquire_day(key, *, ranges=False, flow=False):
     symbol, day = key
     filename = f"{symbol}-1m-{day}.zip"
     path = CACHE / f"{hashlib.sha256(filename.encode()).hexdigest()}.zip"
     if path.is_file():
         try:
-            return key, day_prices(path.read_bytes(), ranges=ranges), None, "checksum_archive"
+            return key, day_prices(path.read_bytes(), ranges=ranges, flow=flow), None, "checksum_archive"
         except (BadZipFile, OSError, ValueError):
             pass
     if not hasattr(WORKER, "http"):
@@ -84,7 +93,7 @@ def acquire_day(key, *, ranges=False):
     try:
         digest = WORKER.http.get(prefix + ".CHECKSUM", timeout=(7, 12))
         if digest.status_code == 404:
-            recent = recent_day_prices(symbol, day, ranges=ranges)
+            recent = recent_day_prices(symbol, day, ranges=ranges, flow=flow)
             if recent is not None:
                 return key, recent, None, "public_rest_klines"
             return key, None, "archive_day_missing", None
@@ -93,7 +102,7 @@ def acquire_day(key, *, ranges=False):
         payload.raise_for_status()
         if hashlib.sha256(payload.content).hexdigest() != digest.text.split()[0]:
             raise ValueError("The ZIP does not match the exchange SHA-256 checksum")
-        result = day_prices(payload.content, ranges=ranges)
+        result = day_prices(payload.content, ranges=ranges, flow=flow)
         temp = path.with_suffix(f".{os.getpid()}.tmp")
         temp.write_bytes(payload.content)
         temp.replace(path)
@@ -185,7 +194,7 @@ def weekly_admissions():
     return pd.concat(selected), reference
 
 
-def load_quote_windows(signals, *, market_contract=None, ranges=False):
+def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=False):
     symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
     symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
     rows = signals.assign(contract=signals.ticker.map(symbol_map))
@@ -200,7 +209,7 @@ def load_quote_windows(signals, *, market_contract=None, ranges=False):
     print("Checking", len(needed), "symbol-days for", len(rows), "sealed historical admissions", flush=True)
     available, errors, live_source = {}, [], []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, (key, prices, error, source) in enumerate(pool.map(lambda key: acquire_day(key, ranges=ranges), needed), start=1):
+        for i, (key, prices, error, source) in enumerate(pool.map(lambda key: acquire_day(key, ranges=ranges, flow=flow), needed), start=1):
             if prices is not None:
                 available[key] = prices
                 if source == "public_rest_klines":
