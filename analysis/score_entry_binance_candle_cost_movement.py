@@ -44,11 +44,15 @@ def movement_labels(rows, hurdles):
 def outcome_breakdown(rows):
     right = rows.direction_correct
     won = rows.net_win
+    lost = rows.net_pct.lt(0)
     return {"samples": len(rows), "correct_direction": int(right.sum()), "net_wins": int(won.sum()),
             "correct_direction_lost_to_cost": int((right & ~won).sum()),
             "cost_sized_in_either_direction": int(rows.cost_sized_move.sum()),
             "net_win_pct_given_correct_direction": float(won.sum() / right.sum() * 100) if right.any() else None,
-            "gross_win_pct": float(right.mean() * 100) if len(rows) else None, "net": observed_target(rows.net_pct)}
+            "gross_win_pct": float(right.mean() * 100) if len(rows) else None,
+            "mean_winning_net_pct": float(rows.loc[won, "net_pct"].mean()) if won.any() else None,
+            "mean_losing_net_pct": float(rows.loc[lost, "net_pct"].mean()) if lost.any() else None,
+            "net": observed_target(rows.net_pct)}
 
 
 def partition_breakdown(rows):
@@ -120,7 +124,7 @@ def build_batches(rows):
 def matched_batch_ranks(rows, policy_batches):
     # The common slot allocation depends on the batch opportunity, so every ranking uses identical batches and hours.
     calendar = policy_batches.reset_index().assign(probability=policy_batches.magnitude.to_numpy())
-    calendar["ticker"] = calendar[study.CONTEXT].agg("/".join, axis=1)
+    calendar["ticker"] = ["/".join(cell) for cell in calendar[study.CONTEXT].itertuples(index=False, name=None)]
     slots = pd.MultiIndex.from_frame(study.holdout.disjoint(calendar)[BATCH])
     report = {}
     for rule in SCORE_FIELDS:
