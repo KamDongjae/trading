@@ -59,7 +59,7 @@ def exit_price(path, sign, take=None, stop=None, *, take_first=False):
             return sign * stop_level, hour, "stop", both
         if best >= take_level:
             return sign * take_level, hour, "take", False
-    return path[-1, 3], 4, "held_4h", False
+    return path[-1, 3], len(path), "held_4h", False
 
 
 def simulate(rows, paths, take, stop, *, take_first=False):

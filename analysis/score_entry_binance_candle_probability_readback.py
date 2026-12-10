@@ -114,7 +114,7 @@ def position_evidence(rows):
     return result
 
 
-def walk(history, start, field):
+def monthly_scores(history, start, field):
     outputs, calendar = [], []
     forward = history.loc[history.signal_at.ge(start)]
     for month, candidates in forward.groupby("block_start", sort=True):
@@ -123,7 +123,11 @@ def walk(history, start, field):
         outputs.append(apply(candidates, field, coefficients))
         calendar.append({"month_start_kst": month.isoformat(), "settled": len(settled),
                          "latest_settlement_kst": settled.settled_at.max().isoformat() if len(settled) else None, **coefficients})
-    scored = pd.concat(outputs)
+    return pd.concat(outputs), calendar
+
+
+def walk(history, start, field):
+    scored, calendar = monthly_scores(history, start, field)
     contexts = {"all": scored, **{state: scored.loc[scored.market_regime.eq(state)] for state in regime.loss.STATES}}
     reliability = {key: {source: accuracy(sample, source) for source in CALIBRATORS} for key, sample in contexts.items()}
     order = {key: {source: score_win_order(sample, source, ("block_start", "market_regime", "verdict")) for source in CALIBRATORS}
