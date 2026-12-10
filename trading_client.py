@@ -1342,7 +1342,7 @@ class TradingClient:
     # 기존 단일 급등 확률 기준은 비활성화 상태이며, 진입에는 방향 합계도 별도로 적용한다.
     CF_LONG_P = 1.01
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
-    CF_DIRECTION_P = 0.75
+    CF_DIRECTION_P = 0.70
     CF_MAX_PER_HOUR = 3
     CF_AUTO_REFRESH_SEC = 15 * 60
     # 두 자동진입에 적용하는 기본 가격 손절률. 설정에서 변경할 수 있다.
