@@ -175,12 +175,17 @@ def weekly_admissions():
     return pd.concat(selected), reference
 
 
-def load_quotes(signals):
+def load_quote_windows(signals, *, market_contract=None):
     symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
     symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
     rows = signals.assign(contract=signals.ticker.map(symbol_map))
     keys = windows(rows.loc[rows.contract.notna()])
-    needed = sorted({day for group in keys.values() for day in group})
+    needed = {day for group in keys.values() for day in group}
+    if market_contract is not None:
+        market_days = (signals.timestamp - KST).dt.strftime("%Y-%m-%d")
+        second_minute_days = (signals.timestamp + pd.Timedelta(minutes=1) - KST).dt.strftime("%Y-%m-%d")
+        needed.update((market_contract, day) for day in set(market_days) | set(second_minute_days))
+    needed = sorted(needed)
     CACHE.mkdir(parents=True, exist_ok=True)
     print("Checking", len(needed), "symbol-days for", len(rows), "sealed historical admissions", flush=True)
     available, errors, live_source = {}, [], []
@@ -194,8 +199,14 @@ def load_quotes(signals):
                 errors.append({"symbol": key[0], "utc_day": key[1], "reason": error})
             if i % 50 == 0:
                 print("Archive days checked", i, "of", len(needed), flush=True)
+    coverage = {"required_symbol_days": len(needed), "missing_archive_days": errors, "rest_source_days": live_source}
+    return rows, available, keys, coverage
+
+
+def load_quotes(signals):
+    rows, available, keys, coverage = load_quote_windows(signals)
     prices, missing = price_delays(rows, available, keys)
-    return prices, missing, {"required_symbol_days": len(needed), "missing_archive_days": errors, "rest_source_days": live_source}
+    return prices, missing, coverage
 
 
 def main():

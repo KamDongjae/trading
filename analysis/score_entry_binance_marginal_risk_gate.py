@@ -74,24 +74,24 @@ def score_gate(rows, reference, field, limit):
     return {**proof, "qualified": True, "worst_slot_gain_omitting_one_month_pct": min(deltas)}
 
 
-def fit_scope(rows):
+def fit_scope(rows, *, cases=CASES):
     if len(rows) < MIN_CALIBRATION:
         return None, []
     before = execution.DISJOINT(rows)
-    options = [proof for field, limits in CASES.items() for limit in limits if (proof := score_gate(rows, before, field, limit))]
+    options = [proof for field, limits in cases.items() for limit in limits if (proof := score_gate(rows, before, field, limit))]
     supported = [proof for proof in options if proof["qualified"]]
     choice = max(supported, key=lambda rule: (rule["worst_slot_gain_omitting_one_month_pct"], rule["retained_slot"]["n"]), default=None)
     return choice, options
 
 
-def fit_profile(rows, *, local_regimes):
+def fit_profile(rows, *, local_regimes, cases=CASES):
     contexts = [(side, state) for side in SIDES for state in REGIMES] if local_regimes else [(side,) for side in SIDES]
     profile, audit = {}, {}
     for context in contexts:
         subset = rows.loc[rows.verdict.eq(context[0])]
         if local_regimes:
             subset = subset.loc[subset.market_regime.eq(context[1])]
-        picked, tried = fit_scope(subset)
+        picked, tried = fit_scope(subset, cases=cases)
         if picked is not None:
             profile[context] = picked
         audit["/".join(context)] = tried
@@ -129,12 +129,12 @@ def compare_guard(original, filtered):
             "no_longer_selected_slots": observed_target(lost.net_pct), "newly_selected_slots": observed_target(gained.net_pct)}
 
 
-def monthly_profiles(scored, current):
+def monthly_profiles(scored, current, *, cases=CASES, local_regimes=False):
     parts, timeline = [], []
     work = current.signal_at.dt.to_period("M").dt.start_time
     for started, offered in current.groupby(work, sort=True):
         earlier = scored.loc[scored.complete_at.lt(started) & scored.signal_at.ge(started - pd.DateOffset(months=12))]
-        profile, _ = fit_profile(earlier, local_regimes=False)
+        profile, _ = fit_profile(earlier, local_regimes=local_regimes, cases=cases)
         parts.append(apply_profile(offered, profile))
         timeline.append({"month_kst": started.isoformat(), "last_settled_before_month_kst": earlier.complete_at.max().isoformat() if len(earlier) else None,
                          "limits": {"/".join(key): value for key, value in profile.items()}})
