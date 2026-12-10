@@ -143,6 +143,8 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
                   (meta["revision"], row["signal_at"], row["regime"])).fetchone():
         return "already_sealed"
     choice, weight, receipts = paper_action(plan, control, row, tapes, fetch_funding)
+    if "observation_reason" in row.keys():
+        receipts["observation_reason"] = row["observation_reason"]
     scored = now()
     sealed = max(exchange_clock(), now())
     if not ready <= scored <= sealed < fill:
@@ -182,6 +184,7 @@ def audit_report(book, plans, control, observed, active):
     first = min(plans.values(), key=lambda plan: plan["metadata"]["registered_at_kst"])["metadata"]
     check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD)
     probes = {}
+    observation_reasons = {}
     if len(book):
         monthly_positions = []
         receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
@@ -197,6 +200,13 @@ def audit_report(book, plans, control, observed, active):
                 check["violations"].append({"signal_id": int(row.id), "reason": "unexpected_funding_weight"})
             try:
                 receipt = json.loads(row.funding_receipt)
+                if "observation_reason" in receipt:
+                    reason = receipt["observation_reason"]
+                    if not isinstance(reason, str) or not reason:
+                        raise ValueError("Invalid observation reason")
+                    observation_reasons[row.id] = reason
+                    if row.signal_at in receipt_by_id:
+                        receipt_by_id[row.signal_at]["observation_reason"] = reason
                 receipts = receipt["funding"]
                 if any(item is not None and not signal - funding.MAX_AGE <= pd.Timestamp(item["settled_at_kst"]) < signal
                        for item in receipts.values()):
@@ -233,6 +243,14 @@ def audit_report(book, plans, control, observed, active):
     check["status"] = "failed" if check["violations"] else "passed"
     valid = audit.verified_rows(book, check["violations"])
     check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
+    if observation_reasons:
+        valid = valid.assign(observation_reason=valid.id.map(observation_reasons))
+        check["rejected_candidates"] = {
+            reason: {"scored": len(group), "all_scores": audit.observed_target(group.net_pct.dropna()),
+                     "at_or_above_55_percent": audit.observed_target(
+                         group.loc[group.probability.ge(combined.TARGET), "net_pct"].dropna())}
+            for reason, group in valid.groupby("observation_reason")
+        }
     check["strength_evidence"] = {
         "tested_signals": len(probes),
         "probes": {field: {name: sum(row[field][name] for row in probes.values())

@@ -300,7 +300,7 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
     with closing(sqlite3.connect(journal, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
-        status = queue(db, plan, *source, now) if source is not None else "no_hourly_scan"
+        queue_status = status = queue(db, plan, *source, now) if source is not None else "no_hourly_scan"
         row = db.execute("""SELECT * FROM combined_signal WHERE revision=? AND sealed_at IS NULL AND fill_at>?
                            ORDER BY signal_at DESC LIMIT 1""", (meta["revision"], now().isoformat())).fetchone()
         errors = []
@@ -363,6 +363,17 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                   "paper_outcomes": {field: pair.policy_summary(settled.loc[settled[field].eq(1)])
                                      for field in ("fixed_admitted", "wick_admitted")}}
     write_json(output, report)
+    if path == PLAN and journal == DB:
+        import score_entry_binance_candle_funding_observation as observation
+
+        observed_source = source
+        if source is not None and book.signal_at.eq(source[0].isoformat()).any():
+            observed_source = None
+        try:
+            observation.refresh(plan, observed_source, queue_status, fetch, exchange_clock, now, wait)
+        except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as failure:
+            write_json(observation.REPORT, {"status": "unavailable", "observed_at_kst": now().isoformat(),
+                                            "primary_hourly_status": queue_status, "detail": str(failure)})
     return report
 
 

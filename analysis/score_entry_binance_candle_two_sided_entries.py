@@ -26,13 +26,19 @@ FEATURES = [*MONOTONIC, "relative_confirmation_pct", "atr_pct", "relative4", "ma
             "volume_ratio", "short_origin", *movement.STATE_FEATURES]
 
 
-def opportunities(panel, models, start, *, include_short_only=False, include_overlapping_pairs=False):
+def preferred_origins(panel, models, *, threads=4):
     eligible = panel.loc[panel.market_regime.isin(cohort.QUANTILES) & panel.verdict.isin(SIDES)]
-    with threadpool_limits(limits=4):
+    if eligible.empty:
+        return eligible
+    with threadpool_limits(limits=threads):
         first, second = [cohort.study.score(eligible, item) for item in models]
     scored = cohort.agreement.add_combinations(first, second.probability)
     order = scored.sort_values(["agreement", "ticker", "setup"], ascending=[False, True, True])
-    preferred = order.drop_duplicates(["timestamp", "market_regime", "verdict"])
+    return order.drop_duplicates(["timestamp", "market_regime", "verdict"])
+
+
+def opportunities(panel, models, start, *, include_short_only=False, include_overlapping_pairs=False):
+    preferred = preferred_origins(panel, models)
     settled = preferred.loc[preferred.complete_at.lt(start)]
     cut = {(state, side): float(group.agreement.quantile(cohort.QUANTILES[state]))
            for (state, side), group in settled.groupby(["market_regime", "verdict"])}
