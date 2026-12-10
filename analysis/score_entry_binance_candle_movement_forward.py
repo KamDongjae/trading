@@ -15,6 +15,7 @@ from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_entry_price_limit as price_limit
+import score_entry_binance_candle_score_forward as score_trial
 import score_entry_binance_marginal_confirmation_shadow as quotes
 from score_entry_context import entry_returns
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now, score_win_order
@@ -180,17 +181,19 @@ def publish(db, plan, row, observed, fetch, exchange_clock):
         return False
     tape = fetch(row["contract"], signal, confirmation.FEATURE_MINUTES, observed)
     main = confirmation.minute_impulse(tape)
-    market = main if row["contract"] == confirmation.MARKET else confirmation.minute_impulse(
-        fetch(confirmation.MARKET, signal, confirmation.FEATURE_MINUTES, observed))
+    market_tape = tape if row["contract"] == confirmation.MARKET else fetch(
+        confirmation.MARKET, signal, confirmation.FEATURE_MINUTES, observed)
+    market = confirmation.minute_impulse(market_tape)
     if main is None or market is None:
         raise ValueError("The first two candles lack valid completed ticker and market quotes")
     data = json.loads(row["features"])
     data.update(confirmation.confirmation_features("LONG", data["atr_pct"], main, market))
+    data["market_anchor_price"] = float(market_tape.close.iat[-1])
     with threadpool_limits(limits=1):
         forecast = movement.score_direction(plan["models"], movement.movement_inputs(pd.DataFrame([data]))).iloc[0]
-    cursor = db.execute("""UPDATE movement_signal SET verdict=?, probability=?, movement_probability=?, anchor_price=?
+    cursor = db.execute("""UPDATE movement_signal SET verdict=?, probability=?, movement_probability=?, anchor_price=?, features=?
                          WHERE id=? AND published_at IS NULL AND fill_at>?""", (forecast.verdict, float(forecast.probability),
-                         float(forecast.movement_probability), float(tape.close.iat[-1]), row["id"], kst_now().isoformat()))
+                         float(forecast.movement_probability), float(tape.close.iat[-1]), json.dumps(data), row["id"], kst_now().isoformat()))
     db.commit()
     if not cursor.rowcount:
         return False
@@ -266,7 +269,7 @@ def settle(db, plan, now, fetch):
     return errors
 
 
-def summarize(db, plan, prefill, scan, errors, now):
+def summarize(db, plan, prefill, scan, errors, now, score_plan, score_status):
     rows = pd.read_sql_query("SELECT * FROM movement_signal WHERE revision=?", db, params=(plan["metadata"]["revision"],))
     published = rows.published_at.notna()
     matured = rows.loc[rows.net_pct.notna()].copy()
@@ -294,6 +297,7 @@ def summarize(db, plan, prefill, scan, errors, now):
             "expired_unpublished": int((~published & pd.to_datetime(rows.fill_at, format="ISO8601").le(now)).sum()),
             "fixed_55": execution.report_sample(base), "fixed_55_with_direction_confirmation": execution.report_sample(filtered),
             "one_minute_before_fill": prefill_result,
+            "fixed_direction_score_comparison": score_trial.summarize(db, score_plan, rows, now, score_status),
             "win_pair_order": score_win_order(matured, "probability", ("block_start", "market_regime", "verdict")),
             "quote_errors_this_poll": dict(Counter(errors))}
 
@@ -314,7 +318,14 @@ def refresh():
     with closing(sqlite3.connect(DB, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
+        db.executescript(score_trial.SCHEMA)
         prefill = register_prefill(db, plan, kst_now())
+        try:
+            score_plan = score_trial.load(plan)
+            score_status = {"state": "registered" if score_plan is not None else "not_registered"}
+        except (OSError, EOFError, KeyError, ValueError) as error:
+            score_plan = None
+            score_status = {"state": "unavailable", "detail": str(error)}
         try:
             signal, candidates, catalog, frames, info = history.scan()
             cached = (frames, info["warm_cache_parity"])
@@ -367,8 +378,10 @@ def refresh():
                     if attempt or kst_now() + pd.Timedelta(seconds=2) >= fill:
                         break
                     time.sleep(2)
+        if score_plan is not None:
+            score_status.update(score_trial.poll(db, score_plan, quotes.fetch_closed, exchange_clock))
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
-        report = summarize(db, plan, prefill, info, errors, kst_now())
+        report = summarize(db, plan, prefill, info, errors, kst_now(), score_plan, score_status)
     write_json(REPORT, report)
     if cached is not None:
         try:
@@ -384,10 +397,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--freeze", action="store_true", help="Validate and register the historical rule only")
     mode.add_argument("--prepare", action="store_true", help="Build and validate the warm hourly cache only")
+    mode.add_argument("--register-scores", action="store_true", help="Freeze the fixed-direction score comparison")
     args = parser.parse_args()
     if args.freeze:
         freeze()
     elif args.prepare:
         history.build()
+    elif args.register_scores:
+        plan = score_trial.register(freeze())
+        print("Score comparison registered", plan["metadata"]["registered_at_kst"], plan["metadata"]["revision"], flush=True)
     else:
         refresh()

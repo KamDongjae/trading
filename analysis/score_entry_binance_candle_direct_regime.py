@@ -48,7 +48,7 @@ def prefill_inputs(rows, frames):
     return joined.assign(prefill_move_aligned_with_shock_pct=joined.prefill_move_pct * shock)
 
 
-def direct(training, validation, columns):
+def fit_direct(training, columns):
     target = np.select([training.long_net_pct.gt(0), training.short_net_pct.gt(0)], ["LONG", "SHORT"], default="FLAT")
     if len(set(target)) != 3 or (training.long_net_pct.gt(0) & training.short_net_pct.gt(0)).any():
         raise ValueError("The direct model requires mutually exclusive cost-adjusted outcomes of all three types")
@@ -56,8 +56,16 @@ def direct(training, validation, columns):
                           StandardScaler(), LogisticRegression(C=.10, max_iter=300))
     weights = weighted_windows(training)
     model.fit(training[columns], target, logisticregression__sample_weight=weights / weights.mean())
+    return model
+
+
+def direct_probabilities(model, validation, columns):
     probabilities = pd.DataFrame(model.predict_proba(validation[columns]), index=validation.index, columns=model.classes_)
     return probabilities[["LONG", "SHORT"]].rename(columns={"LONG": "long_probability", "SHORT": "short_probability"})
+
+
+def direct(training, validation, columns):
+    return direct_probabilities(fit_direct(training, columns), validation, columns)
 
 
 def choose_direction(rows, probabilities):
