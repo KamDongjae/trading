@@ -1,7 +1,9 @@
 """Evaluate BTC trend disagreement as a gate on unchanged Binance entry scores."""
 import argparse
 
+import joblib
 import pandas as pd
+from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_combined_guards as guards
 import score_entry_binance_candle_market_transition as market
@@ -15,6 +17,23 @@ from simulation_review import write_json
 
 TWO = pair.two
 OUTPUT = pair.OUTPUT.with_name("score_entry_binance_candle_btc_disagreement_gate.json")
+
+
+def candidates_2023():
+    prior = TWO.vintage.vintage.load_earlier()
+    start = pd.Timestamp("2022-01-01")
+    known = prior.loc[prior.complete_at.lt(start)]
+    recent = known.loc[known.timestamp.ge("2021-12-01")]
+    saved = joblib.load(TWO.cohort.study.CACHE)["rows"]
+    forward = saved.loc[saved.timestamp.dt.year.eq(2023)]
+    with threadpool_limits(limits=4):
+        short_model, short_evidence = TWO.cohort.study.fit_models(recent)
+        long_model, long_evidence = TWO.cohort.study.fit_models(known)
+    candidates, cuts = TWO.opportunities(pd.concat([prior, forward], ignore_index=True), (short_model, long_model), start)
+    return candidates, {"native_score_training_before_kst": start.isoformat(),
+                        "first_native_training_signal_kst": known.timestamp.min().isoformat(),
+                        "recent_model_fits": short_evidence, "full_model_fits": long_evidence,
+                        "historical_candidate_thresholds": cuts}
 
 
 def disagreement(rows):
@@ -74,21 +93,26 @@ def compare(ticker, clock, year, preceding):
     return result, future
 
 
-def main():
+def main(holdout_2023=False):
     btc, coverage = market.load_btc()
-    sources = ((TWO.earlier_clocks, {"years": (2023, 2024, 2025), "use_cached_panel": True}, (2024, 2025)),
-               (TWO.modern_clocks, {}, (2026,)))
-    results, quotes, preceding = {}, {}, None
+    if holdout_2023:
+        sources = ((candidates_2023, {}, (2023,)),)
+    else:
+        sources = ((TWO.earlier_clocks, {"years": (2023, 2024, 2025), "use_cached_panel": True}, (2024, 2025)),
+                   (TWO.modern_clocks, {}, (2026,)))
+    results, quotes, metadata, preceding = {}, {}, {}, None
     for load, args, years in sources:
-        selected, _ = load(**args)
+        selected, metadata[load.__name__] = load(**args)
         rows, quotes[load.__name__] = TWO.load_paths(selected, fourth_minute=True, extra_features=ranges.attach_ranges, ranges=True)
         ticker, clock = market.attach(*pair.pair_features(rows), btc)
         for year in years:
             result, preceding = compare(ticker, clock, year, preceding)
             results[str(year)] = result
             print(year, {k: (p["risk"]["n"],p["risk"]["wins"],round(p["risk"]["sum_net_pct"],2)) for k,p in result["policies"].items()}, flush=True)
-    write_json(OUTPUT, {"stage": "unchanged_binance_score_with_closed_btc_disagreement_gate", "results": results,
-                        "btc_source": coverage, "quote_sources": quotes, "entry_delay_minutes": TWO.cohort.PRIMARY_DELAY,
+    output = OUTPUT.with_stem(f"{OUTPUT.stem}_2023") if holdout_2023 else OUTPUT
+    write_json(output, {"stage": "unchanged_binance_score_with_closed_btc_disagreement_gate", "results": results,
+                        "btc_source": coverage, "quote_sources": quotes, "candidate_metadata": metadata,
+                        "entry_delay_minutes": TWO.cohort.PRIMARY_DELAY,
                         "hold_minutes": TWO.movement.minute.HOLD_MINUTES, "fee_per_side": TWO.movement.archive.FEE,
                         "slippage_per_side": TWO.movement.archive.SLIP,
                         "protocol": ("Keep the same aligned entry scores and model actions. Evaluate whether the last four completed "
@@ -100,5 +124,6 @@ def main():
 
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--holdout-2023", action="store_true", help="Score the earlier 2023 holdout with an independently frozen candidate model")
+    main(parser.parse_args().holdout_2023)
