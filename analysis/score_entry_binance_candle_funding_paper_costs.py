@@ -7,6 +7,7 @@ import sqlite3
 import pandas as pd
 import requests
 
+import score_entry_binance_candle_funding_direction_forward as direction
 import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_observation as observation
 import score_entry_binance_candle_funding_single_forward as single
@@ -46,6 +47,10 @@ def verified_books(control, plans, journals, observed):
                 audits[label] = {"status": proof["status"], "violations": proof["violations"]}
                 if label == "official":
                     valid, audits[label]["weekly_calendar"] = weekly_selection(journal, valid, control, observed)
+                    try:
+                        valid, audits[label]["conditional_direction_trial"] = direction.select(valid, control, plans, observed)
+                    except (KeyError, OSError, ValueError) as failure:
+                        audits[label]["conditional_direction_trial"] = {"status": "unavailable", "detail": str(failure)}
             books[label] = valid.rename(columns={"fill_at": "timestamp"}).assign(
                 **{col: pd.to_datetime(valid[col], format="ISO8601") for col in ("signal_at", "complete_at", "settled_at")},
                 timestamp=pd.to_datetime(valid.fill_at, format="ISO8601"))
@@ -156,7 +161,8 @@ def summarize(book, payments, proof):
         pd.DataFrame(outcomes, index=known.index, columns=columns), validate="one_to_one")
     settled = settled.assign(month=settled.signal_at.dt.to_period("M").dt.to_timestamp())
     available = proof["status"] == "passed"
-    admission_columns = ("fixed_admitted", "wick_admitted", "monthly_admitted", "weekly_admitted")
+    admission_columns = ("fixed_admitted", "wick_admitted", "monthly_admitted", "weekly_admitted",
+                         "direction_raw_55", "direction_conditional")
     arms = {"all": settled, "above_55": settled.loc[settled.probability.ge(TARGET)],
             **{arm: settled.loc[settled[arm].eq(1)] for arm in admission_columns if arm in settled}}
     fields = ["ticker", "contract", "verdict", "regime", "signal_at", "timestamp", "complete_at", "settled_at",
