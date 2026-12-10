@@ -129,7 +129,8 @@ def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_
         for action, observed in past_payoff.items():
             gain = payoff_model(past, priced, observed, observed.gt(0), payoff_fields)
             loss = payoff_model(past, priced, -observed, observed.le(0), payoff_fields)
-            priced[f"expected_{action}"] = priced[f"p_{action}"] * gain - (1 - priced[f"p_{action}"]) * loss
+            priced[f"expected_loss_{action}"] = (1 - priced[f"p_{action}"]) * loss
+            priced[f"expected_{action}"] = priced[f"p_{action}"] * gain - priced[f"expected_loss_{action}"]
     metadata = {"training_latest_outcome_kst": past.complete_at.max().isoformat(), "training_clocks": len(earlier_clock),
                 "training_ticker_candidates": len(past), "moving_training_candidates": len(moving)}
     if probe_report:
