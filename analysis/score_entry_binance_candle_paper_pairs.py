@@ -1,7 +1,8 @@
 """Measure prospective outcomes on exactly matched paper decision clocks."""
 import pandas as pd
 
-from score_entry_net_policy_audit import MIN_CALIBRATION, observed_target
+from score_entry_binance_candle_paper_audit import REGIMES, SIDES, score_accuracy
+from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, observed_target
 
 
 IDENTITY = ("signal_at", "ready_at", "fill_at", "complete_at", "regime", "candidates")
@@ -33,6 +34,18 @@ def admission_pair(rows, arm):
             "omit_each_month": monthly, "passes_prospective_55_profit_and_month_omissions": qualifies}
 
 
+def matched_score_accuracy(settled, suffix):
+    probability, outcome = f"probability_{suffix}", f"net_pct_{suffix}"
+    eligible = settled.loc[settled[probability].ge(TARGET)]
+    by_context = {
+        f"{regime}/{side}": score_accuracy(
+            settled.loc[settled[f"regime_{suffix}"].eq(regime) & settled[f"verdict_{suffix}"].eq(side)], probability, outcome)
+        for regime in REGIMES for side in SIDES
+    }
+    return {"all": score_accuracy(settled, probability, outcome), "at_or_above_55": score_accuracy(eligible, probability, outcome),
+            "by_regime_and_side": by_context}
+
+
 def evidence(baseline, challenger, *, policy_names=POLICIES):
     # Record link failures explicitly and leave them out of the performance sample.
     challenger = challenger.rename(columns={"monthly_admitted": "monthly_admitted_challenger"})
@@ -54,4 +67,6 @@ def evidence(baseline, challenger, *, policy_names=POLICIES):
             "paired_sealed_clocks": len(sealed), "paired_settled_clocks": len(settled),
             "different_actions": int((settled.ticker_base.ne(settled.ticker_challenger) |
                                       settled.verdict_base.ne(settled.verdict_challenger)).sum()),
+            "score_accuracy": {"baseline": matched_score_accuracy(settled, "base"),
+                               "challenger": matched_score_accuracy(settled, "challenger")},
             "link_errors": errors, "policies": {name: admission_pair(settled, POLICIES[name]) for name in policy_names}}

@@ -24,6 +24,14 @@ def finite_number(value):
     return number if isfinite(number) else None
 
 
+def score_accuracy(scored, field, outcome="net_pct"):
+    if scored.empty:
+        return {"n": 0, "mean_probability_pct": None, "actual_win_pct": None, "brier": None}
+    wins = scored[outcome].gt(0)
+    return {"n": len(scored), "mean_probability_pct": float(100 * scored[field].mean()),
+            "actual_win_pct": float(100 * wins.mean()), "brier": float((scored[field] - wins).pow(2).mean())}
+
+
 def integrity(book, meta, observed, prefill, entry, hold, *, revisions=None):
     """Independently reproduce each paper admission and check its settlement arithmetic."""
     times = book[list(TIMES)].apply(pd.to_datetime, format="ISO8601", errors="coerce")

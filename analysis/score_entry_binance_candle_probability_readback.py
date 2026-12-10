@@ -8,6 +8,7 @@ from scipy.special import expit
 
 import score_entry_binance_candle_regime_forward as regime
 import score_entry_binance_candle_regime_vintage as vintage
+from score_entry_binance_candle_paper_audit import score_accuracy as accuracy
 from score_entry_context_calibration import fit_intercept, offsets, weighted_windows
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, score_win_order
 from simulation_review import write_json
@@ -94,15 +95,6 @@ def apply(frame, field, adjustments):
         raise ValueError("A signal contains a context that was not in the calibration plan")
     return frame.assign(raw=frame[field], pooled=expit(odds + adjustments["pooled_intercept"]),
                         by_context=expit(odds + context_shift), estimated_breakeven=hurdle)
-
-
-def accuracy(scored, field):
-    n = len(scored)
-    if not n:
-        return {"n": 0, "mean_probability_pct": None, "actual_win_pct": None, "brier": None}
-    wins = scored.net_pct.gt(0)
-    return {"n": n, "mean_probability_pct": float(100 * scored[field].mean()), "actual_win_pct": float(100 * wins.mean()),
-            "brier": float((scored[field] - wins).pow(2).mean())}
 
 
 def position_evidence(rows):
