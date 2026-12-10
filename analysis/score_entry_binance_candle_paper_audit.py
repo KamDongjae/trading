@@ -32,7 +32,7 @@ def score_accuracy(scored, field, outcome="net_pct"):
             "actual_win_pct": float(100 * wins.mean()), "brier": float((scored[field] - wins).pow(2).mean())}
 
 
-def integrity(book, meta, observed, prefill, entry, hold, *, revisions=None):
+def integrity(book, meta, observed, prefill, entry, hold, *, revisions=None, origin_count=2):
     """Independently reproduce each paper admission and check its settlement arithmetic."""
     times = book[list(TIMES)].apply(pd.to_datetime, format="ISO8601", errors="coerce")
     violations, receipts = [], []
@@ -63,7 +63,8 @@ def integrity(book, meta, observed, prefill, entry, hold, *, revisions=None):
                 errors.append("late_or_invalid_seal")
             try:
                 candidates = json.loads(row.candidates)
-                matched = ({x["verdict"] for x in candidates} == set(SIDES) and len(candidates) == 2
+                origins = {x["verdict"] for x in candidates}
+                matched = (origins.issubset(SIDES) and len(origins) == len(candidates) == origin_count
                            and any(x["ticker"] == row.ticker and x["contract"] == row.contract for x in candidates))
             except (TypeError, KeyError, ValueError):
                 matched = False

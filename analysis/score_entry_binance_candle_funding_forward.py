@@ -201,11 +201,11 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
     return "sealed_before_fill" if insert.rowcount else "already_sealed"
 
 
-def audit_report(book, plans, control, observed, active):
+def audit_report(book, plans, control, observed, active, *, origin_count=2):
     metadata_by_revision = {revision: plan["metadata"] for revision, plan in plans.items()}
     first = min(metadata_by_revision.values(), key=lambda meta: meta["registered_at_kst"])
     check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD,
-                            revisions=metadata_by_revision)
+                            revisions=metadata_by_revision, origin_count=origin_count)
     probes = {}
     observation_reasons = {}
     if len(book):
@@ -305,7 +305,9 @@ def read_book(db):
 
 
 def refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS,
-                       journal=DB, output=REPORT, plans=None):
+                       journal=DB, output=REPORT, plans=None, origin_count=2):
+    if origin_count not in (1, 2) or (origin_count == 1 and journal == DB):
+        raise ValueError("One-origin observations require their own paper journal")
     if plans is None:
         plans = load_plans(control, directory)
     if not plans:
@@ -323,7 +325,7 @@ def refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, *, direc
             required = {combined.MARKET, *(candidate["contract"] for candidate in json.loads(row["candidates"]))}
             if signal <= pd.Timestamp(active["metadata"]["registered_at_kst"]):
                 status = "before_challenger_registration"
-            elif len(json.loads(row["candidates"])) != 2 or not required.issubset(tapes):
+            elif len(json.loads(row["candidates"])) != origin_count or not required.issubset(tapes):
                 status = "shared_quote_window_unavailable"
             else:
                 status = record(db, active, control, row, tapes, exchange_clock, now)
@@ -331,7 +333,7 @@ def refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, *, direc
         for revision in plans:
             errors.extend(combined.settle(db, revision, fetch, now))
         book = read_book(db)
-        check = audit_report(book, plans, control, now(), active)
+        check = audit_report(book, plans, control, now(), active, origin_count=origin_count)
         valid = audit.verified_rows(book, check["violations"])
         adaptive = None
         weekly = None

@@ -386,7 +386,7 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
             observed_source = None
         try:
             observation.refresh(plan, observed_source, queue_status, fetch, exchange_clock, now, wait,
-                                funding_report=auxiliary, funding_book=funding_book)
+                                funding_report=auxiliary, funding_book=funding_book, single_source=source)
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as failure:
             write_json(observation.REPORT, {"status": "unavailable", "observed_at_kst": now().isoformat(),
                                             "primary_hourly_status": queue_status, "detail": str(failure)})

@@ -43,14 +43,14 @@ def short_trigger_review(verified, plans, control):
                                            for state in funding.audit.REGIMES}}
 
 
-def prepare(control, source, reason, observed):
+def prepare(control, source, reason, observed, *, origin_count=2):
     signal, rows, catalog = source
     meta = control["metadata"]
     fill = signal + combined.ENTRY
     if not pd.Timestamp(meta["registered_at_kst"]) < signal <= observed < fill:
         return None
-    offered = rows.loc[rows.timestamp.eq(signal)].copy()
-    if not set(TWO.SIDES).issubset(offered.verdict):
+    offered = rows.loc[rows.timestamp.eq(signal) & rows.market_regime.isin(TWO.cohort.QUANTILES) & rows.verdict.isin(TWO.SIDES)].copy()
+    if len(set(offered.verdict).intersection(TWO.SIDES)) != origin_count:
         return None
     bundles = [joblib.load(path) for path in (TWO.cohort.forward.BUNDLE, TWO.cohort.forward.EXTENDED_BUNDLE)]
     if [bundle["report"]["revision"] for bundle in bundles] != meta["candle_revisions"]:
@@ -58,13 +58,18 @@ def prepare(control, source, reason, observed):
     offered["signal_strength"] = (offered.breakout + offered.relative4).where(
         offered.setup.eq("close_breakout"), offered.turn - offered.previous_relative)
     origins = TWO.preferred_origins(offered, [bundle["models"] for bundle in bundles], threads=1)
-    if len(origins) != 2 or set(origins.verdict) != set(TWO.SIDES) or origins.market_regime.nunique() != 1:
+    if len(origins) != origin_count or origins.verdict.nunique() != origin_count or origins.market_regime.nunique() != 1:
         return None
+    if origin_count == 1:
+        probability = origins.agreement.iat[0]
+        if pd.isna(probability) or probability < meta["source_thresholds"][f"{origins.market_regime.iat[0]}/{origins.verdict.iat[0]}"]:
+            return None
     contracts = {item["coin"]: contract for contract, item in catalog.items()}
     columns = ["agreement", "signal_strength", "atr_pct", "relative4", "market_strength", "ema_breadth", "volume_ratio",
                *combined.pair.STATES]
     candidates = []
-    for row in origins.set_index("verdict").loc[list(TWO.SIDES)].reset_index().to_dict("records"):
+    selected_sides = [side for side in TWO.SIDES if origins.verdict.eq(side).any()]
+    for row in origins.set_index("verdict").loc[selected_sides].reset_index().to_dict("records"):
         values = {column: float(row[column]) if pd.notna(row[column]) else None for column in columns}
         candidates.append({**values, "verdict": row["verdict"], "ticker": row["ticker"], "contract": contracts[row["ticker"]]})
     return {"id": 0, "revision": meta["revision"], "regime": origins.market_regime.iat[0],
@@ -73,7 +78,32 @@ def prepare(control, source, reason, observed):
             "fill_at": fill.isoformat(), "complete_at": (fill + combined.HOLD).isoformat(), "observation_reason": reason}
 
 
-def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journal=DB, output=REPORT, funding_report=None, funding_book=None):
+def quote_before_fill(row, fetch, now, wait):
+    tapes, errors = {}, []
+    signal, ready, fill = (pd.Timestamp(row[field]) for field in ("signal_at", "ready_at", "fill_at"))
+    delay = (ready - now()).total_seconds()
+    if delay > 0:
+        wait(delay + .25)
+    contracts = sorted({combined.MARKET, *(item["contract"] for item in json.loads(row["candidates"]))})
+    for attempt in range(2):
+        observed = now()
+        if observed >= fill:
+            break
+        try:
+            with ThreadPoolExecutor(max_workers=len(contracts)) as pool:
+                quotes = pool.map(lambda name: fetch(name, signal, 4, observed, ranges=True), contracts)
+                tapes = dict(zip(contracts, quotes, strict=True))
+            break
+        except (ValueError, RuntimeError, requests.RequestException) as error:
+            errors.append({"signal_at_kst": row["signal_at"], "detail": str(error)})
+            if attempt or now() + pd.Timedelta(seconds=2) >= fill:
+                break
+            wait(2)
+    return tapes, errors
+
+
+def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journal=DB, output=REPORT, funding_report=None, funding_book=None,
+            single_source=None):
     row, tapes, errors = None, {}, []
     status = "no_rejected_shared_candidate"
     if source is not None and reason in REASONS and funding.plan_store.month_path(source[0], funding.plan_store.PLANS).is_file():
@@ -81,25 +111,7 @@ def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journa
         if row is None:
             status = "no_eligible_same_hour_pair"
         else:
-            signal, ready, fill = (pd.Timestamp(row[field]) for field in ("signal_at", "ready_at", "fill_at"))
-            delay = (ready - now()).total_seconds()
-            if delay > 0:
-                wait(delay + .25)
-            contracts = sorted({combined.MARKET, *(item["contract"] for item in json.loads(row["candidates"]))})
-            for attempt in range(2):
-                observed = now()
-                if observed >= fill:
-                    break
-                try:
-                    with ThreadPoolExecutor(max_workers=len(contracts)) as pool:
-                        quotes = pool.map(lambda name: fetch(name, signal, 4, observed, ranges=True), contracts)
-                        tapes = dict(zip(contracts, quotes, strict=True))
-                    break
-                except (ValueError, RuntimeError, requests.RequestException) as error:
-                    errors.append({"signal_at_kst": row["signal_at"], "detail": str(error)})
-                    if attempt or now() + pd.Timedelta(seconds=2) >= fill:
-                        break
-                    wait(2)
+            tapes, errors = quote_before_fill(row, fetch, now, wait)
     result, observed_book = funding.refresh_with_audit(control, row, tapes, fetch, exchange_clock, now, journal=journal, output=None)
     proof = result.get("paper_audit", {})
     recent = [{key: value for key, value in receipt.items() if key != "admission"}
@@ -116,5 +128,12 @@ def refresh(control, source, reason, fetch, exchange_clock, now, wait, *, journa
             report["weekly_calendar_paper"] = calendar_paper.review(funding_report, funding_book, result, observed_book, now, journal=journal)
         except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
             report["weekly_calendar_paper"] = {"status": "unavailable", "detail": str(failure)}
+    if journal == DB:
+        try:
+            import score_entry_binance_candle_funding_single_forward as solo
+
+            report["single_origin_paper"] = solo.refresh(control, single_source, reason, fetch, exchange_clock, now, wait)
+        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as failure:
+            report["single_origin_paper"] = {"status": "unavailable", "detail": str(failure)}
     write_json(output, report)
     return report
