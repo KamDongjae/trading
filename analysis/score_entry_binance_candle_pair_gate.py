@@ -90,7 +90,7 @@ def fit_action_probabilities(past, move_fields, direction_fields, monotonic_fiel
 
 
 def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_fields=DIRECTION, clock_fields=CLOCK_MOVES,
-                  monotonic_fields=("confirmation_pct", "signed_four"), strength_probes=()):
+                  monotonic_fields=("confirmation_pct", "signed_four"), strength_probes=(), direction_model=None):
     past = ticker.loc[ticker.complete_at.lt(cutoff)]
     earlier_clock = clock.loc[clock.complete_at.lt(cutoff)]
     priced = ticker.loc[ticker.signal_at.ge(cutoff)].copy()
@@ -99,7 +99,13 @@ def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_
     if past.complete_at.max() >= priced.signal_at.min():
         raise ValueError("The four-way score needs outcomes settled before the first test signal")
     with threadpool_limits(limits=4):
-        magnitudes, directional = fit_action_probabilities(past, move_fields, direction_fields, monotonic_fields)
+        if direction_model is None:
+            magnitudes, directional = fit_action_probabilities(past, move_fields, direction_fields, monotonic_fields)
+        else:
+            magnitudes = fit_classifier(past, move_fields, "cost_sized_move", sample_weight=weighted_windows(past))
+            if magnitudes is None or moving.win_native.nunique() != 2:
+                raise ValueError("An alternative direction classifier requires prior outcomes of both classes")
+            directional = direction_model.fit(moving[direction_fields], moving.win_native, sample_weight=weighted_windows(moving))
         availability = fit_classifier(earlier_clock, clock_fields, "any_net_win", sample_weight=weighted_windows(earlier_clock))
         if availability is None:
             raise ValueError("The earlier tape does not have both classes for the clock-availability predictor")
