@@ -154,7 +154,7 @@ def attach(rows, tapes):
     return rows.join(pd.concat(columns), validate="one_to_one")
 
 
-def period(ticker, clock, beginning, cutoff, end, mode):
+def score_period(ticker, clock, beginning, cutoff, end, mode):
     prepared = ticker.loc[ticker.signal_at.ge(beginning) & ticker.signal_at.lt(end)]
     clocks = clock.loc[clock.signal_at.ge(beginning) & clock.signal_at.lt(end)]
     options = dict(strength.MODELS["aligned_strength"])
@@ -165,8 +165,13 @@ def period(ticker, clock, beginning, cutoff, end, mode):
     priced, _, report = pair.fit_and_score(prepared, clocks, cutoff, strength_probes=strength.STRENGTH_PROBES, **options)
     if any(p["native_decreased"] or p["reverse_increased"] for p in report["full_score_strength_probes"].values()):
         raise ValueError("The funding model must preserve directional strength ordering")
-    return guards.add_wick(pair.choose_action(priced, reverse=True)), {**report, "training_funding_covered":
-                                                                      int(prepared.loc[prepared.complete_at.lt(cutoff), list(SIDE_FIELDS)].notna().all(axis=1).sum())}
+    coverage = int(prepared.loc[prepared.complete_at.lt(cutoff), list(SIDE_FIELDS)].notna().all(axis=1).sum())
+    return priced, {**report, "training_funding_covered": coverage}
+
+
+def period(ticker, clock, beginning, cutoff, end, mode):
+    priced, report = score_period(ticker, clock, beginning, cutoff, end, mode)
+    return guards.add_wick(pair.choose_action(priced, reverse=True)), report
 
 
 def compare(ticker, clock, year, preceding):
