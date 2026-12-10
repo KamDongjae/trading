@@ -140,7 +140,7 @@ def independent_candidates(base, primary, training, cached):
     return results
 
 
-def main(proposal_cache, baseline_cache, expanded_cache):
+def load_featured_books(proposal_cache, baseline_cache, expanded_cache):
     selector, registered, (base, _, offers) = audit.load_replay(proposal_cache, baseline_cache, expanded_cache)
     training_hashes, training_books = audit.protection.entry_books(proposal_cache, baseline_cache, expanded_cache)
     if any(training_hashes[key] != registered["references"][key] for key in ("funding_sha256", "spacing_sha256")):
@@ -148,7 +148,12 @@ def main(proposal_cache, baseline_cache, expanded_cache):
     source = training_books["expanded_fixed_55_and_wick"]
     separate = {name: training_books[name] for name in ("expanded_fixed_55_and_wick", "expanded_weekly_regime_evidence")}
     cached = {ticker: history(ticker) for ticker in set(offers.ticker).union(*(set(book.ticker) for book in separate.values()))}
-    training, featured = attach(source, cached), attach(offers, cached)
+    return selector, registered, training_hashes, base, attach(offers, cached), attach(source, cached), separate, cached
+
+
+def main(proposal_cache, baseline_cache, expanded_cache):
+    selector, registered, training_hashes, base, featured, training, separate, cached = load_featured_books(
+        proposal_cache, baseline_cache, expanded_cache)
     adaptive, receipts = walk_forward(featured, training)
     arms = {"no_veto": featured, **{name: featured.loc[~featured[name]] for name in RULES}, "weekly_validated_veto": adaptive}
     results = {}
@@ -170,7 +175,7 @@ def main(proposal_cache, baseline_cache, expanded_cache):
                                         comparison.loc[~comparison.one_hour_price_shock])}
     write_json(OUTPUT, {"references": registered["references"], "selector_sha256": selector, "training_references": training_hashes,
                         "lookback_hours": REFERENCE_HOURS, "minimum_history_hours": MIN_HOURS, "price_percentile": PRICE_PERCENTILE,
-                        "turnover_percentile": TURNOVER_PERCENTILE, "training_trades": len(training), "novel_offers": len(offers),
+                        "turnover_percentile": TURNOVER_PERCENTILE, "training_trades": len(training), "novel_offers": len(featured),
                         "coverage": {field: int(featured[field].notna().sum()) for field in ("adverse_1h_threshold_pct", "adverse_4h_threshold_pct",
                                                                                           "turnover_1h_threshold_usdt", "turnover_4h_threshold_usdt")},
                         "weekly_evidence": receipts, "annual": results, "candidates": details, "largest_loss_exclusion": influence,
