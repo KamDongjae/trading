@@ -12,6 +12,7 @@ import pandas as pd
 import requests
 from scipy.special import expit
 
+from score_entry_binance_marginal_shadow import readback as weekly_cut_readback
 from score_entry_binance_state_pause_shadow import readback as pause_readback
 from score_entry_context import five_regimes, prefill_opportunities
 from score_entry_context_calibration import offsets
@@ -177,12 +178,16 @@ def atr_trial(inputs, measured, observed, journal, window):
         state_pause = pause_readback(journal, ATR_SCOPE, bundle["revision"], committed)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
         state_pause = {"status": "error", "message": str(error)}
+    try:
+        weekly_cut = weekly_cut_readback(journal, ATR_SCOPE, bundle["revision"], committed)
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+        weekly_cut = {"status": "error", "message": str(error)}
     return {"status": "collecting", "published_at_kst": committed.isoformat(), "frozen_at_kst": bundle["frozen_at"].isoformat(),
             "model_revision": bundle["revision"], "threshold": TARGET, "current_poll_scored": len(scored),
             "prospective": current, "prospective_history": history,
             "paired_with_hourly_archive_model": paired_evidence(journal, bundle["revision"], candidate_scope=ATR_SCOPE,
                                                                reference_scope=SCOPE),
-            "state_pause_trial": state_pause,
+            "state_pause_trial": state_pause, "weekly_cut_trial": weekly_cut,
             "protocol": "Score the same already-validated live V3 input as the existing archive model. Add only the 4h and 24h direction-aligned coin return minus market return, divided by closed-hour ATR with a 0.2 percent floor. Use the same fixed probability threshold and prospective settlement table, under a distinct trial name. No additional candle fetch or order placement."}
 
 

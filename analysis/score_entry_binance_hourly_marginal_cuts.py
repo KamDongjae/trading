@@ -20,7 +20,8 @@ from simulation_review import write_json
 OUTPUT = archive.ROOT / "results/score_entry_binance_hourly_marginal_cuts.json"
 CUTS = (.45, .50, TARGET, .60, .65, .70, .75, math.inf)
 CELLS = tuple(product(("LONG", "SHORT"), (state for state in STATES if state != "unknown")))
-LOOKBACKS = {"expanding": None, "recent_6_months": 6}
+RECENT_MONTHS = 6
+LOOKBACKS = {"expanding": None, "recent_6_months": RECENT_MONTHS}
 
 
 def encode_cut(cut):
@@ -71,6 +72,20 @@ def by_cell(rows):
     return rows.groupby(["verdict", "market_regime"], sort=False, observed=True)
 
 
+def weekly_levels(known, paused):
+    defaults = {cell: math.inf if cell in paused else TARGET for cell in CELLS}
+    changes = {}
+    for cell, sample in by_cell(known):
+        if cell not in defaults:
+            continue
+        default = defaults[cell]
+        cut, proof = choose_cut(sample, default)
+        if proof is not None:
+            changes["/".join(cell)] = {"cut": encode_cut(cut), "previous": encode_cut(default), **proof}
+            defaults[cell] = cut
+    return defaults, changes
+
+
 def walk(history, test, start):
     assert history.complete_at.lt(start).all() and test.timestamp.ge(start).all()
     base_cells = evidence(history.loc[history.probability.ge(TARGET)])
@@ -89,14 +104,7 @@ def walk(history, test, start):
         assert known.timestamp.lt(begin).all()
         for name, months in LOOKBACKS.items():
             recent = known if months is None else known.loc[known.timestamp.ge(begin - pd.DateOffset(months=months))]
-            levels, changes = defaults.copy(), {}
-            for cell, sample in by_cell(recent):
-                if cell not in defaults:
-                    continue
-                cut, proof = choose_cut(sample, defaults[cell])
-                if proof is not None:
-                    levels[cell] = cut
-                    changes["/".join(cell)] = {"cut": encode_cut(cut), "previous": encode_cut(defaults[cell]), **proof}
+            levels, changes = weekly_levels(recent, paused)
             cuts = [levels.get((side, state), TARGET) for side, state in zip(offered.verdict, offered.market_regime)]
             selected[name].extend(offered.index[offered.probability.ge(cuts)])
             decisions[name].append({"week_start_kst": begin.isoformat(), "changed_cells": changes,
