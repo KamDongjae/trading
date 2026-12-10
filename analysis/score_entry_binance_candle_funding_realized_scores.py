@@ -25,7 +25,9 @@ SCORES = ("probability", "direction_probability", "expected_price_net_pct")
 LOOKBACK = pd.DateOffset(months=12)
 
 
-def candidates(proposal_cache, expanded_cache):
+def candidates(proposal_cache, expanded_cache, *, long_floor=LONG_DIAGNOSTIC_FLOOR, short_floor=TARGET):
+    if not (0. <= long_floor <= TARGET and 0. <= short_floor <= TARGET):
+        raise ValueError("The research floors must retain every original 55% candidate")
     hashes, original, _, counts = overlap.references(proposal_cache)
     offers = []
     for year, reference in sorted(original.items()):
@@ -38,7 +40,7 @@ def candidates(proposal_cache, expanded_cache):
             raise ValueError("Opposite-direction probabilities must conserve the probability of a move above costs")
         fields = ["signal_at", "block_start", "timestamp", "complete_at", "contract", "ticker", "market_regime", ORIGINAL]
         annual = []
-        for side, floor in (("LONG", LONG_DIAGNOSTIC_FLOOR), ("SHORT", TARGET)):
+        for side, floor in (("LONG", long_floor), ("SHORT", short_floor)):
             native = proposals.verdict.eq(side)
             prob = proposals.p_native.where(native, proposals.p_reverse)
             if not prob.between(0., 1.).all() or not proposals.p_cost_move.gt(0.).all():
