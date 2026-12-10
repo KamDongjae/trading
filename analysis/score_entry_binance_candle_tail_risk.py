@@ -30,22 +30,26 @@ def action_features(rows, reverse):
                        signed_action_two=signed_early, is_short=direction.lt(0).astype(int), action_net=returns)
 
 
-def tail_forecasts(earlier, offered, start):
+def tail_forecasts(earlier, offered, start, *, use_wicks=False):
     if earlier.complete_at.ge(start).any() or offered.signal_at.lt(start).any():
         raise ValueError("Tail-risk models require settled outcomes before the first eligible forecast")
     values = offered.copy()
+    fields = [*FEATURES, "range_to_atr", "adverse_wick_to_atr"] if use_wicks else FEATURES
     with threadpool_limits(limits=4):
         for name, reverse in (("native", False), ("reverse", True)):
             train = action_features(earlier, reverse)
             train = train.loc[train.action_net.le(0)]
             future = action_features(offered, reverse)
+            if use_wicks:
+                train = train.assign(adverse_wick_to_atr=train.short_wick_to_atr.where(train.is_short.eq(1), train.long_wick_to_atr))
+                future = future.assign(adverse_wick_to_atr=future.short_wick_to_atr.where(future.is_short.eq(1), future.long_wick_to_atr))
             weights = weighted_windows(train)
             for size in LOSS_LIMITS:
                 labeled = train.assign(severe=train.action_net.le(-size))
-                model = fit_classifier(labeled, FEATURES, "severe", sample_weight=weights)
+                model = fit_classifier(labeled, fields, "severe", sample_weight=weights)
                 if model is None:
                     raise ValueError(f"Insufficient settled variation for the {name} loss model with threshold {size}%")
-                conditional = model.predict_proba(future[FEATURES])[:, 1]
+                conditional = model.predict_proba(future[fields])[:, 1]
                 values[f"{name}_tail_{size}"] = (1 - values[f"p_{name}"]) * conditional
     # A loss of 8% is a subset of losses of 5%, even if the two estimated models disagree in a sparse region.
     for name in ("native", "reverse"):
