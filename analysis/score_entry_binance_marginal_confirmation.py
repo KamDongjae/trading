@@ -34,12 +34,25 @@ def two_closed_minutes(frames, contract, started):
     days = [frames.get((contract, day)) for day in utc_days]
     if any(frame is None for frame in days):
         return None
-    tape = pd.concat(days).reindex(index)[["open", "close", "volume"]]
-    values = tape.to_numpy(dtype=float)
-    if not (np.isfinite(values).all() and (values > 0).all()):
+    return minute_impulse(pd.concat(days).reindex(index))
+
+
+def minute_impulse(tape):
+    values = tape[["open", "close", "volume"]].to_numpy(dtype=float)
+    if values.shape != (FEATURE_MINUTES, 3) or not (np.isfinite(values).all() and (values > 0).all()):
         return None
     first, second = values
     return (100 * (first[1] / first[0] - 1.), 100 * (second[1] / first[1] - 1.), 100 * (second[1] / first[0] - 1.))
+
+
+def confirmation_features(verdict, atr, ticker, market):
+    sign = 1 if verdict == "LONG" else -1
+    m1, m2, total = (sign * value for value in ticker)
+    relative = total - sign * market[2]
+    worst = min(m1, m2)
+    return {"confirmation_pct": total, "confirmation_in_atr": total / max(atr, .2),
+            "relative_confirmation_pct": relative, "worst_minute_pct": worst, "confirmation_against_pct": -total,
+            "relative_against_pct": -relative, "worst_minute_against_pct": -worst}
 
 
 def observe(rows, quotes, available):
@@ -52,15 +65,8 @@ def observe(rows, quotes, available):
         if ticker is None or market is None:
             missing[row.Index] = "market_minute_unavailable" if market is None else "ticker_minute_unavailable"
             continue
-        sign = 1 if row.verdict == "LONG" else -1
-        m1, m2, total = (sign * value for value in ticker)
-        relative = total - sign * market[2]
-        worst = min(m1, m2)
-        records[row.Index] = (total, total / max(row.atr_pct, .2), relative, worst, -total, -relative, -worst)
-    metrics = pd.DataFrame.from_dict(records, orient="index", columns=["confirmation_pct", "confirmation_in_atr",
-                                     "relative_confirmation_pct", "worst_minute_pct", "confirmation_against_pct",
-                                     "relative_against_pct", "worst_minute_against_pct"])
-    return metrics, missing
+        records[row.Index] = confirmation_features(row.verdict, row.atr_pct, ticker, market)
+    return pd.DataFrame.from_dict(records, orient="index"), missing
 
 
 def train(training):
@@ -160,7 +166,7 @@ def calibration_trials(scored, past, current):
     return result
 
 
-def main():
+def historical_study():
     history, _, _ = execution.read_reference()
     later, receipt = minute.weekly_admissions()
     candidates = pd.concat([history.loc[history.complete_at.lt(CALIBRATION_START)], later])
@@ -173,6 +179,11 @@ def main():
     with threadpool_limits(limits=4):
         reference, updated = train(training)
         scored = score(main_rows.loc[main_rows.signal_at.ge(CALIBRATION_START)], reference, updated)
+    return updated, scored, len(training), receipt, signals, quotes, sources, missing, unavailable
+
+
+def main():
+    _, scored, training_count, receipt, signals, quotes, sources, missing, unavailable = historical_study()
     past = scored.loc[scored.signal_at.lt(HOLDOUT_START) & scored.complete_at.lt(HOLDOUT_START)]
     current = scored.loc[scored.signal_at.ge(HOLDOUT_START)]
     diagnostics = {str(year): rank_audit(group) for year, group in ((2025, past), (2026, current))}
@@ -184,7 +195,7 @@ def main():
     controls = {"2025_original": execution.report_sample(past), "2026_original": execution.report_sample(current),
                 "fixed_adjusted_55_2025": risk.compare_guard(past, past.loc[past.confirmed_win_probability.ge(TARGET)]),
                 "fixed_adjusted_55_2026": risk.compare_guard(current, current.loc[current.confirmed_win_probability.ge(TARGET)])}
-    print("Candidate coverage", len(training), len(past), len(current), "missing minute fills", len(missing),
+    print("Candidate coverage", training_count, len(past), len(current), "missing minute fills", len(missing),
           "missing formation candles", len(unavailable), flush=True)
     sensitivity = risk.repriced(signals, quotes, 15).loc[current.index]
     for field in ("confirmed_win_probability", "negative_confirmed_win_probability"):
@@ -193,7 +204,7 @@ def main():
     write_json(OUTPUT, {"stage": "retrospective_two_closed_minute_confirmation", "score_revision": receipt["score_revision"],
                         "fee_per_side": archive.FEE, "slippage_per_side": archive.SLIP,
                         "confirmation_minutes": FEATURE_MINUTES, "primary_entry_delay_minutes": PRIMARY_DELAY,
-                        "source_coverage": sources, "available_records": {"training_2024": len(training), "2025": len(past), "2026": len(current)},
+                        "source_coverage": sources, "available_records": {"training_2024": training_count, "2025": len(past), "2026": len(current)},
                         "unmatched_price_windows": len(missing), "unavailable_confirmation_windows": unavailable,
                         "score_audit": diagnostics, "benchmarks": controls, "guard_trials": variants,
                         "pre_entry_probability_recalibration": calibrated,
