@@ -184,7 +184,7 @@ def describe_stops(base, novel, policies):
                          "candidate has no complete minute path.")}
 
 
-def main(proposal_cache, baseline_cache, expanded_cache):
+def load_replay(proposal_cache, baseline_cache, expanded_cache):
     snapshot = election.OUTPUT.read_bytes()
     registered = json.loads(snapshot)
     weekly_raw = DIRECT.timing.OUTPUT.read_bytes()
@@ -195,7 +195,11 @@ def main(proposal_cache, baseline_cache, expanded_cache):
     if (registered["references"] != {**hashes, "weekly_sha256": sha256(weekly_raw).hexdigest()}
             or original["source_sha256"] != hashes["funding_sha256"] or legacy["references"] != hashes):
         raise ValueError("The incremental audit requires the same sources as the published selector")
-    base, selected, novel = reconstruct(proposals, reference, original["forecasts"], weekly["results"], legacy, registered)
+    return sha256(snapshot).hexdigest(), registered, reconstruct(proposals, reference, original["forecasts"], weekly["results"], legacy, registered)
+
+
+def main(proposal_cache, baseline_cache, expanded_cache):
+    source, registered, (base, selected, novel) = load_replay(proposal_cache, baseline_cache, expanded_cache)
     vetted, receipts = filter_new(base, novel)
     policies = {"reconstructed_switch": selected, "always_keep_current_incumbent": add_open_clocks(base, novel),
                 "add_original_calendar_only": add_open_clocks(base, novel.loc[novel[ORIGINAL]]),
@@ -212,7 +216,7 @@ def main(proposal_cache, baseline_cache, expanded_cache):
         print(year, {name: (row["result"]["n"], row["result"]["wins"], round(row["net_delta_pct"], 2))
                      for name, row in reports.items()}, flush=True)
     stops = describe_stops(base, novel, policies)
-    write_json(OUTPUT, {"references": registered["references"], "selector_sha256": sha256(snapshot).hexdigest(),
+    write_json(OUTPUT, {"references": registered["references"], "selector_sha256": source,
                         "win_floor": registered["win_floor"], "entry_delay_minutes": registered["entry_delay_minutes"],
                         "hold_minutes": registered["hold_minutes"], "fee_per_side": registered["fee_per_side"],
                         "slippage_per_side": registered["slippage_per_side"], "novel_before_capacity": len(novel),
