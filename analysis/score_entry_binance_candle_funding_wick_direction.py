@@ -38,17 +38,17 @@ def features(rows):
     return rows.assign(asset_move=asset, lower_minus_upper=measure, upper_minus_lower=-measure)
 
 
-def fit_models(history):
-    return {name: direction.fit(history, fields, np.zeros(len(fields) + 1)) for name, fields in MODE_FIELDS.items()}
+def fit_models(history, mode_fields):
+    return {name: direction.fit(history, fields, np.zeros(len(fields) + 1)) for name, fields in mode_fields.items()}
 
 
-def historical_wick_choice(known, begin):
+def historical_interpretations(known, begin, mode_fields):
     earlier = known.loc[known.complete_at.lt(begin)]
     validation = known.loc[known.signal_at.ge(begin)]
     predictions = {}
-    for name, (coefficients, meta) in fit_models(earlier).items():
+    for name, (coefficients, meta) in fit_models(earlier, mode_fields).items():
         if meta["fitted"]:
-            probabilities = direction.apply(validation, MODE_FIELDS[name], coefficients)
+            probabilities = direction.apply(validation, mode_fields[name], coefficients)
             predictions[name] = (probabilities - validation.long_win) ** 2
     errors = pd.DataFrame(predictions, index=validation.index)
     return validation, errors, earlier.complete_at.max()
@@ -64,31 +64,32 @@ def choose_by_regime(validation, errors, state):
     return loss.idxmin(), {**evidence, "validation_brier": loss.to_dict()}
 
 
-def score_months(ledger, future):
+def score_interpretations(ledger, future, *, mode_fields, dynamic_name, evidence_key):
     batches, receipts = [], []
     for month, rows in future.groupby("block_start", sort=True):
         history = ledger.loc[ledger.move & ledger.complete_at.lt(month)
                              & ledger.signal_at.ge(month - components.LOOKBACK)]
         begin = month - VALIDATION
-        validation, errors, fit_through = historical_wick_choice(history, begin)
-        fitted = fit_models(history)
+        validation, errors, fit_through = historical_interpretations(history, begin, mode_fields)
+        fitted = fit_models(history, mode_fields)
         probabilities = {"raw": rows.long_share}
         notes = {}
         for name, (coefficients, evidence) in fitted.items():
-            probabilities[name] = direction.apply(rows, MODE_FIELDS[name], coefficients) if evidence["fitted"] else rows.long_share
-            notes[name] = {**evidence, "parameters": dict(zip(("intercept", *MODE_FIELDS[name]), coefficients.tolist(), strict=True))}
+            fields = mode_fields[name]
+            probabilities[name] = direction.apply(rows, fields, coefficients) if evidence["fitted"] else rows.long_share
+            notes[name] = {**evidence, "parameters": dict(zip(("intercept", *fields), coefficients.tolist(), strict=True))}
         local_scores = pd.Series(index=rows.index, dtype=float)
         choices = {}
         for state, group in rows.groupby("market_regime"):
             chosen, validation_evidence = choose_by_regime(validation, errors, state)
-            fields = MODE_FIELDS[chosen]
+            fields = mode_fields[chosen]
             local = history.loc[history.market_regime.eq(state)]
             coefficients, evidence = direction.fit(local, fields, fitted[chosen][0])
             local_scores.loc[group.index] = (direction.apply(group, fields, coefficients) if evidence["fitted"]
                                             else probabilities[chosen].loc[group.index])
-            choices[state] = {"wick_interpretation": chosen, **validation_evidence, "refit": evidence,
+            choices[state] = {evidence_key: chosen, **validation_evidence, "refit": evidence,
                               "parameters": dict(zip(("intercept", *fields), coefficients.tolist(), strict=True))}
-        probabilities["regime_wick_choice"] = local_scores
+        probabilities[dynamic_name] = local_scores
         if any(not values.between(0, 1).all() for values in probabilities.values()):
             raise ValueError("Every proposed direction must retain a finite conditional probability")
         batches.append(rows.assign(**{f"score_{name}": values for name, values in probabilities.items()}))
@@ -97,6 +98,11 @@ def score_months(ledger, future):
                          "validation_latest_settlement_kst": validation.complete_at.max().isoformat() if len(validation) else None,
                          "regime_choices": choices})
     return pd.concat(batches), receipts
+
+
+def score_months(ledger, future):
+    return score_interpretations(ledger, future, mode_fields=MODE_FIELDS, dynamic_name="regime_wick_choice",
+                                 evidence_key="wick_interpretation")
 
 
 def corrected_long(scored):
