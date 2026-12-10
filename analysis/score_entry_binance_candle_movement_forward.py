@@ -415,6 +415,7 @@ if __name__ == "__main__":
     mode.add_argument("--prepare", action="store_true", help="Build and validate the warm hourly cache only")
     mode.add_argument("--register-scores", action="store_true", help="Freeze the fixed-direction score comparison")
     mode.add_argument("--replay-regimes", action="store_true", help="Replay the monthly market-regime proposal rules on archived quotes")
+    mode.add_argument("--replay-regimes-current-archive", action="store_true", help="Replay updated archived clocks into a separate report")
     args = parser.parse_args()
     if args.freeze:
         freeze()
@@ -423,11 +424,11 @@ if __name__ == "__main__":
     elif args.register_scores:
         plan = score_trial.register(freeze())
         print("Score comparison registered", plan["metadata"]["registered_at_kst"], plan["metadata"]["revision"], flush=True)
-    elif args.replay_regimes:
+    elif args.replay_regimes or args.replay_regimes_current_archive:
         base = freeze()
         plan = score_trial.load(base)
         if plan is None:
             raise ValueError("Register the fixed-direction scores first")
-        regime_trial.historical(base, plan)
+        regime_trial.historical(base, plan, require_registered_book=not args.replay_regimes_current_archive)
     else:
         refresh()

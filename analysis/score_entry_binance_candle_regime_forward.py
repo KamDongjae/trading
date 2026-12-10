@@ -164,12 +164,12 @@ def summarize(db, score_plan, policy_revision):
             "forward_validation_by_regime_and_side": validation_evidence(settled, snapshots)}
 
 
-def historical_scores(base_plan, score_plan):
+def historical_scores(base_plan, score_plan, *, require_registered_book=True):
     direct = loss.direct
     limits = loss.limits
     movements = loss.movement
     offers, _, _, fingerprint = direct.coverage.candidate_book()
-    if fingerprint != base_plan["metadata"]["clock_book_fingerprint"]:
+    if require_registered_book and fingerprint != base_plan["metadata"]["clock_book_fingerprint"]:
         raise ValueError("The adaptive replay must use the registered historical clock book")
     raw, frames, lookup, coverage = direct.minute.load_quote_windows(offers, market_contract=limits.confirmation.MARKET)
     complete, _, _ = movements.assemble(raw, frames, lookup)
@@ -186,8 +186,8 @@ def historical_scores(base_plan, score_plan):
     return scored, fingerprint, coverage
 
 
-def historical(base_plan, score_plan):
-    scored, fingerprint, coverage = historical_scores(base_plan, score_plan)
+def historical(base_plan, score_plan, *, require_registered_book=True):
+    scored, fingerprint, coverage = historical_scores(base_plan, score_plan, require_registered_book=require_registered_book)
     future = scored.loc[scored.signal_at.ge(loss.limits.END)]
     calendar = []
     for month in sorted(future.block_start.unique()):
@@ -198,8 +198,11 @@ def historical(base_plan, score_plan):
     covered, chosen = prospective(future, calendar)
     outcomes = {"monthly_rules": loss.report(chosen), "incumbent_55": loss.report(covered.loc[covered.probability.ge(TARGET)]),
                 "fixed_direction_direct_55": loss.report(covered.loc[covered.direct_probability.ge(TARGET)])}
-    write_json(OUTPUT, {"stage": "historical_replay_of_prospective_monthly_regime_criteria", "score_revision": score_plan["metadata"]["revision"],
+    registered_book = base_plan["metadata"]["clock_book_fingerprint"]
+    output = OUTPUT if fingerprint == registered_book else OUTPUT.with_stem(OUTPUT.stem + "_refreshed")
+    write_json(output, {"stage": "historical_replay_of_prospective_monthly_regime_criteria", "score_revision": score_plan["metadata"]["revision"],
                         "policy_revision": revision(score_plan["metadata"]["revision"]), "clock_book_fingerprint": fingerprint,
+                        "registered_clock_book_fingerprint": registered_book,
                         "quote_coverage": coverage, "calendar": calendar, "results": outcomes,
                         "forward_validation_by_regime_and_side": validation_evidence(chosen, calendar),
                         "protocol": ("Use fixed models trained before July 2025. For each month, determine rules solely from historical "

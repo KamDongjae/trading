@@ -23,7 +23,7 @@ OUTPUT = base.OUTPUT.with_name("score_entry_binance_candle_regime_vintage_2024.j
 def earlier_clocks():
     older = vintage.load_earlier()
     known = older.loc[older.complete_at.lt(START)]
-    historical = cohort.study.load_panel()
+    historical = pd.concat([cohort.study.year_rows(year) for year in (START.year, HOLDOUT.year)], ignore_index=True)
     candidate = historical.loc[historical.timestamp.ge(START) & historical.timestamp.lt(END)]
     panel = pd.concat([known, candidate], ignore_index=True)
     long = panel.loc[panel.verdict.eq("LONG") & panel.market_regime.isin(cohort.QUANTILES)]
