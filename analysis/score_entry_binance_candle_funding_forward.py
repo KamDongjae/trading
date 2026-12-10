@@ -317,7 +317,7 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
             except (KeyError, ValueError, sqlite3.Error) as error:
                 adaptive = {"status": "unavailable", "detail": str(error)}
             try:
-                weekly = weekly_review.review(db, valid, control["metadata"]["revision"], now)
+                weekly = weekly_review.review(db, valid, control["metadata"]["revision"], now, fetch=fetch)
             except (KeyError, OSError, ValueError, sqlite3.Error) as error:
                 weekly = {"status": "unavailable", "detail": str(error)}
     report = {"status": status, "audited_at_kst": now().isoformat(), "active_plan": active["metadata"] if active else None,

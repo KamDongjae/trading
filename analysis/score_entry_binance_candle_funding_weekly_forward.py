@@ -77,7 +77,7 @@ def load_seed(path, base_revision):
     return settings, rows[list(FIELDS)].assign(settled_at=rows.complete_at)
 
 
-def review(db, verified, base_revision, now, *, seed=SEED):
+def review(db, verified, base_revision, now, *, seed=SEED, fetch=None):
     if not seed.is_file():
         return {"status": "historical_seed_not_registered"}
     settings, archive = load_seed(seed, base_revision)
@@ -119,10 +119,18 @@ def review(db, verified, base_revision, now, *, seed=SEED):
     booked = regime.EXECUTION.DISJOINT(pd.concat(chosen) if chosen else live.iloc[:0])
     result = regime.outcomes(booked)
     reference = regime.outcomes(common.loc[common.monthly_admitted.eq(1)])
-    return {"status": "paper_comparison", "revision": revision, "source_plan_revision": settings["source_plan_revision"],
-            "current_week": next((item for item in calendar if item["week_kst"] == week.isoformat()), None),
-            "snapshots": len(calendar), "covered_sealed_clocks": len(common), "weekly": result,
-            "registered_monthly_on_same_clocks": reference}
+    report = {"status": "paper_comparison", "revision": revision, "source_plan_revision": settings["source_plan_revision"],
+              "current_week": next((item for item in calendar if item["week_kst"] == week.isoformat()), None),
+              "snapshots": len(calendar), "covered_sealed_clocks": len(common), "weekly": result,
+              "registered_monthly_on_same_clocks": reference}
+    if fetch is not None:
+        import score_entry_binance_candle_funding_exit_forward as exit_review
+
+        try:
+            report["take_8_paper"] = exit_review.review(db, booked, revision, fetch, now)
+        except (KeyError, OSError, ValueError, sqlite3.Error) as error:
+            report["take_8_paper"] = {"status": "unavailable", "detail": str(error)}
+    return report
 
 
 if __name__ == "__main__":
