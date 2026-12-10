@@ -220,7 +220,32 @@ def refresh_candles(frames, catalog, onboard, memes):
     return end, now, len(refresh), changed
 
 
-def record_pre_settlement(scored, settled, plan, published_at):
+def settle_recorded(journal, frames, revision, observed_at):
+    due = journal.execute("""
+        SELECT signal_at, ticker, setup, verdict FROM paper_score
+        WHERE revision=? AND complete_at<=? AND net_pct IS NULL
+    """, (revision, observed_at.isoformat())).fetchall()
+    verified = []
+    for signal_at, ticker, setup, verdict in due:
+        bars = frames.get(ticker)
+        if bars is None:
+            continue
+        times = pd.date_range(pd.Timestamp(signal_at), periods=4, freq="h")
+        candles = bars.reindex(times)
+        if not candles[["open", "close", "volume"]].gt(0).all().all():
+            continue
+        verified.append((signal_at, ticker, setup, verdict, float(candles.open.iat[0]), float(candles.close.iat[-1])))
+    if verified:
+        prices = pd.DataFrame(verified, columns=["signal_at", "ticker", "setup", "verdict", "entry", "exit"])
+        _, prices["net"] = archive.entry_returns(prices.verdict, prices.entry, prices.exit)
+        journal.executemany("""
+            UPDATE paper_score SET net_pct=?
+            WHERE revision=? AND signal_at=? AND ticker=? AND setup=? AND verdict=? AND net_pct IS NULL
+        """, [(row.net, revision, row.signal_at, row.ticker, row.setup, row.verdict)
+              for row in prices.itertuples(index=False)])
+
+
+def record_pre_settlement(scored, frames, plan, published_at, observed_at):
     revision = plan["revision"]
     current = scored.loc[scored.complete_at.gt(published_at)]
     with closing(sqlite3.connect(publication_db, timeout=30)) as journal, journal:
@@ -239,22 +264,25 @@ def record_pre_settlement(scored, settled, plan, published_at):
         """, [(revision, row.timestamp.isoformat(), row.ticker, row.setup, row.verdict, row.market_regime,
                published_at.isoformat(), row.complete_at.isoformat(), float(row.probability))
               for row in current.itertuples(index=False)])
-        journal.executemany("""
-            UPDATE paper_score SET net_pct=? WHERE revision=? AND signal_at=? AND ticker=? AND setup=? AND verdict=?
-              AND regime=? AND complete_at=? AND net_pct IS NULL
-        """, [(float(row.net_pct), revision, row.timestamp.isoformat(), row.ticker, row.setup, row.verdict,
-               row.market_regime, row.complete_at.isoformat()) for row in settled.itertuples(index=False)])
+        settle_recorded(journal, frames, revision, observed_at)
         recorded = pd.read_sql_query("""
             SELECT signal_at, complete_at, ticker, setup, verdict, regime AS market_regime, probability, net_pct
             FROM paper_score WHERE revision=?
         """, journal, params=(revision,))
+    recorded["timestamp"] = pd.to_datetime(recorded.signal_at, format="ISO8601")
+    recorded["complete_at"] = pd.to_datetime(recorded.complete_at, format="ISO8601")
+    recorded["block_start"] = recorded.timestamp.dt.to_period("M").dt.start_time
     known = recorded.loc[recorded.net_pct.notna()]
     accepted = known.loc[known.probability.ge(plan["threshold"])]
-    return {"published": len(recorded), "settled": len(known), "accepted_55": observed_target(accepted.net_pct),
-            "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct)}
+    missing = recorded.net_pct.isna() & recorded.complete_at.le(observed_at)
+    return {"published": len(recorded), "settled": len(known), "due_missing_quotes": int(missing.sum()),
+            "all_outcomes": observed_target(known.net_pct), "accepted_55": observed_target(accepted.net_pct),
+            "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
+            "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
+            "score_order": score_win_order(known, "probability", (*study.CONTEXT, "block_start"))}
 
 
-def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False):
+def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False, raw_candidates=None):
     plan = saved["report"]
     registered = pd.Timestamp(plan["registered_at_kst"])
     future = {"status": "awaiting_new_candles", "modeled_execution": "next_hour_open_with_fixed_costs",
@@ -263,13 +291,15 @@ def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False):
               "up_long_breakout_55": observed_target(pd.Series(dtype=float))}
     if end + HOUR <= registered:
         return future
-    panel, states = test_panel(frames, onboard, memes, registered.floor("h") - 12 * HOUR, end)
-    raw = candidate_rows(panel, states)
+    if raw_candidates is None:
+        panel, states = test_panel(frames, onboard, memes, registered.floor("h") - 12 * HOUR, end)
+        raw_candidates = candidate_rows(panel, states)
+    raw = raw_candidates
     raw = raw.loc[raw.timestamp.gt(registered) & raw.timestamp.le(now)].reset_index(drop=True)
     scored = study.score(raw, saved["models"])
     settled = scored.loc[scored.complete_at.le(now) & scored.net_pct.notna()]
     accepted = settled.loc[settled.probability.ge(plan["threshold"])]
-    publications = {"pre_settlement": record_pre_settlement(scored, settled, plan, kst_now())} if publish else {}
+    publications = {"pre_settlement": record_pre_settlement(scored, frames, plan, kst_now(), now)} if publish else {}
     return {**future, **publications, "status": "collecting" if len(settled) else "awaiting_settled_signals",
             "scored_signals": len(scored), "scored_settled": len(settled),
             "pending_55": int((scored.probability.ge(plan["threshold"]) & scored.complete_at.gt(now)).sum()),
@@ -277,6 +307,29 @@ def forward_metrics(saved, frames, onboard, memes, end, now, *, publish=False):
             "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
             "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
             "score_order": score_win_order(settled, "probability", (*study.CONTEXT, "block_start"))}
+
+
+def compare_forward(saved, frames, onboard, memes, end, now):
+    original = saved["report"]
+    registered = pd.Timestamp(original["registered_at_kst"])
+    raw = None
+    if end + HOUR > registered:
+        panel, states = test_panel(frames, onboard, memes, registered.floor("h") - 12 * HOUR, end)
+        raw = candidate_rows(panel, states)
+    report = forward_metrics(saved, frames, onboard, memes, end, now, publish=True, raw_candidates=raw)
+    if forward.EXTENDED_BUNDLE.is_file():
+        try:
+            extended = joblib.load(forward.EXTENDED_BUNDLE)
+            plan = extended["report"]
+            same = ("signal_recipe", "threshold", "fee_per_side", "slippage_per_side")
+            if (plan["reference_revision"] != original["revision"] or extended["features"] != saved["features"]
+                    or any(plan[key] != original[key] for key in same) or pd.Timestamp(plan["registered_at_kst"]) < registered):
+                raise ValueError("The extended comparison does not match the frozen input, cost or registration policy")
+            report["extended_training_trial"] = forward_metrics(extended, frames, onboard, memes, end, now,
+                                                                 publish=True, raw_candidates=raw)
+        except (KeyError, ValueError, RuntimeError, sqlite3.Error, OSError) as error:
+            report["extended_training_trial"] = {"status": "unavailable", "failure": str(error)}
+    return report
 
 
 def main():
@@ -299,7 +352,7 @@ def main():
             raise ValueError("The current candle recipe differs from the verified comparison")
         try:
             end, now, tracked, changed = refresh_candles(frames, catalog, onboard, memes)
-            report = forward_metrics(saved, frames, onboard, memes, end, now, publish=True)
+            report = compare_forward(saved, frames, onboard, memes, end, now)
         except (OSError, ValueError, RuntimeError, sqlite3.Error, requests.RequestException) as error:
             prior = json.loads(feed_report.read_text(encoding="utf-8-sig")) if feed_report.is_file() else {}
             previous_ok = prior.get("last_successful_observation_kst", prior.get("observed_at_kst"))

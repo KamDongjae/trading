@@ -54,13 +54,13 @@ def pick_tail(history):
     return {"cut": cut, "past_trades": n, "past_one_position": n_one, "minimum_raw_net_omitting_a_month_pct": minimum_net}
 
 
-def weekly_tails(scores):
+def weekly_tails(scores, lookback_months=LOOKBACK_MONTHS):
     test = scores.loc[scores.timestamp.ge(study.HOLDOUT_START)]
     chosen, pooled, changes = [], [], []
     weeks = test.timestamp.dt.to_period("W-SUN").dt.start_time
     for week, current in test.groupby(weeks, sort=True):
         begin = max(week, study.HOLDOUT_START)
-        earlier = scores.loc[scores.complete_at.lt(begin) & scores.timestamp.ge(begin - pd.DateOffset(months=LOOKBACK_MONTHS))]
+        earlier = scores.loc[scores.complete_at.lt(begin) & scores.timestamp.ge(begin - pd.DateOffset(months=lookback_months))]
         assert earlier.timestamp.lt(begin).all()
         past = dict(tuple(earlier.groupby(study.CONTEXT, observed=True)))
         prior = {key: pick_tail(sample) for key, sample in earlier.groupby(study.CONTEXT[:2], observed=True)}

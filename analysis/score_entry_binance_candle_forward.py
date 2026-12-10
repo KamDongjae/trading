@@ -16,6 +16,7 @@ from simulation_review import write_json
 
 
 BUNDLE = study.archive.CACHE / "binance_candle_score_forward.joblib"
+EXTENDED_BUNDLE = study.archive.CACHE / "binance_candle_score_extended_forward.joblib"
 OUTPUT = study.archive.ROOT / "results/score_entry_binance_candle_forward.json"
 
 
@@ -29,6 +30,19 @@ def signal_recipe():
               study.archive.archive_panel, study.archive.with_outcomes, study.archive.entry_returns)
     specification = repr((study.FEATURES, study.archive.COOLDOWN, [inspect.getsource(stage) for stage in stages]))
     return hashlib.sha256(specification.encode()).hexdigest()
+
+
+def save_once(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    joblib.dump(data, tmp, compress=3)
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        return joblib.load(path)
+    finally:
+        tmp.unlink()
+    return data
 
 
 def freeze():
@@ -54,17 +68,8 @@ def freeze():
             "threshold": TARGET, "training_data_end_exclusive_kst": study.TRAIN_END.isoformat(),
             "fee_per_side": study.archive.FEE, "slippage_per_side": study.archive.SLIP,
             "validation": verification, "training": sources, "signal_recipe": signal_recipe()}
-    saved = {"report": meta, "models": models, "features": tuple(study.FEATURES)}
-    BUNDLE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = BUNDLE.with_name(f"{BUNDLE.name}.{os.getpid()}.tmp")
-    joblib.dump(saved, tmp, compress=3)
-    try:
-        os.link(tmp, BUNDLE)
-    except FileExistsError:
-        return joblib.load(BUNDLE)
-    finally:
-        tmp.unlink()
-    print("Frozen", meta["registered_at_kst"], meta["revision"], flush=True)
+    saved = save_once(BUNDLE, {"report": meta, "models": models, "features": tuple(study.FEATURES)})
+    print("Frozen", saved["report"]["registered_at_kst"], saved["report"]["revision"], flush=True)
     return saved
 
 
