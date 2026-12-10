@@ -96,7 +96,8 @@ def review(journal=JOURNAL, history=None):
             covered = fills['funding'].notna()
             if covered.any():
                 stressed = fills.loc[covered, 'net'] + fills.loc[covered, 'funding'] - .20
-                print(f"  펀딩과 추가 왕복비용 0.20%p 포함 · {covered.sum()}/{len(fills)}건 · 평균 {stressed.mean():+.2f}%")
+                print(f"  펀딩과 추가 왕복비용 0.20%p 포함 · {covered.sum()}/{len(fills)}건 · "
+                      f"평균 {stressed.mean():+.2f}% · 손익 합계 {stressed.sum():+.2f}")
     print('예측 수집 이후 시작하는 첫 시간봉 시가로 진입을 재생했습니다.')
 
 

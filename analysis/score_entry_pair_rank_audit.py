@@ -99,7 +99,10 @@ def paired_selection(rows, adaptive, now, name, context):
     before = original.index.difference(selected.index)
     after = selected.index.difference(original.index)
     assert len(before) == len(after)
+    strata = rows.groupby(list(context)).size()
+    budget = adaptive.groupby(list(context)).size().reindex(strata.index, fill_value=0)
     return {"candidate": policy_report(rows, selected, now), "original": policy_report(rows, original, now),
+            "groups_with_partial_budget": int((budget.gt(0) & budget.lt(strata)).sum()),
             "swaps": len(after), "candidate_only": observed_target(rows.loc[after, "logged_net"]),
             "original_only": observed_target(rows.loc[before, "logged_net"]),
             "candidate_nonoverlapping_4h": observed_target(nonoverlapping_entries(selected.assign(probability=selected[name])).logged_net),
@@ -115,11 +118,15 @@ def evaluate(rows, now):
             continue
         adaptive = eligible.loc[eligible.current_adaptive]
         settled = eligible.rename(columns={"logged_net": "net_pct"})
+        crowded = adaptive.loc[adaptive.duplicated(list(SNAPSHOT), keep=False)]
+        one_slot = (paired_selection(crowded, crowded.drop_duplicates(list(SNAPSHOT)), now, name, SNAPSHOT)
+                    if not crowded.empty else None)
         report[name] = {
             "common_signals": len(eligible),
             "same_block_state_side_order": {m: score_win_order(settled, m, CONTEXT) for m in ("probability", name)},
             "same_snapshot_state_side_order": {m: score_win_order(settled, m, SNAPSHOT) for m in ("probability", name)},
             "exact_snapshot_count": paired_selection(eligible, adaptive, now, name, SNAPSHOT),
+            "one_slot_in_crowded_snapshot": one_slot,
             "block_count_retrospective": paired_selection(eligible, adaptive, now, name, CONTEXT),
         }
     return {"scored_signals": len(rows), "models": report}
@@ -147,14 +154,15 @@ def main():
                if not scored.empty else {})
     write_json(OUTPUT, {
         "stage": "research_only", "observed_at_kst": now.isoformat(), "target_win_rate": TARGET,
-        "protocol": "Fit difference-based logistic ranks to pairs of a higher-than-zero 4h net signal and a nonwinning signal with the same venue, market state, direction and time bucket. Each mixed group has total training weight one. Fit using only outcomes settled before each three-day test block, with the original costs and signals. The blend adds half the rank margin to original log odds. Exact snapshot comparison preserves the original adaptive entry count in each current snapshot, state and direction. A separate hindsight ranking preserves counts within each full three-day block, not an executable admission policy. Both comparisons use the common settled signal set.",
+        "protocol": "Fit difference-based logistic ranks to pairs of a higher-than-zero 4h net signal and a nonwinning signal with the same venue, market state, direction and time bucket. Each mixed group has total training weight one. Fit using only outcomes settled before each three-day test block, with the original costs and signals. The blend adds half the rank margin to original log odds. Exact snapshot comparison preserves the original adaptive entry count in each current snapshot, state and direction. A one-slot diagnostic only uses snapshots with multiple baseline-accepted signals within the same state and side. The full three-day block ranking uses hindsight across separate snapshots. All comparisons use the common settled signal set.",
         "training": history, "exchanges": reports,
     })
     for venue, report in reports.items():
         for name, item in report["models"].items():
-            for scope in ("exact_snapshot_count", "block_count_retrospective"):
+            for scope in ("exact_snapshot_count", "one_slot_in_crowded_snapshot", "block_count_retrospective"):
                 p = item[scope]
-                print(venue, name, scope, p["swaps"], p["candidate"]["all"], p["original"]["all"], flush=True)
+                if p is not None:
+                    print(venue, name, scope, p["swaps"], p["candidate"]["all"], p["original"]["all"], flush=True)
 
 
 if __name__ == "__main__":

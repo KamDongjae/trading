@@ -102,18 +102,21 @@ def magnitude_features(rows):
     return rows.assign(**{name: rows[original].abs() for name, original in ABSOLUTE.items()})
 
 
-def fit_classifier(data, columns, outcome):
+def fit_classifier(data, columns, outcome, *, sample_weight=None):
     label = data[outcome]
     if len(label) < MIN_CALIBRATION or label.nunique() < 2:
         return None
     model = make_pipeline(SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
                           StandardScaler(), LogisticRegression(C=.12, max_iter=300))
+    if sample_weight is not None:
+        weights = sample_weight.loc[data.index]
+        return model.fit(data[list(columns)], label, logisticregression__sample_weight=weights / weights.mean())
     return model.fit(data[list(columns)], label)
 
 
-def fit(data):
-    magnitude = fit_classifier(data, MAGNITUDES, "cost_sized_move")
-    direction = fit_classifier(data.loc[data.cost_sized_move], FIELD_NAMES, "logged_winner")
+def fit(data, *, sample_weight=None):
+    magnitude = fit_classifier(data, MAGNITUDES, "cost_sized_move", sample_weight=sample_weight)
+    direction = fit_classifier(data.loc[data.cost_sized_move], FIELD_NAMES, "logged_winner", sample_weight=sample_weight)
     return (magnitude, direction) if magnitude is not None and direction is not None else None
 
 
