@@ -30,11 +30,11 @@ def robust_cut(history):
     choices = []
     for cut in CUTS:
         kept = history.loc[history.probability.ge(cut)]
-        spaced = disjoint(kept)
         months = kept.block_start.unique()
-        if len(spaced) < MIN_CALIBRATION or len(months) < 2:
+        if len(kept) < MIN_CALIBRATION or len(months) < 2 or not target_hit(kept.net_pct):
             continue
-        if not target_hit(kept.net_pct) or not target_hit(spaced.net_pct):
+        spaced = disjoint(kept)
+        if len(spaced) < MIN_CALIBRATION or not target_hit(spaced.net_pct):
             continue
         omissions = [kept.loc[kept.block_start.ne(month), "net_pct"] for month in months]
         if all(target_hit(net) for net in omissions):

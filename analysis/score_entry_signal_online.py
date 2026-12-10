@@ -210,6 +210,13 @@ def refresh(venue="binance"):
                 report[f"{label}_trials"] = coverage_readback(journal, trial, evidence, committed, revision)
             except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
                 report[f"{label}_trial_error"] = str(error)
+    if venue == "binance":
+        from score_entry_binance_hourly_shadow import refresh as refresh_hourly_trial
+
+        try:
+            report["archive_hourly_trial"] = refresh_hourly_trial(market, measured, now, journal, PUBLICATION_WINDOW)
+        except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+            report["archive_hourly_trial"] = {"status": "error", "message": str(error)}
     write_json(report_path, report)
     print(report["published_at_kst"], report["status"], report["prospective"]["published"],
           report["prospective"]["pre_entry_settled"], flush=True)

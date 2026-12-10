@@ -69,12 +69,12 @@ def market_states(rows):
     return groups.assign(market_regime=labels)
 
 
-def archive_panel(year, *, forecast_path=None):
+def archive_panel(year, *, forecast_path=None, readback=candle_readback):
     forecasts = pd.read_pickle(FORECASTS[year] if forecast_path is None else forecast_path)
     forecasts = forecasts.loc[forecasts.ts.dt.year.eq(year)].copy()
     quotes = []
     for ticker, group in forecasts.groupby("ticker", sort=False):
-        tape = candle_readback(history(year, ticker), pd.DatetimeIndex(group.ts))
+        tape = readback(history(year, ticker), pd.DatetimeIndex(group.ts))
         quotes.append(tape.assign(ticker=ticker).reset_index())
     rows = forecasts.merge(pd.concat(quotes, ignore_index=True), on=["ts", "ticker"], validate="one_to_one")
     rows["price_matches"] = np.isclose(rows.p, rows.quote_close, rtol=2e-6, atol=0)
