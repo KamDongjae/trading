@@ -56,6 +56,22 @@ def recent_funding(contract, signal):
     return pd.Timestamp(stamp, unit="ms") + funding.KST, rate
 
 
+def rank_actions(plan, control, features, weight):
+    with threadpool_limits(limits=1):
+        scored = combined.score_actions(control["models"], features)
+        scores = scored.assign(applied_weight=0.)
+        if weight:
+            magnitude, price_model = control["models"]
+            cost_move = magnitude.predict_proba(features[combined.strength.VOLATILITY_INPUTS])[:, 1]
+            price = price_model.predict_proba(features[combined.pair.DIRECTION])[:, 1]
+            funding_q = plan["funding_model"].predict_proba(features[plan_store.FUNDING_DIRECTION])[:, 1]
+            applied = weight * features[list(funding.SIDE_FIELDS)].notna().all(axis=1)
+            native = cost_move * ((1 - applied) * price + applied * funding_q)
+            scores = scored.assign(p_native=native, p_reverse=cost_move - native, applied_weight=applied)
+    picks = combined.guards.add_wick(combined.pair.apply_direction(scores, scores.p_reverse.gt(scores.p_native)))
+    return picks.sort_values(["probability", "ticker"], ascending=[False, True], kind="stable").iloc[0]
+
+
 def paper_action(plan, control, row, tapes, fetch_funding):
     signal = pd.Timestamp(row["signal_at"])
     features = combined.live_inputs(json.loads(row["candidates"]), tapes).assign(signal_at=signal)
@@ -80,22 +96,11 @@ def paper_action(plan, control, row, tapes, fetch_funding):
         timelines = {name: pd.Series([value[1]], index=pd.DatetimeIndex([value[0]])) if value is not None
                      else pd.Series(dtype=float, index=pd.DatetimeIndex([])) for name, value in observed.items()}
         features = funding.attach(features, timelines)
-    with threadpool_limits(limits=1):
-        scored = combined.score_actions(control["models"], features)
-        scores = scored.assign(applied_weight=0.)
-        if weight:
-            magnitude, price_model = control["models"]
-            cost_move = magnitude.predict_proba(features[combined.strength.VOLATILITY_INPUTS])[:, 1]
-            price = price_model.predict_proba(features[combined.pair.DIRECTION])[:, 1]
-            funding_q = plan["funding_model"].predict_proba(features[plan_store.FUNDING_DIRECTION])[:, 1]
-            applied = weight * features[list(funding.SIDE_FIELDS)].notna().all(axis=1)
-            native = cost_move * ((1 - applied) * price + applied * funding_q)
-            scores = scored.assign(p_native=native, p_reverse=cost_move - native, applied_weight=applied)
-    picks = combined.guards.add_wick(combined.pair.apply_direction(scores, scores.p_reverse.gt(scores.p_native)))
-    chosen = picks.sort_values(["probability", "ticker"], ascending=[False, True], kind="stable").iloc[0]
+    chosen = rank_actions(plan, control, features, weight)
     receipts = {name: {"settled_at_kst": result[0].isoformat(), "rate": result[1]} if result is not None else None
                 for name, result in observed.items()}
-    return chosen, weight, receipts
+    replay = features.drop(columns="signal_at").astype(object)
+    return chosen, weight, {"funding": receipts, "score_inputs": replay.where(replay.notna(), None).to_dict("records")}
 
 
 def monthly_eligible(meta, regime, side, probability, wick):
@@ -144,7 +149,7 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
                              probability, wick, scored.isoformat(), final.isoformat(), *admits[:2]))
         if insert.rowcount:
             db.execute("INSERT INTO funding_decision VALUES (?,?,?,?,?,?)",
-                       (insert.lastrowid, row["id"], admits[2], weight, float(choice.applied_weight), json.dumps(receipts)))
+                       (insert.lastrowid, row["id"], admits[2], weight, float(choice.applied_weight), json.dumps(receipts, allow_nan=False)))
         db.commit()
     except BaseException:
         db.rollback()
@@ -152,7 +157,7 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
     return "sealed_before_fill" if insert.rowcount else "already_sealed"
 
 
-def audit_report(book, plans, observed, active):
+def audit_report(book, plans, control, observed, active):
     first = min(plans.values(), key=lambda plan: plan["metadata"]["registered_at_kst"])["metadata"]
     check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD)
     if len(book):
@@ -168,12 +173,30 @@ def audit_report(book, plans, observed, active):
             if (row.requested_weight != metadata["weights"][row.regime]
                     or row.applied_weight not in (0., row.requested_weight)):
                 check["violations"].append({"signal_id": int(row.id), "reason": "unexpected_funding_weight"})
-            receipts = json.loads(row.funding_receipt)
-            if any(item is not None and not signal - funding.MAX_AGE <= pd.Timestamp(item["settled_at_kst"]) < signal
-                   for item in receipts.values()):
-                check["violations"].append({"signal_id": int(row.id), "reason": "funding_event_not_known_before_signal"})
-            if row.applied_weight and any(receipts.get(contract) is None for contract in (row.contract, funding.MARKET)):
-                check["violations"].append({"signal_id": int(row.id), "reason": "funding_weight_without_observations"})
+            try:
+                receipt = json.loads(row.funding_receipt)
+                receipts = receipt["funding"]
+                if any(item is not None and not signal - funding.MAX_AGE <= pd.Timestamp(item["settled_at_kst"]) < signal
+                       for item in receipts.values()):
+                    check["violations"].append({"signal_id": int(row.id), "reason": "funding_event_not_known_before_signal"})
+                if row.applied_weight and any(receipts.get(contract) is None for contract in (row.contract, funding.MARKET)):
+                    check["violations"].append({"signal_id": int(row.id), "reason": "funding_weight_without_observations"})
+                inputs = pd.DataFrame(receipt["score_inputs"])
+                if row.requested_weight:
+                    columns = [*funding.SIDE_FIELDS, *funding.MOVE_FIELDS]
+                    tapes = {key: pd.Series([item["rate"]], index=pd.DatetimeIndex([item["settled_at_kst"]])) if item is not None
+                             else pd.Series(dtype=float, index=pd.DatetimeIndex([])) for key, item in receipts.items()}
+                    restored = funding.attach(inputs.drop(columns=columns).assign(signal_at=signal), tapes)
+                    if not np.allclose(inputs[columns].to_numpy(dtype=float), restored[columns].to_numpy(dtype=float),
+                                       equal_nan=True, rtol=0, atol=1e-10):
+                        check["violations"].append({"signal_id": int(row.id), "reason": "funding_receipt_does_not_reproduce_inputs"})
+                replay = rank_actions(plans[row.revision], control, inputs, row.requested_weight)
+                if (replay.ticker != row.ticker or replay.contract != row.contract or replay.verdict != row.verdict
+                        or not np.allclose([replay.probability, replay.adverse_wick_to_atr, replay.applied_weight],
+                                           [row.probability, row.adverse_wick_to_atr, row.applied_weight], rtol=0, atol=1e-12)):
+                    check["violations"].append({"signal_id": int(row.id), "reason": "recorded_score_does_not_reproduce"})
+            except (KeyError, TypeError, ValueError):
+                check["violations"].append({"signal_id": int(row.id), "reason": "invalid_score_receipt"})
             if bool(row.monthly_admitted) != bool(passed and not busy):
                 check["violations"].append({"signal_id": int(row.id), "reason": "monthly_admission_mismatch"})
             if passed and not busy:
@@ -218,7 +241,7 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
             errors.extend(combined.settle(db, revision, fetch, now))
         book = pd.read_sql_query("SELECT s.*,d.monthly_admitted,d.requested_weight,d.applied_weight,d.funding_receipt "
                                  "FROM combined_signal s JOIN funding_decision d ON d.signal_id=s.id", db)
-        check = audit_report(book, plans, now(), active)
+        check = audit_report(book, plans, control, now(), active)
     report = {"status": status, "audited_at_kst": now().isoformat(), "active_plan": active["metadata"] if active else None,
               "paper_audit": check, "quote_errors": errors}
     write_json(output, report)
