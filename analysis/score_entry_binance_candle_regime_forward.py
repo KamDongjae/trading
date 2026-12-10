@@ -164,7 +164,7 @@ def summarize(db, score_plan, policy_revision):
             "forward_validation_by_regime_and_side": validation_evidence(settled, snapshots)}
 
 
-def historical(base_plan, score_plan):
+def historical_scores(base_plan, score_plan):
     direct = loss.direct
     limits = loss.limits
     movements = loss.movement
@@ -183,7 +183,12 @@ def historical(base_plan, score_plan):
         scored = pd.concat([loss.score_payoff(score_plan["payoffs"][side], scored.loc[scored.verdict.eq(side)], side) for side in loss.SIDES])
     scored["score_at"] = scored.timestamp - pd.Timedelta(minutes=limits.PREFILL_LEAD_MINUTES)
     scored["settled_at"] = scored.complete_at
-    future = scored.loc[scored.signal_at.ge(limits.END)]
+    return scored, fingerprint, coverage
+
+
+def historical(base_plan, score_plan):
+    scored, fingerprint, coverage = historical_scores(base_plan, score_plan)
+    future = scored.loc[scored.signal_at.ge(loss.limits.END)]
     calendar = []
     for month in sorted(future.block_start.unique()):
         settled = scored.loc[scored.settled_at.lt(month) & scored.signal_at.ge(month - pd.DateOffset(months=LOOKBACK_MONTHS))]
