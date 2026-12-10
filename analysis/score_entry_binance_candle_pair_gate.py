@@ -75,6 +75,20 @@ def available_clock_features(ticker):
     return clock.replace([np.inf, -np.inf], np.nan)
 
 
+def fit_action_probabilities(past, move_fields, direction_fields, monotonic_fields):
+    moving = past.loc[past.cost_sized_move]
+    if moving.win_native.nunique() != 2:
+        raise ValueError("The four-way score needs both winning directions in its settled examples")
+    magnitudes = fit_classifier(past, move_fields, "cost_sized_move", sample_weight=weighted_windows(past))
+    if magnitudes is None:
+        raise ValueError("The earlier tape does not have both classes for the cost-move predictor")
+    directional = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=6, min_samples_leaf=20, learning_rate=.05,
+                                                  l2_regularization=8., early_stopping=False, random_state=0,
+                                                  monotonic_cst={name: 1 for name in monotonic_fields})
+    directional.fit(moving[direction_fields], moving.win_native, sample_weight=weighted_windows(moving))
+    return magnitudes, directional
+
+
 def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_fields=DIRECTION, clock_fields=CLOCK_MOVES,
                   monotonic_fields=("confirmation_pct", "signed_four"), strength_probes=()):
     past = ticker.loc[ticker.complete_at.lt(cutoff)]
@@ -82,17 +96,13 @@ def fit_and_score(ticker, clock, cutoff, *, move_fields=TICKER_MOVES, direction_
     priced = ticker.loc[ticker.signal_at.ge(cutoff)].copy()
     offered = clock.loc[clock.signal_at.ge(cutoff)].copy()
     moving = past.loc[past.cost_sized_move]
-    if moving.win_native.nunique() != 2 or past.complete_at.max() >= priced.signal_at.min():
-        raise ValueError("The four-way score needs settled examples on both outcomes before the first test signal")
+    if past.complete_at.max() >= priced.signal_at.min():
+        raise ValueError("The four-way score needs outcomes settled before the first test signal")
     with threadpool_limits(limits=4):
-        magnitudes = fit_classifier(past, move_fields, "cost_sized_move", sample_weight=weighted_windows(past))
+        magnitudes, directional = fit_action_probabilities(past, move_fields, direction_fields, monotonic_fields)
         availability = fit_classifier(earlier_clock, clock_fields, "any_net_win", sample_weight=weighted_windows(earlier_clock))
-        if magnitudes is None or availability is None:
-            raise ValueError("The earlier tape does not have both classes for the cost predictors")
-        directional = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=6, min_samples_leaf=20, learning_rate=.05,
-                                                       l2_regularization=8., early_stopping=False, random_state=0,
-                                                       monotonic_cst={name: 1 for name in monotonic_fields})
-        directional.fit(moving[direction_fields], moving.win_native, sample_weight=weighted_windows(moving))
+        if availability is None:
+            raise ValueError("The earlier tape does not have both classes for the clock-availability predictor")
         scored_features = priced[direction_fields]
         probabilities = directional.predict_proba(scored_features)[:, 1]
         for column in monotonic_fields:
@@ -163,14 +173,18 @@ def choose_action(scored, *, reverse, rank_by_payoff=False):
         better_reversed = scored.expected_reverse.gt(scored.expected_native)
     else:
         better_reversed = scored.p_reverse.gt(scored.p_native) if reverse else pd.Series(False, index=scored.index)
-    chosen = scored.assign(probability=scored.p_reverse.where(better_reversed, scored.p_native),
-                           expected_net=scored.expected_reverse.where(better_reversed, scored.expected_native),
-                           verdict=scored.verdict.where(~better_reversed, scored.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})),
-                           reversed=better_reversed)
+    chosen = apply_direction(scored, better_reversed)
+    chosen["expected_net"] = scored.expected_reverse.where(better_reversed, scored.expected_native)
     chosen["net_pct"] = chosen.long_return.where(chosen.verdict.eq("LONG"), chosen.short_return)
     field = "expected_net" if rank_by_payoff else "probability"
     ranked = chosen.sort_values([field, "ticker"], ascending=[False, True]).droplevel("origin_key")
     return ranked.loc[~ranked.index.duplicated()].sort_index()
+
+
+def apply_direction(rows, reverse):
+    return rows.assign(probability=rows.p_reverse.where(reverse, rows.p_native),
+                       verdict=rows.verdict.where(~reverse, rows.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})),
+                       reversed=reverse)
 
 
 def gate(rows, minimum_probability, minimum_opportunity):

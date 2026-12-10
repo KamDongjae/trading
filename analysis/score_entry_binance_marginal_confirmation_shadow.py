@@ -144,7 +144,7 @@ def queue(db, candidates, weekly, metadata, now, symbols):
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", items)
 
 
-def fetch_closed(symbol, started, periods, now):
+def fetch_closed(symbol, started, periods, now, *, ranges=False):
     finish = started + pd.Timedelta(minutes=periods)
     if finish > now:
         raise ValueError("A minute window has not yet closed")
@@ -157,7 +157,10 @@ def fetch_closed(symbol, started, periods, now):
     tape = pd.DataFrame(response.json())
     if len(tape) != periods or tape.shape[1] < 7 or not np.array_equal(tape[0], expected) or not np.array_equal(tape[6], expected + 59_999):
         raise ValueError("The completed minute window was incomplete or mistimed")
-    return tape[[1, 4, 5]].astype(float).set_axis(["open", "close", "volume"], axis=1)
+    fields = {1: "open", 4: "close", 5: "volume"}
+    if ranges:
+        fields.update({2: "high", 3: "low"})
+    return tape[list(fields)].astype(float).rename(columns=fields)
 
 
 def month_settings(db, month, plan):

@@ -13,6 +13,7 @@ import pandas as pd
 import requests
 from threadpoolctl import threadpool_limits
 
+import score_entry_binance_candle_combined_forward as combined_trial
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_entry_price_limit as price_limit
 import score_entry_binance_candle_regime_forward as regime_trial
@@ -315,6 +316,7 @@ def refresh():
         history.build()
     DB.parent.mkdir(parents=True, exist_ok=True)
     cached = None
+    combined_source = None
     errors = []
     with closing(sqlite3.connect(DB, timeout=15)) as db:
         db.row_factory = sqlite3.Row
@@ -341,6 +343,7 @@ def refresh():
             cached = (frames, info["warm_cache_parity"])
             info["status"] = "source_incomplete"
             if candidates is not None:
+                combined_source = (signal, candidates, catalog)
                 if kst_now() >= signal + FILL_DELAY:
                     info["status"] = "after_entry_deadline"
                 elif signal <= pd.Timestamp(plan["metadata"]["registered_at_kst"]):
@@ -390,6 +393,11 @@ def refresh():
                     time.sleep(2)
         if score_plan is not None:
             score_status.update(score_trial.poll(db, score_plan, quotes.fetch_closed, exchange_clock))
+        try:
+            combined = combined_trial.refresh(combined_source, quotes.fetch_closed, exchange_clock)
+            combined_status = {key: combined[key] for key in ("status", "booked", "sealed", "settled") if key in combined}
+        except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+            combined_status = {"status": "unavailable", "detail": str(error)}
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
         report = summarize(db, plan, prefill, info, errors, kst_now(), score_plan, score_status)
         if policy_revision is not None:
@@ -398,6 +406,7 @@ def refresh():
             except (KeyError, ValueError, sqlite3.Error) as error:
                 policy_status = {"state": "unavailable", "detail": str(error)}
         report["adaptive_market_regime_paper"] = policy_status
+        report["combined_score_paper"] = combined_status
     write_json(REPORT, report)
     if cached is not None:
         try:
