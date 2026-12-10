@@ -65,23 +65,24 @@ def closed_hour_history(bars, rows):
     return directional
 
 
-def contract_history(actions):
+def contract_history(actions, *, readback=closed_hour_history, fields=HISTORY_FIELDS, ranges=False):
     archive = PLAN.TWO.movement.archive
     extra = []
+    columns = ["close", "volume", *(["high", "low"] if ranges else [])]
     for ticker, group in actions.groupby("ticker", sort=False):
         sources = []
         years = [2023, int(actions.signal_at.dt.year.max())] if group.signal_at.min().year <= 2024 else [int(actions.signal_at.dt.year.max())]
         for year in years:
             try:
-                sources.append(archive.history(year, ticker)[["close", "volume"]])
+                sources.append(archive.history(year, ticker, ranges=ranges)[columns])
             except FileNotFoundError:
                 continue
         if not sources:
-            extra.append(pd.DataFrame(index=group.index, columns=HISTORY_FIELDS, dtype=float))
+            extra.append(pd.DataFrame(index=group.index, columns=fields, dtype=float))
             continue
         bars = pd.concat(sources)
         bars = bars.loc[~bars.index.duplicated(keep="last")].sort_index()
-        extra.append(closed_hour_history(bars, group))
+        extra.append(readback(bars, group))
     return actions.join(pd.concat(extra), validate="one_to_one")
 
 

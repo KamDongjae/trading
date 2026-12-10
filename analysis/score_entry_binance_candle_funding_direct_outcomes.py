@@ -152,14 +152,14 @@ def reliability(rows, mode):
             "three_class_log_loss": float(-(np.log(scored.clip(1e-9)) * labels).sum(axis=1).mean())}
 
 
-def compare(rows, prior, weekly, reference, year):
+def compare(rows, prior, weekly, reference, year, *, modes=MODES):
     original = rows.loc[rows[overlap.ORIGINAL]]
     published = context.reference_parity(original, prior, year)
     existing = prospective_actions(rows, "existing")
     wick = reference["frozen_wick"]
     matches = {side: rank.best(existing.loc[existing.verdict.eq(side)], "probability") for side in ("LONG", "SHORT")}
     reports = {}
-    for mode in MODES:
+    for mode in modes:
         actions = prospective_actions(rows, mode)
         choices = rank.best(actions, "probability")
         fixed = PLAN.ranges.apply(choices, wick)
@@ -206,9 +206,9 @@ def score_archive(proposal_cache, expanded_cache):
     return hashes, reference, scores, evidence
 
 
-def original_weekly(scores, weekly):
+def original_weekly(scores, weekly, *, modes=MODES):
     paired = scores.loc[scores[overlap.ORIGINAL]]
-    forecasts = {name: rank.best(prospective_actions(paired, name), "probability") for name in MODES}
+    forecasts = {name: rank.best(prospective_actions(paired, name), "probability") for name in dict.fromkeys(("existing", *modes))}
     comparisons = {}
     for year, rows in forecasts["existing"].groupby(forecasts["existing"].signal_at.dt.year):
         reference = weekly["results"][str(year)]
@@ -216,8 +216,10 @@ def original_weekly(scores, weekly):
         baseline = components.summarize(prior)
         if baseline["portfolio"] != reference["policies"]["week_monday"]["one_position"]:
             raise ValueError("The original weekly settlement book must reproduce the published rule")
-        modes = {"existing": {"portfolio": baseline, "net_delta_pct": 0.}}
-        for name in MODES[1:]:
+        results = {"existing": {"portfolio": baseline, "net_delta_pct": 0.}}
+        for name in forecasts:
+            if name == "existing":
+                continue
             history = forecasts[name]
             offered = history.loc[history.signal_at.dt.year.eq(year) & history.probability.ge(TARGET)]
             booked = rank.BOOK(rank.weekly_eligible(history, offered))
@@ -226,12 +228,12 @@ def original_weekly(scores, weekly):
             omissions = {month.date().isoformat(): float(booked.loc[booked.block_start.ne(month), "net_pct"].sum()
                                                         - prior.loc[prior.block_start.ne(month), "net_pct"].sum()) for month in months}
             delta = float(booked.net_pct.sum() - prior.net_pct.sum())
-            modes[name] = {"portfolio": portfolio, "net_delta_pct": delta, "omit_each_month_delta_pct": omissions,
-                           "passes_relative_to_published": bool(portfolio["holdout_55_profit_and_omissions"] and delta > 0
-                                                                and omissions and min(omissions.values()) > 0)}
-        comparisons[str(year)] = modes
+            results[name] = {"portfolio": portfolio, "net_delta_pct": delta, "omit_each_month_delta_pct": omissions,
+                             "passes_relative_to_published": bool(portfolio["holdout_55_profit_and_omissions"] and delta > 0
+                                                                  and omissions and min(omissions.values()) > 0)}
+        comparisons[str(year)] = results
         print(year, "original weekly results", {name: (v["portfolio"]["portfolio"]["n"], v["portfolio"]["portfolio"]["wins"],
-                                                        round(v["portfolio"]["portfolio"]["sum_net_pct"], 2)) for name, v in modes.items()}, flush=True)
+                                                        round(v["portfolio"]["portfolio"]["sum_net_pct"], 2)) for name, v in results.items()}, flush=True)
     return comparisons
 
 
