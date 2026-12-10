@@ -33,7 +33,7 @@ def admission_pair(rows, arm):
             "omit_each_month": monthly, "passes_prospective_55_profit_and_month_omissions": qualifies}
 
 
-def evidence(baseline, challenger):
+def evidence(baseline, challenger, *, policy_names=POLICIES):
     # Record link failures explicitly and leave them out of the performance sample.
     challenger = challenger.rename(columns={"monthly_admitted": "monthly_admitted_challenger"})
     repeated = challenger.baseline_signal_id.duplicated(keep=False)
@@ -54,4 +54,4 @@ def evidence(baseline, challenger):
             "paired_sealed_clocks": len(sealed), "paired_settled_clocks": len(settled),
             "different_actions": int((settled.ticker_base.ne(settled.ticker_challenger) |
                                       settled.verdict_base.ne(settled.verdict_challenger)).sum()),
-            "link_errors": errors, "policies": {name: admission_pair(settled, field) for name, field in POLICIES.items()}}
+            "link_errors": errors, "policies": {name: admission_pair(settled, POLICIES[name]) for name in policy_names}}

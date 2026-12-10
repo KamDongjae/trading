@@ -328,14 +328,22 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                     row = db.execute("SELECT * FROM combined_signal WHERE id=?", (row["id"],)).fetchone()
         challenger = None
         auxiliary = None
+        continuity = None
         if path == PLAN and journal == DB:
             try:
+                import score_entry_binance_candle_funding_continuity as funding_continuity
                 import score_entry_binance_candle_funding_forward as funding_forward
 
-                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now, output=None)
+                registered = funding_forward.load_plans(plan)
+                needs_continuity = row is not None and funding_continuity.scheduled(registered, pd.Timestamp(row["signal_at"])) is None
+                if needs_continuity:
+                    continuity = funding_continuity.collect(plan, registered, row, shared_tapes, fetch, exchange_clock, now)
+                auxiliary = funding_forward.refresh(plan, row, shared_tapes, fetch, exchange_clock, now, output=None, plans=registered)
                 proof = auxiliary.get("paper_audit", {})
                 challenger = {"status": auxiliary["status"], "audited_signals": proof.get("audited_signals", 0),
                               "monthly_paper_outcomes": proof.get("monthly_paper_outcomes")}
+                if continuity is None:
+                    continuity = funding_continuity.collect(plan, registered, None, {}, fetch, exchange_clock, now)
             except Exception as failure:
                 challenger = {"status": "unavailable", "detail": str(failure)}
         errors.extend(settle(db, meta["revision"], fetch, now))
@@ -350,6 +358,11 @@ def refresh(source, fetch, exchange_clock, *, now=kst_now, wait=time.sleep, path
                     challenger["prospective_comparison"] = {key: compared[key] for key in ("status", "paired_settled_clocks")}
             except Exception as failure:
                 challenger["prospective_comparison"] = {"status": "unavailable", "detail": str(failure)}
+        if continuity is not None:
+            try:
+                challenger["scoring_continuity"] = funding_continuity.publish(continuity, verified)
+            except (KeyError, OSError, ValueError, sqlite3.Error) as failure:
+                challenger["scoring_continuity"] = {"status": "unavailable", "detail": str(failure)}
         settled = verified.loc[verified.settled_at.notna()].copy()
         settled["net_pct"] = pd.to_numeric(settled.net_pct)
         settled["market_regime"] = settled.regime

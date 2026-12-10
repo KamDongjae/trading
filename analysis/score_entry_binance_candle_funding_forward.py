@@ -182,15 +182,19 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
 
 
 def audit_report(book, plans, control, observed, active):
-    first = min(plans.values(), key=lambda plan: plan["metadata"]["registered_at_kst"])["metadata"]
-    check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD)
+    metadata_by_revision = {revision: plan["metadata"] for revision, plan in plans.items()}
+    first = min(metadata_by_revision.values(), key=lambda meta: meta["registered_at_kst"])
+    check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD,
+                            revisions=metadata_by_revision)
     probes = {}
     observation_reasons = {}
     if len(book):
         monthly_positions = []
         receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
         for row in book.sort_values(["sealed_at", "id"]).itertuples():
-            metadata = plans[row.revision]["metadata"]
+            if row.revision not in metadata_by_revision:
+                continue
+            metadata = metadata_by_revision[row.revision]
             signal = pd.Timestamp(row.signal_at)
             passed = monthly_eligible(metadata, row.regime, row.verdict, row.probability, row.adverse_wick_to_atr)
             busy = any(start < row.complete_at and end > row.fill_at for start, end in monthly_positions)
@@ -262,14 +266,18 @@ def audit_report(book, plans, control, observed, active):
     return check
 
 
-def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS, journal=DB, output=REPORT):
-    files = sorted(directory.glob("????-??.zip"))
-    if not files:
+def load_plans(control, directory=plan_store.PLANS, *, role=None):
+    loaded = [plan_store.load(path, control) for path in sorted(directory.glob("????-??.zip"))]
+    if any(plan["metadata"].get("role") != role for plan in loaded):
+        raise ValueError("A paper scoring archive was found in the wrong directory")
+    return {plan["metadata"]["revision"]: plan for plan in loaded}
+
+
+def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_store.PLANS, journal=DB, output=REPORT, plans=None):
+    if plans is None:
+        plans = load_plans(control, directory)
+    if not plans:
         return {"status": "not_registered"}
-    plans = {}
-    for path in files:
-        plan = plan_store.load(path, control)
-        plans[plan["metadata"]["revision"]] = plan
     current_month = now().to_period("M").start_time.isoformat()
     active = next((plan for plan in plans.values() if plan["metadata"]["month_kst"] == current_month), None)
     status = "no_shared_candidate" if active is not None else "current_month_not_registered"
@@ -312,13 +320,13 @@ def refresh(control, row, tapes, fetch, exchange_clock, now, *, directory=plan_s
     return report
 
 
-def publish_comparison(report, baseline, *, journal=DB, output=REPORT):
+def publish_comparison(report, baseline, *, journal=DB, output=REPORT, policy_names=comparison.POLICIES):
     if "paper_audit" not in report:
         return None
     with closing(sqlite3.connect(f"{journal.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
         rows = pd.read_sql_query("SELECT s.*,d.baseline_signal_id,d.monthly_admitted FROM combined_signal s "
                                  "JOIN funding_decision d ON d.signal_id=s.id", db)
     valid = audit.verified_rows(rows, report["paper_audit"]["violations"])
-    compared = comparison.evidence(baseline, valid)
+    compared = comparison.evidence(baseline, valid, policy_names=policy_names)
     write_json(output, {**report, "prospective_comparison": compared})
     return compared

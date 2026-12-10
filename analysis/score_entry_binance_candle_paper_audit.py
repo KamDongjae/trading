@@ -24,19 +24,24 @@ def finite_number(value):
     return number if isfinite(number) else None
 
 
-def integrity(book, meta, observed, prefill, entry, hold):
+def integrity(book, meta, observed, prefill, entry, hold, *, revisions=None):
     """Independently reproduce each paper admission and check its settlement arithmetic."""
     times = book[list(TIMES)].apply(pd.to_datetime, format="ISO8601", errors="coerce")
-    registered = pd.Timestamp(meta["registered_at_kst"])
-    cap = meta["wick_rule"]["maximum"]
     violations, receipts = [], []
-    if meta["fee_per_side"] != FEE or meta["slippage_per_side"] != SLIP or meta["wick_rule"]["win_floor"] != TARGET:
+    registered_plans = revisions or {None: meta}
+    if any(item["fee_per_side"] != FEE or item["slippage_per_side"] != SLIP or item["wick_rule"]["win_floor"] != TARGET
+           for item in registered_plans.values()):
         violations.append({"signal_id": None, "reason": "registered_costs_or_floor_mismatch"})
     scheduled = {arm: [] for arm in ARMS}
     ordered = book.sort_values(["sealed_at", "signal_at", "id"], na_position="last")
     for row in ordered.itertuples():
         t = times.loc[row.Index]
         errors = []
+        observed_plan = registered_plans.get(row.revision, meta) if revisions is not None else meta
+        registered = pd.Timestamp(observed_plan["registered_at_kst"])
+        cap = observed_plan["wick_rule"]["maximum"]
+        if revisions is not None and row.revision not in revisions:
+            errors.append("unknown_paper_revision")
         if any(pd.notna(getattr(row, name)) and pd.isna(t[name]) for name in TIMES):
             errors.append("malformed_timestamp")
         if not (registered < t.signal_at <= t.booked_at < t.fill_at and t.ready_at == t.signal_at + prefill
