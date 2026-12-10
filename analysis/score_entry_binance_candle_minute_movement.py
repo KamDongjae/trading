@@ -40,17 +40,20 @@ PAYOFF_FLOORS = (-.5, -.25, 0., .25, .5)
 def assemble(candidates, frames, keys):
     prices, no_prices = minute.price_delays(candidates, frames, keys)
     early, no_features = confirmation.observe(candidates, prices[0], frames)
-    rows = coverage.reprice(candidates.loc[early.index].join(early, validate="one_to_one"), prices, coverage.PRIMARY_DELAY)
+    return label_minutes(candidates.loc[early.index].join(early, validate="one_to_one"), prices), no_prices, no_features
+
+
+def label_minutes(candidates, prices):
+    rows = coverage.reprice(candidates, prices, coverage.PRIMARY_DELAY)
     endpoints = pd.DataFrame([prices[coverage.PRIMARY_DELAY][key] for key in rows.index], index=rows.index, columns=["entry", "exit"])
     gross, long_net = archive.entry_returns(rows.verdict, endpoints.entry, endpoints.exit)
     _, short_net = archive.entry_returns(pd.Series("SHORT", index=rows.index), endpoints.entry, endpoints.exit)
     labels = cost.movement_labels(rows.assign(gross_pct=gross, net_pct=long_net, long_net_pct=long_net, short_net_pct=short_net), cost.quote_hurdles())
     if not (labels.cost_sized_move == (long_net.gt(0) | short_net.gt(0))).all() or (long_net.gt(0) & short_net.gt(0)).any():
         raise ValueError("The independently applied long and short costs disagree with the movement label")
-    labeled = labels.assign(first_two_minute_abs_pct=labels.confirmation_pct.abs(),
-                            btc_two_minute_abs_pct=(labels.confirmation_pct - labels.relative_confirmation_pct).abs(),
-                            long_wins=long_net.gt(0))
-    return labeled, no_prices, no_features
+    return labels.assign(first_two_minute_abs_pct=labels.confirmation_pct.abs(),
+                         btc_two_minute_abs_pct=(labels.confirmation_pct - labels.relative_confirmation_pct).abs(),
+                         long_wins=long_net.gt(0))
 
 
 def forecast(training, validation):
