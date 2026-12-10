@@ -42,26 +42,43 @@ def registered_at(journal, revision, observed):
 
 def compare(official, extra, snapshots, start, observed):
     """Book both paper portfolios from a flat position at trial registration."""
-    official = regime.normalize_book(official, observed).assign(cohort="original")
+    official = regime.normalize_book(official, observed).assign(cohort="original", observation_reason=None)
     extra = regime.normalize_book(extra, observed).assign(cohort="observed")
     reasons = extra.funding_receipt.map(lambda value: json.loads(value).get("observation_reason"))
-    extra = extra.loc[reasons.isin(INCLUDED)]
+    extra = extra.assign(observation_reason=reasons).loc[reasons.isin(INCLUDED)]
     after_start = pd.concat([official, extra]).loc[lambda rows: rows.signal_at.gt(start) & rows.sealed_at.gt(start)]
     if after_start.duplicated(["cohort", "signal_at"]).any():
         raise ValueError("The comparison requires one verified proposal per hourly source and clock")
     offers = after_start.drop_duplicates("signal_at", keep="first").set_index("signal_at", drop=False).sort_index()
     clock_week = offers.signal_at.dt.to_period(WEEK).dt.start_time
-    covered, admitted = [], []
+    covered, admitted, above_floor = [], [], []
     for week, frozen, decisions in snapshots:
         assigned = offers.loc[clock_week.eq(week) & offers.signal_at.gt(frozen) & offers.sealed_at.gt(frozen)]
         covered.append(assigned)
-        admitted.append(regime.eligible(assigned, decisions))
+        week_admitted = regime.eligible(assigned, decisions)
+        admitted.append(week_admitted)
+        for row in assigned.loc[assigned.probability.ge(TARGET)].itertuples():
+            decision = decisions.get(f"{row.market_regime}/{row.verdict}", {})
+            rule = decision.get("rule")
+            wick = rule["wick_rule"] if rule is not None else None
+            passed = row.Index in week_admitted.index
+            above_floor.append({"signal_at_kst": row.signal_at.isoformat(), "cohort": row.cohort, "ticker": row.ticker,
+                                "observation_reason": row.observation_reason,
+                                "regime": row.market_regime, "direction": row.verdict, "probability": float(row.probability),
+                                "weekly_evidence_source": decision.get("source"), "adverse_wick_to_atr": float(row.adverse_wick_to_atr),
+                                "weekly_wick_range": [wick["minimum"], wick["maximum"]] if wick else None,
+                                "weekly_decision": "eligible" if passed else "no_weekly_rule" if rule is None else "outside_weekly_wick"})
     visible = pd.concat(covered) if covered else offers.iloc[:0]
     candidates = pd.concat(admitted) if admitted else offers.iloc[:0]
     earlier = regime.EXECUTION.DISJOINT(candidates.loc[candidates.cohort.eq("original")])
     wider = regime.EXECUTION.DISJOINT(candidates)
     active = wider.loc[wider.cohort.eq("observed")]
     displaced = earlier.loc[~earlier.index.isin(wider.index)]
+    recent = sorted(above_floor, key=lambda row: row["signal_at_kst"], reverse=True)[:funding.audit.RECENT]
+    for row in recent:
+        clock = pd.Timestamp(row["signal_at_kst"])
+        row["booked_in_original"] = clock in earlier.index
+        row["booked_in_expanded"] = clock in wider.index
     funnel = {}
     for name, bought in (("original", earlier), ("observed", active)):
         scanned = visible.loc[visible.cohort.eq(name)]
@@ -85,6 +102,7 @@ def compare(official, extra, snapshots, start, observed):
     by_context = {f"{state}/{side}": regime.outcomes(wider.loc[wider.market_regime.eq(state) & wider.verdict.eq(side)])
                   for state in funding.audit.REGIMES for side in funding.audit.SIDES}
     return {"funnel": funnel, "duplicate_clock_observations_ignored": len(after_start) - len(offers),
+            "recent_55_candidates": recent,
             "original_weekly": regime.outcomes(earlier), "expanded_weekly": expanded_stats,
             "added_observation_positions": regime.outcomes(active), "displaced_original_positions": regime.outcomes(displaced),
             "expanded_by_regime_and_direction": by_context,

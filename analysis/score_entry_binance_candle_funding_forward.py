@@ -80,8 +80,16 @@ def rank_actions(plan, control, features, weight):
     return picks.sort_values(["probability", "ticker"], ascending=[False, True], kind="stable").iloc[0]
 
 
+def direction_margin(scores):
+    long_origin = scores.verdict.eq("LONG")
+    long = scores.p_native.where(long_origin, scores.p_reverse)
+    short = scores.p_reverse.where(long_origin, scores.p_native)
+    return float(long.max() - short.max())
+
+
 def probe_strength(plan, control, inputs, weight):
     reference = score_actions(plan, control, inputs, weight)
+    base_margin = direction_margin(reference)
     results = {}
     for field, increment in combined.strength.STRENGTH_PROBES:
         raised = inputs[field] + increment
@@ -89,9 +97,20 @@ def probe_strength(plan, control, inputs, weight):
             raised = raised.clip(upper=1.)
         changed = raised.gt(inputs[field])
         scores = score_actions(plan, control, inputs.assign(**{field: raised}), weight)
-        results[field] = {"tested_candidates": int(changed.sum()),
-                          "native_decreased": int(scores.p_native.loc[changed].lt(reference.p_native.loc[changed] - 1e-12).sum()),
-                          "reverse_increased": int(scores.p_reverse.loc[changed].gt(reference.p_reverse.loc[changed] + 1e-12).sum())}
+        checks = {"tested_candidates": int(changed.sum()),
+                  "native_decreased": int(scores.p_native.loc[changed].lt(reference.p_native.loc[changed] - 1e-12).sum()),
+                  "reverse_increased": int(scores.p_reverse.loc[changed].gt(reference.p_reverse.loc[changed] + 1e-12).sum()),
+                  "decision_margin_probes": 0, "direction_margin_moved_against_signal": 0}
+        for side, sign in (("LONG", 1.), ("SHORT", -1.)):
+            bumped = changed & inputs.verdict.eq(side)
+            if not bumped.any():
+                continue
+            # Predictions are row-local. Hold the other origin's scores fixed when probing this direction.
+            tested = reference.assign(p_native=scores.p_native.where(bumped, reference.p_native),
+                                      p_reverse=scores.p_reverse.where(bumped, reference.p_reverse))
+            checks["decision_margin_probes"] += 1
+            checks["direction_margin_moved_against_signal"] += int(sign * (direction_margin(tested) - base_margin) < -1e-12)
+        results[field] = checks
     return results
 
 
@@ -237,6 +256,8 @@ def audit_report(book, plans, control, observed, active):
                 probes[row.id] = strength_check
                 if any(result["native_decreased"] or result["reverse_increased"] for result in strength_check.values()):
                     check["violations"].append({"signal_id": int(row.id), "reason": "score_strength_direction_violation"})
+                if any(result["direction_margin_moved_against_signal"] for result in strength_check.values()):
+                    check["violations"].append({"signal_id": int(row.id), "reason": "decision_margin_strength_violation"})
             except (KeyError, TypeError, ValueError):
                 check["violations"].append({"signal_id": int(row.id), "reason": "invalid_score_receipt"})
             if bool(row.monthly_admitted) != bool(passed and not busy):
@@ -263,7 +284,8 @@ def audit_report(book, plans, control, observed, active):
     check["strength_evidence"] = {
         "tested_signals": len(probes),
         "probes": {field: {name: sum(row[field][name] for row in probes.values())
-                           for name in ("tested_candidates", "native_decreased", "reverse_increased")}
+                           for name in ("tested_candidates", "native_decreased", "reverse_increased", "decision_margin_probes",
+                                        "direction_margin_moved_against_signal")}
                    for field, _ in combined.strength.STRENGTH_PROBES},
     }
     check["active_revision"] = active["metadata"]["revision"] if active is not None else None

@@ -70,11 +70,11 @@ def keep(rows, rule):
     return rows.loc[~unsafe]
 
 
-def fit(known):
+def fit(known, rules=RULES):
     candidates = []
     if len(known) < MIN_CALIBRATION or known.block_start.nunique() < 3:
         return {"eligible_history_slots": len(known), "rule": None}
-    for field, quantiles in RULES.items():
+    for field, quantiles in rules.items():
         observed = known[field].dropna()
         if len(observed) < MIN_CALIBRATION:
             continue
@@ -96,12 +96,12 @@ def fit(known):
     return {"eligible_history_slots": len(known), "rule": rule}
 
 
-def apply_before(history, sample, boundary):
+def apply_before(history, sample, boundary, rules=RULES):
     known = history.loc[history.complete_at.lt(boundary) & history.signal_at.ge(boundary - controls.LOOKBACK)]
-    pooled, picks, decisions = fit(known), [], {}
-    sides = {side: fit(known.loc[known.verdict.eq(side)]) for side in sample.verdict.unique()}
+    pooled, picks, decisions = fit(known, rules), [], {}
+    sides = {side: fit(known.loc[known.verdict.eq(side)], rules) for side in sample.verdict.unique()}
     for (state, side), rows in sample.groupby(["market_regime", "verdict"]):
-        local = fit(known.loc[known.market_regime.eq(state) & known.verdict.eq(side)])
+        local = fit(known.loc[known.market_regime.eq(state) & known.verdict.eq(side)], rules)
         source, rule = PLAN.pooled.choose_evidence(local, sides[side], pooled)
         picks.append(keep(rows, rule) if rule else rows)
         decisions[f"{state}/{side}"] = {"source": source, "rule": rule}
@@ -111,19 +111,19 @@ def apply_before(history, sample, boundary):
                      "source_trades": len(known), "decisions": decisions}
 
 
-def run(book, history):
+def run(book, history, rules=RULES):
     results = {}
     for year in range(2023, 2027):
         rows = book.loc[book.signal_at.dt.year.eq(year)]
-        annual, proof = apply_before(history, rows, pd.Timestamp(year, 1, 1))
-        pieces = [apply_before(history, block, month) for month, block in rows.groupby("block_start", sort=True)]
+        annual, proof = apply_before(history, rows, pd.Timestamp(year, 1, 1), rules)
+        pieces = [apply_before(history, block, month, rules) for month, block in rows.groupby("block_start", sort=True)]
         adaptive = pd.concat([picked for picked, _ in pieces]).sort_index() if pieces else rows.iloc[:0]
         # Diagnostic only: rank within the same month, regime and side and retain the same number of trades.
         quota = rows.groupby(["block_start", "market_regime", "verdict"], sort=False).cumcount()
         sizes = rows.groupby(["block_start", "market_regime", "verdict"], sort=False).probability.transform("size")
         reference = rows.loc[quota.lt((sizes + 1) // 2)]
         fixed = {}
-        for field, quantiles in RULES.items():
+        for field, quantiles in rules.items():
             # Missing observations receive the least restrictive rank and never trigger a veto.
             for prefer_lower in sorted({q > .5 for q in quantiles}):
                 rank = -rows[field] if prefer_lower else rows[field]
