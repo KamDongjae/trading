@@ -51,12 +51,16 @@ def label_minutes(candidates, prices):
     labels = cost.movement_labels(rows.assign(gross_pct=gross, net_pct=long_net, long_net_pct=long_net, short_net_pct=short_net), cost.quote_hurdles())
     if not (labels.cost_sized_move == (long_net.gt(0) | short_net.gt(0))).all() or (long_net.gt(0) & short_net.gt(0)).any():
         raise ValueError("The independently applied long and short costs disagree with the movement label")
-    return labels.assign(first_two_minute_abs_pct=labels.confirmation_pct.abs(),
-                         btc_two_minute_abs_pct=(labels.confirmation_pct - labels.relative_confirmation_pct).abs(),
-                         long_wins=long_net.gt(0))
+    return movement_inputs(labels).assign(long_wins=long_net.gt(0))
 
 
-def forecast(training, validation):
+def movement_inputs(rows):
+    return rows.assign(first_two_minute_abs_pct=rows.confirmation_pct.abs(),
+                       btc_two_minute_abs_pct=(rows.confirmation_pct - rows.relative_confirmation_pct).abs(),
+                       abs_market_strength=rows.market_strength.abs(), abs_relative4=rows.relative4.abs())
+
+
+def fit_models(training):
     weights = weighted_windows(training)
     moving = training.loc[training.cost_sized_move]
     specs = {
@@ -64,25 +68,37 @@ def forecast(training, validation):
         "movement_probability": (training, MOVEMENT_FEATURES, "cost_sized_move"),
         "long_given_movement": (moving, DIRECTION_FEATURES, "long_wins"),
     }
-    forecasts = {}
+    models = {}
     for field, (sample, cols, label) in specs.items():
         fit = fit_classifier(sample, cols, label, sample_weight=weights)
         if fit is None:
             raise ValueError(f"Insufficient earlier labeled examples to learn {field}")
-        forecasts[field] = fit.predict_proba(validation[cols])[:, 1]
+        models[field] = fit
+    return models
+
+
+def score_direction(models, validation):
+    specs = {"atr_movement": MOVEMENT_BASE, "movement_probability": MOVEMENT_FEATURES, "long_given_movement": DIRECTION_FEATURES}
+    forecasts = {field: models[field].predict_proba(validation[cols])[:, 1] for field, cols in specs.items() if field in models}
     result = validation.assign(**forecasts)
     result["long_probability"] = result.movement_probability * result.long_given_movement
     result["short_probability"] = result.movement_probability * (1 - result.long_given_movement)
+    is_long = result.long_probability.ge(result.short_probability)
+    return result.assign(verdict=is_long.map({True: "LONG", False: "SHORT"}), probability=result[["long_probability", "short_probability"]].max(axis=1),
+                         direction_confidence=result.long_given_movement.where(is_long, 1 - result.long_given_movement))
+
+
+def forecast(training, validation):
+    weights = weighted_windows(training)
+    result = score_direction(fit_models(training), validation)
     for side in ("long", "short"):
         observed = training[f"{side}_net_pct"]
         lo, hi = observed.quantile([.01, .99])
         payoff = make_pipeline(SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True), StandardScaler(), Ridge(alpha=30.))
         payoff.fit(training[PAYOFF_FEATURES], observed.clip(lo, hi), ridge__sample_weight=weights / weights.mean())
         result[f"expected_{side}_net_pct"] = payoff.predict(validation[PAYOFF_FEATURES])
-    is_long = result.long_probability.ge(result.short_probability)
-    return result.assign(verdict=is_long.map({True: "LONG", False: "SHORT"}), probability=result[["long_probability", "short_probability"]].max(axis=1),
-                         direction_confidence=result.long_given_movement.where(is_long, 1 - result.long_given_movement),
-                         net_pct=result.long_net_pct.where(is_long, result.short_net_pct),
+    is_long = result.verdict.eq("LONG")
+    return result.assign(net_pct=result.long_net_pct.where(is_long, result.short_net_pct),
                          expected_net_pct=result.expected_long_net_pct.where(is_long, result.expected_short_net_pct))
 
 
