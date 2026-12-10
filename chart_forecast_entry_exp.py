@@ -94,6 +94,12 @@ def _write_pickle(frame, path):
 
 def build(cache):
     path = cache / 'features.pkl'
+    location = cache / 'features.location'
+    if location.is_file():
+        path = Path(location.read_text(encoding='utf-8').strip())
+        if not path.is_absolute() or path.name != 'features.pkl':
+            raise ValueError('features.location must name an absolute features.pkl path')
+        path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         return pd.read_pickle(path)
     print('Building chronological features', flush=True)
