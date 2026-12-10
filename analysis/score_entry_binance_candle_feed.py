@@ -1,0 +1,278 @@
+"""Refresh the frozen candle study from closed public Binance USDT-M bars."""
+import argparse
+import hashlib
+import inspect
+import json
+import os
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+from threadpoolctl import threadpool_limits
+
+import score_entry_binance_candle_forward as forward
+from score_entry_net_policy_audit import kst_now, observed_target, score_win_order
+from simulation_review import write_json
+
+
+study = forward.study
+archive = study.archive
+backtest = archive.v3
+history_source = archive.ROOT / "history_binance"
+candle_delta = archive.CACHE / "binance_candle_forward_delta.joblib"
+parity_report = archive.ROOT / "results/score_entry_binance_candle_feed_parity.json"
+feed_report = archive.ROOT / "results/score_entry_binance_candle_feed.json"
+API = "https://fapi.binance.com"
+HOUR = pd.Timedelta(hours=1)
+QUOTES = ["open", "high", "low", "close", "volume", "value"]
+KEY = ["timestamp", "ticker", "setup", "verdict"]
+
+
+def metadata():
+    catalog = json.loads((history_source / "_symbols.json").read_text(encoding="utf-8-sig"))
+    subtypes = json.loads((history_source / "_subtypes.json").read_text(encoding="utf-8-sig"))
+    onboard = {record["coin"]: pd.to_datetime(int(record["onboard"]), unit="ms") + pd.Timedelta(hours=9)
+               for record in catalog.values() if record.get("onboard")}
+    memes = {ticker for ticker, tags in subtypes.items() if any("meme" in str(tag).lower() for tag in tags)}
+    return catalog, onboard, memes
+
+
+def test_panel(frames, onboard, memes, start, last):
+    full_start = min(frame.index.min() for frame in frames.values()).normalize()
+    history = {ticker: frame.loc[start.normalize() - pd.Timedelta(days=40):last]
+               for ticker, frame in frames.items()}
+    daily = backtest.b4.daily_metrics({ticker: frame for ticker, frame in history.items() if not frame.empty})
+    universe_age = {ticker: onboard.get(ticker, full_start) for ticker in history}
+    universe = backtest.b8.band_universe(daily, universe_age, memes, *backtest.FULL)
+    eligible = {ticker for coins in universe.values() for ticker in coins}
+    blocks = []
+    for ticker in sorted(eligible):
+        frame = frames[ticker].loc[:last]
+        recent = frame.loc[start - pd.Timedelta(hours=169):]
+        if recent.empty:
+            continue
+        observations = backtest.b11.pm.build_features(recent)
+        candidates = observations.loc[(observations.index >= start) & ~observations._stale]
+        present = backtest.b3.membership_mask(candidates.index, np.repeat(ticker, len(candidates)), universe)
+        selected = candidates.loc[present, ["p", "atr_pct", "r168"]].astype("float32").copy()
+        if selected.empty:
+            continue
+        selected["age_d"] = ((selected.index - onboard.get(ticker, frame.index.min())).total_seconds() / 86400).astype("float32")
+        selected["ticker"] = ticker
+        tape = study.add_readback(frame, pd.DatetimeIndex(selected.index, name="ts"))
+        combined = selected.join(tape, validate="one_to_one").rename_axis("ts").reset_index()
+        blocks.append(combined)
+    rows = pd.concat(blocks, ignore_index=True).sort_values(["ticker", "ts"]).reset_index(drop=True)
+    rows["price_matches"] = np.isclose(rows.p, rows.quote_close, rtol=2e-6, atol=0)
+    states = archive.market_states(rows)
+    rows = rows.join(states[["market_regime", "market_r4"]], on="ts")
+    rows["market_regime"] = rows.market_regime.fillna("unknown")
+    rows["ema_breadth"] = rows.ts.map((states.bull - states.bear) / (states.bull + states.bear).replace(0, np.nan))
+    return rows, states
+
+
+def candidate_rows(rows, states):
+    allowed = (rows.age_d.ge(600) & rows.atr_pct.gt(0.) & rows.atr_pct.lt(3.) & rows.r168.lt(50.) & rows.price_matches
+               & rows.market_regime.ne("unknown"))
+    previous = rows.groupby("ticker", sort=False).ts.shift()
+    contiguous = rows.ts.sub(previous).eq(HOUR) & rows.price_matches.groupby(rows.ticker, sort=False).shift(fill_value=False)
+    parts = []
+    for direction in ("LONG", "SHORT"):
+        features = study.indicators(rows, states, direction)
+        for name, condition in study.signal_mask(features).items():
+            ongoing = condition.groupby(rows.ticker, sort=False).shift(fill_value=False)
+            offered = features.loc[condition & ~ongoing & contiguous & allowed].assign(verdict=direction, setup=name)
+            gap = offered.groupby("ticker", sort=False).ts.diff()
+            ready = offered.loc[gap.isna() | gap.ge(archive.COOLDOWN)].copy()
+            ready["timestamp"] = ready.ts + HOUR
+            ready["complete_at"] = ready.timestamp + 4 * HOUR
+            ready["block_start"] = ready.timestamp.dt.to_period("M").dt.start_time
+            _, ready["net_pct"] = archive.entry_returns(ready.verdict, ready.fill_price, ready.exit_price)
+            for state in archive.STATES:
+                if state != "unknown":
+                    ready[f"state_{state}"] = ready.market_regime.eq(state).astype(int)
+            parts.append(ready[[*KEY, "complete_at", "block_start", "net_pct", "market_regime", *study.FEATURES]])
+    return pd.concat(parts, ignore_index=True)
+
+
+def build_recipe():
+    sources = (test_panel, candidate_rows, backtest.b2.load_dir, backtest.b3.membership_mask, backtest.b4.daily_metrics,
+               backtest.b8.band_universe, backtest.b11.pm.build_features)
+    return hashlib.sha256(repr((forward.signal_recipe(), [inspect.getsource(f) for f in sources])).encode()).hexdigest()
+
+
+def verify_parity(frames, onboard, memes, saved):
+    # Determine the overlap from archived symbol coverage, independently of scores or returns.
+    start = pd.Timestamp("2026-12-05")
+    begin = pd.Timestamp("2026-12-07")
+    anchor_end = pd.Timestamp("2026-12-09 16:00")
+    inputs = pd.read_pickle(study.holdout.FORECAST_2026)[["ts", "ticker"]]
+    inputs = inputs.loc[inputs.ts.between(start, anchor_end)]
+    candles, states = test_panel(frames, onboard, memes, start, anchor_end)
+    expected_hours = pd.date_range(start, anchor_end, freq="h")
+    per_hour = inputs.groupby("ts").ticker.nunique().reindex(expected_hours, fill_value=0)
+    reconstructed = candles.groupby("ts").ticker.nunique().reindex(expected_hours, fill_value=0)
+    incomplete = per_hour.loc[per_hour.lt(reconstructed)]
+    end = incomplete.index.min() + HOUR if len(incomplete) else anchor_end - 3 * HOUR
+    if end <= begin:
+        raise ValueError("The archive has no contiguous complete-market interval for the parity check")
+    archive_keys = inputs.loc[inputs.ts + HOUR < end].sort_values(["ts", "ticker"]).reset_index(drop=True)
+    feed_keys = candles.loc[candles.ts + HOUR < end, ["ts", "ticker"]].sort_values(["ts", "ticker"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(feed_keys, archive_keys, check_dtype=False)
+    candidate = candidate_rows(candles, states)
+    actual = candidate.loc[candidate.timestamp.between(begin, end, inclusive="left") & candidate.net_pct.notna()]
+    expected = joblib.load(study.CACHE)["rows"]
+    expected = expected.loc[expected.timestamp.between(begin, end, inclusive="left")]
+    columns = [*KEY, "market_regime", "net_pct", *study.FEATURES]
+    actual = actual[columns].sort_values(KEY).reset_index(drop=True)
+    expected = expected[columns].sort_values(KEY).reset_index(drop=True)
+    if expected.empty:
+        raise ValueError("The original price-only study cache has no observations in the fixed parity interval")
+    pd.testing.assert_frame_equal(actual, expected, check_dtype=False, rtol=1e-8, atol=1e-8)
+    p_actual = study.score(actual, saved["models"]).probability
+    p_expected = study.score(expected, saved["models"]).probability
+    np.testing.assert_allclose(p_actual, p_expected, rtol=1e-9, atol=1e-10)
+    proof = {"status": "matched", "adapter_recipe": build_recipe(), "frozen_revision": saved["report"]["revision"],
+             "verified_at_kst": kst_now().isoformat(), "signal_start_kst": begin.isoformat(),
+             "signal_end_exclusive_kst": end.isoformat(), "matched_input_rows": len(archive_keys),
+             "matched_signals": len(actual), "partial_archive_hours_excluded": len(incomplete),
+             "first_partial_bar_kst": incomplete.index.min().isoformat() if len(incomplete) else None,
+             "first_partial_bar_symbols": int(incomplete.iloc[0]) if len(incomplete) else None}
+    write_json(parity_report, proof)
+    print("Exact archive parity", len(actual), flush=True)
+    return proof
+
+
+def public(session, resource, params=None):
+    response = session.get(API + resource, params=params, timeout=(6, 12))
+    response.raise_for_status()
+    used = int(response.headers.get("X-MBX-USED-WEIGHT-1M", 0))
+    if used >= 1800:
+        raise RuntimeError(f"Binance used request weight {used}; the research feed will resume next run")
+    return response.json()
+
+
+def milliseconds(timestamp):
+    return timestamp.tz_localize("Asia/Seoul").value // 1_000_000
+
+
+def fetch_bars(session, symbol, start, end):
+    parts = []
+    for first in pd.date_range(start, end, freq="72h"):
+        last = min(first + 71 * HOUR, end)
+        raw = public(session, "/fapi/v1/klines", {"symbol": symbol, "interval": "1h", "limit": 72,
+                                                   "startTime": milliseconds(first), "endTime": milliseconds(last + HOUR) - 1})
+        data = pd.DataFrame([(*entry[:6], entry[7]) for entry in raw], columns=["ms", *QUOTES])
+        date = pd.DatetimeIndex(pd.to_datetime(data.pop("ms").astype("int64"), unit="ms") + pd.Timedelta(hours=9))
+        if not date.as_unit("us").equals(pd.date_range(first, last, freq="h").as_unit("us")):
+            raise ValueError(f"Incomplete or unclosed Binance hourly candles for {symbol}")
+        parts.append(data.set_axis(date).astype(float))
+    return pd.concat(parts)
+
+
+def save_delta(frames):
+    candle_delta.parent.mkdir(parents=True, exist_ok=True)
+    temp = candle_delta.with_name(f"{candle_delta.name}.{os.getpid()}.tmp")
+    joblib.dump(frames, temp, compress=3)
+    temp.replace(candle_delta)
+
+
+def refresh_candles(frames, catalog, onboard, memes):
+    delta = joblib.load(candle_delta) if candle_delta.is_file() else {}
+    with requests.Session() as session:
+        current = pd.to_datetime(int(public(session, "/fapi/v1/time")["serverTime"]), unit="ms") + pd.Timedelta(hours=9)
+        now = min(kst_now(), current)
+        end = now.floor("h") - HOUR
+        active = {record["symbol"] for record in public(session, "/fapi/v1/exchangeInfo")["symbols"]
+                  if record.get("quoteAsset") == "USDT" and record.get("contractType") == "PERPETUAL"
+                  and record.get("status") == "TRADING"}
+        refresh = {symbol: record["coin"] for symbol, record in catalog.items() if symbol in active
+                   and record["coin"] in onboard and record["coin"] not in memes
+                   and record["coin"] not in backtest.b3.STABLES and not backtest.b3.is_multiplier(record["coin"])
+                   and onboard[record["coin"]] <= end - pd.Timedelta(days=backtest.b4.AGE_D)}
+        changed = 0
+        try:
+            for symbol, ticker in refresh.items():
+                saved = delta.get(ticker)
+                if ticker not in frames:
+                    if saved is None:
+                        saved = fetch_bars(session, symbol, end - pd.Timedelta(days=40), end)
+                        delta[ticker] = saved
+                        changed += 1
+                    frames[ticker] = saved
+                last = frames[ticker].index.max() if saved is None else max(frames[ticker].index.max(), saved.index.max())
+                if last >= end:
+                    continue
+                new = fetch_bars(session, symbol, last + HOUR, end)
+                delta[ticker] = new if saved is None else pd.concat([saved, new]).sort_index()
+                changed += 1
+        finally:
+            if changed:
+                save_delta(delta)
+    for ticker, supplement in delta.items():
+        if ticker in frames:
+            old = frames[ticker]
+            frames[ticker] = pd.concat([old, supplement.loc[supplement.index > old.index.max()]])
+    return end, now, len(refresh), changed
+
+
+def forward_metrics(saved, frames, onboard, memes, end, now):
+    plan = saved["report"]
+    registered = pd.Timestamp(plan["registered_at_kst"])
+    future = {"status": "awaiting_new_candles", "modeled_execution": "next_hour_open_with_fixed_costs",
+              "observed_at_kst": now.isoformat(), "last_closed_hour_start_kst": end.isoformat(), "frozen": plan,
+              "scored_signals": 0, "scored_settled": 0, "accepted_55": observed_target(pd.Series(dtype=float)),
+              "up_long_breakout_55": observed_target(pd.Series(dtype=float))}
+    if end + HOUR <= registered:
+        return future
+    panel, states = test_panel(frames, onboard, memes, registered.floor("h") - 12 * HOUR, end)
+    raw = candidate_rows(panel, states)
+    raw = raw.loc[raw.timestamp.gt(registered) & raw.timestamp.le(now)].reset_index(drop=True)
+    scored = study.score(raw, saved["models"])
+    settled = scored.loc[scored.complete_at.le(now) & scored.net_pct.notna()]
+    accepted = settled.loc[settled.probability.ge(plan["threshold"])]
+    return {**future, "status": "collecting" if len(settled) else "awaiting_settled_signals",
+            "scored_signals": len(scored), "scored_settled": len(settled),
+            "pending_55": int((scored.probability.ge(plan["threshold"]) & scored.complete_at.gt(now)).sum()),
+            "accepted_55": observed_target(accepted.net_pct),
+            "up_long_breakout_55": observed_target(forward.rising_long_breakouts(accepted).net_pct),
+            "one_position_55": observed_target(study.holdout.disjoint(accepted).net_pct),
+            "score_order": score_win_order(settled, "probability", (*study.CONTEXT, "block_start"))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true", help="Compare the candle adapter with the original historical rows")
+    args = parser.parse_args()
+    saved = forward.freeze()
+    if saved["report"]["signal_recipe"] != forward.signal_recipe():
+        raise ValueError("Frozen candle-score recipe has changed")
+    if (saved["report"]["fee_per_side"], saved["report"]["slippage_per_side"]) != (archive.FEE, archive.SLIP):
+        raise ValueError("Candle feed costs differ from the frozen comparison")
+    with threadpool_limits(limits=4):
+        catalog, onboard, memes = metadata()
+        frames = backtest.b2.load_dir(history_source, "binance_*_1h.csv")
+        if args.verify:
+            verify_parity(frames, onboard, memes, saved)
+            return
+        proof = json.loads(parity_report.read_text(encoding="utf-8-sig"))
+        if proof["adapter_recipe"] != build_recipe() or proof["frozen_revision"] != saved["report"]["revision"]:
+            raise ValueError("The current candle recipe differs from the verified comparison")
+        try:
+            end, now, tracked, changed = refresh_candles(frames, catalog, onboard, memes)
+            report = forward_metrics(saved, frames, onboard, memes, end, now)
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
+            prior = json.loads(feed_report.read_text(encoding="utf-8-sig")) if feed_report.is_file() else {}
+            previous_ok = prior.get("last_successful_observation_kst", prior.get("observed_at_kst"))
+            write_json(feed_report, {**prior, "status": "feed_unavailable", "observed_at_kst": kst_now().isoformat(),
+                                     "last_successful_observation_kst": previous_ok, "failure": str(error),
+                                     "frozen": saved["report"]})
+            raise
+    write_json(feed_report, {**report, "covered_symbols": tracked, "refreshed_symbols": changed,
+                             "parity_report": str(parity_report)})
+    print(report["status"], report["last_closed_hour_start_kst"], report["scored_settled"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

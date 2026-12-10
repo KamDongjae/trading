@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from threadpoolctl import threadpool_limits
 
 from score_bithumb_persistence import attach_outcomes
@@ -47,7 +47,12 @@ def evaluate(market, as_of):
     frame["state"] = five_regimes(market).loc[frame.index]
     frame["margin"] = frame.long_score - frame.short_score
     columns.append("margin")
-    frame[columns] = frame[columns].replace([np.inf, -np.inf], np.nan)
+    relative_columns = columns.copy()
+    for feature in ("margin", "chg_30m_pct", "exp4", "atr_pct"):
+        rank = f"{feature}_within_snapshot"
+        frame[rank] = frame.groupby("timestamp")[feature].rank(pct=True)
+        relative_columns.append(rank)
+    frame[relative_columns] = frame[relative_columns].replace([np.inf, -np.inf], np.nan)
     frame["earliest"] = frame.timestamp + pd.Timedelta(minutes=7)
     frame = pd.merge_asof(
         frame, quotes.rename(columns={"timestamp": "fill_time", "price": "fill_price"}),
@@ -60,6 +65,7 @@ def evaluate(market, as_of):
         outcomes[["timestamp", "ticker", "target", "net_4h"]],
         on=["timestamp", "ticker"], how="left", validate="one_to_one",
     )
+    frame["within_snapshot_outcome"] = frame.groupby("timestamp").net_4h.rank(pct=True)
     eligible = frame.timestamp.ge("2026-11-12") & frame.timestamp.le(as_of - pd.Timedelta(hours=4, minutes=22))
     # Sample fixed 4h slots to limit overlap. A missing fill remains a missed slot.
     slots = frame.loc[eligible, "timestamp"].drop_duplicates()
@@ -67,9 +73,17 @@ def evaluate(market, as_of):
     testing = frame[frame.timestamp.isin(slots)].copy()
     testing["cost_win"] = np.nan
     testing["regime_cost_win"] = np.nan
+    testing["relative_net_rank"] = np.nan
+    testing["rank_and_cost_win"] = np.nan
     for start in sorted(testing.timestamp.dt.floor("7D").unique()):
-        train = frame[frame.target.le(start - pd.Timedelta(minutes=7)) & frame.net_4h.notna()]
+        train = frame[frame.timestamp.le(start - pd.Timedelta(hours=4, minutes=22)) & frame.net_4h.notna()]
         block = testing.timestamp.between(start, start + pd.Timedelta(days=7), inclusive="left")
+        if len(train) >= 500:
+            rank_model = HistGradientBoostingRegressor(max_iter=55, max_leaf_nodes=9, min_samples_leaf=100,
+                                                       l2_regularization=1.0, early_stopping=False)
+            with threadpool_limits(limits=3):
+                rank_model.fit(train[relative_columns], train.within_snapshot_outcome)
+                testing.loc[block, "relative_net_rank"] = rank_model.predict(testing.loc[block, relative_columns])
         for state in [None, *testing.loc[block, "state"].unique()]:
             source = train if state is None else train[train.state.eq(state)]
             active = block if state is None else block & testing.state.eq(state)
@@ -83,8 +97,12 @@ def evaluate(market, as_of):
                 model.fit(source[columns], source.net_4h.gt(0))
                 dst = "cost_win" if state is None else "regime_cost_win"
                 testing.loc[active, dst] = model.predict_proba(testing.loc[active, columns])[:, 1]
+    testing["rank_and_cost_win"] = .5 * (
+        testing.groupby("timestamp").relative_net_rank.rank(pct=True)
+        + testing.groupby("timestamp").regime_cost_win.rank(pct=True)
+    )
     picks = {col: testing.sort_values([col, "ticker"], ascending=[False, True]).drop_duplicates("timestamp")
-             for col in ("long_score", "cost_win", "regime_cost_win")}
+             for col in ("long_score", "cost_win", "regime_cost_win", "relative_net_rank", "rank_and_cost_win")}
     picks["recent_regime_switch"], switches = choose_by_recent_regime(picks["long_score"], picks["regime_cost_win"])
     base = picks["long_score"].set_index("timestamp")
     last = base.index.max() - pd.Timedelta(days=7)
@@ -111,7 +129,7 @@ def scheduled_shadow(cutoff, previous):
         if path.is_file():
             cached = json.loads(path.read_text(encoding="utf-8"))
     lag = pd.Timedelta(hours=5)
-    if cached and cached.get("recent_regime_switch_changes") is not None:
+    if cached and "rank_and_cost_win" in cached.get("policies", {}):
         previous_cutoff = pd.Timestamp(cached["as_of_kst"])
         if (previous_cutoff - lag).floor("4h") == (cutoff - lag).floor("4h"):
             return cached
