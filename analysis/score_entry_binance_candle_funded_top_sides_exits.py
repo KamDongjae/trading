@@ -23,8 +23,8 @@ FIXED = earlier.FIXED
 CONTROLS = ["market_regime", "verdict"]
 
 
-def holdings(selected, previous, old_exit):
-    archive, costs, refs = top.PRIOR.model.JOINT.read_tapes()
+def holdings(selected, previous, old_exit, *, settlements=None):
+    archive, costs, refs = top.PRIOR.model.JOINT.read_tapes() if settlements is None else settlements
     if (selected["status"] != "settled" or STUDY.proof_hash(selected["sealed_arms"]) != selected["seal_sha256"]
             or any(selected[key] != costs[key] or old_exit[key] != costs[key] for key in top.pairs.TIMINGS)
             or earlier.EXITS != old_exit["exit_rules"]

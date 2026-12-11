@@ -24,6 +24,7 @@ import score_entry_binance_candle_funded_calibrated_transfer as study
 import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
 import score_entry_binance_candle_hourly_cache as hourly
+import score_entry_binance_candle_market_pressure as pressure
 from score_entry_context import FEE, SLIP, entry_returns
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 from score_entry_binance_candle_funded_score_order_gate import concordance
@@ -288,6 +289,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     btc_scan = {"status": "outside_publication_window"}
     adaptive_scan = {"status": "outside_publication_window"}
     side_scan = {"status": "outside_publication_window"}
+    pressure_scan = {"status": "outside_publication_window"}
     break_even_scan = {"status": "outside_publication_window"}
     break_even_result = {"status": "not_registered"}
     break_even_evidence = None
@@ -297,7 +299,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         comparison_result = {"status": "unavailable", "detail": str(error)}
     with closing(sqlite3.connect(journal, timeout=15)) as db:
         db.row_factory = sqlite3.Row
-        db.executescript(SCHEMA + funding.SCHEMA)
+        db.executescript(SCHEMA + funding.SCHEMA + pressure.SCHEMA)
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -327,6 +329,12 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                             side_scan = {"status": sides.publish(db, timing, status["direction_candidates"], signal, now, exchange_clock)}
                         except ERRORS as error:
                             side_scan = {"status": "unavailable", "detail": str(error)}
+                    if side_scan["status"] == "sealed_before_fill":
+                        try:
+                            reading = pressure.read_closed(frames, signal)
+                            pressure_scan = {"status": pressure.publish(db, timing, signal, reading, now)}
+                        except ERRORS as error:
+                            pressure_scan = {"status": "unavailable", "detail": str(error)}
                     if btc_plan is not None and status["status"] == "sealed_before_fill":
                         try:
                             btc_scan = btc_payoff.publish(db, btc_plan, choice, signal, now, exchange_clock, read_hours)
@@ -368,8 +376,8 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 comparison_result = liquidity.summarize(comparison, baseline, alternative)
             except ERRORS as error:
                 comparison_result = {"status": "unavailable", "detail": str(error)}
+        side_books = {}
         try:
-            side_books = {}
             for side in sides.SIDES:
                 trial = sides.revision(timing["revision"], side)
                 errors.extend(settle(db, trial, observed, now, cached_quote))
@@ -383,9 +391,14 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                     break_even_result = {"status": "unavailable", "detail": str(error), "scan": break_even_scan}
         except ERRORS as error:
             side_result = {"status": "unavailable", "detail": str(error), "scan": side_scan}
+        try:
+            pressure_result = pressure.summarize(db, timing, side_books, observed, pressure_scan)
+        except ERRORS as error:
+            pressure_result = {"status": "unavailable", "detail": str(error), "scan": pressure_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
-                  "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result}
+                  "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result,
+                  "market_pressure_comparison": pressure_result}
     write_json(output, result)
     return result
 
