@@ -94,7 +94,8 @@ def closed_features(book):
             if (long.gt(0.) & short.gt(0.)).any():
                 raise ValueError("Symmetric trading costs must allow at most one profitable direction")
             sealed = paid.assign(signal_at=paid.index, timestamp=paid.index, complete_at=paid.index + HOLD,
-                                 label=np.select([long.gt(0.), short.gt(0.)], [1, 2], default=0))
+                                 label=np.select([long.gt(0.), short.gt(0.)], [1, 2], default=0),
+                                 proxy_long_net=long, proxy_short_net=short)
             labels = windows.separate_from(sealed, blocked)
         tests = None
         if contract in scopes:
