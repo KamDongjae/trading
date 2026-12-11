@@ -158,11 +158,16 @@ def run(args):
     fields = [*transfer.FIELDS, "cohort", "original_side", "market_state", "probability", "p_long", "p_short", "signed_strength"]
     plan = records(booked, fields)
     identity = sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    scored_clocks = {
+        name: rows.groupby(rows.signal_at.dt.year).signal_at.nunique().to_dict()
+        for name, rows in rated.groupby("cohort")
+    }
     report = {"status": "sealed_before_funding", "observed_at_kst": observed.isoformat(), "references": refs,
               "volatility_report_sha256": sha256(source).hexdigest(), **proof,
               "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP, "hold_minutes": 240, "entry_delay_minutes": 5,
               "model": MODEL, "fixed_score_floor": TARGET, "by_calendar": availability, "sealed_plan_sha256": identity,
-              "scored_clocks": {name: rows.signal_at.dt.year.value_counts().to_dict() for name, rows in rated.groupby("cohort")},
+              "scored_clocks": scored_clocks,
+              "scored_contract_candidates": {name: rows.signal_at.dt.year.value_counts().to_dict() for name, rows in rated.groupby("cohort")},
               "sealed_orders": plan,
               "protocol": ("Keep the same score recipe, disjoint training and calibration windows, and 55% probability cut. "
                            "Use previously unpriced original proposals and separate liquid-universe crash clocks, without "
