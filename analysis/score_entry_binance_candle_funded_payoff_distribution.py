@@ -56,25 +56,30 @@ def payoff_bands(long, short):
     return strength(long) - strength(short)
 
 
-def estimate(training, test):
+def fit_bands(training):
     labels = pd.Series(payoff_bands(training.proxy_long_net, training.proxy_short_net), index=training.index)
     if tuple(sorted(labels.unique())) != OUTCOME_BANDS:
         raise ValueError("The independent hourly payoff fit needs all seven ordered outcome bands")
     model = HistGradientBoostingClassifier(max_iter=65, max_leaf_nodes=15, min_samples_leaf=45,
                                            l2_regularization=3., early_stopping=False, random_state=24)
     model.fit(training[list(dense.FEATURES)].astype(np.float32), labels)
-    probability = model.predict_proba(test[list(dense.FEATURES)].astype(np.float32))
     gain = training[["proxy_long_net", "proxy_short_net"]].clip(-CLIP, CLIP).groupby(labels).mean().reindex(OUTCOME_BANDS)
     tail = training[["proxy_long_net", "proxy_short_net"]].le(-8.).groupby(labels).mean().reindex(OUTCOME_BANDS)
-    expected = probability @ gain.to_numpy()
-    risk = probability @ tail.to_numpy()
+    return (model, gain.to_numpy(), tail.to_numpy()), {
+        "label_counts": {str(k): int(v) for k, v in labels.value_counts().sort_index().items()},
+        "training_band_payout_pct": {str(k): val for k, val in gain.to_dict("index").items()}}
+
+
+def predict_bands(fit, test):
+    model, gain, tail = fit
+    probability = model.predict_proba(test[list(dense.FEATURES)].astype(np.float32))
+    expected = probability @ gain
+    risk = probability @ tail
     if not np.allclose(probability.sum(axis=1), 1., atol=1e-10, rtol=0.):
         raise ValueError("The forecast probabilities must sum to one")
     return test.assign(p_long=probability[:, 4:].sum(axis=1), p_short=probability[:, :3].sum(axis=1),
                        p_neither=probability[:, 3], expected_long=expected[:, 0], expected_short=expected[:, 1],
-                       p_large_long_loss=risk[:, 0], p_large_short_loss=risk[:, 1]), {
-                           "label_counts": {str(k): int(v) for k, v in labels.value_counts().sort_index().items()},
-                           "training_band_payout_pct": {str(k): val for k, val in gain.to_dict("index").items()}}
+                       p_large_long_loss=risk[:, 0], p_large_short_loss=risk[:, 1])
 
 
 def forecasts(train, held):
@@ -84,7 +89,8 @@ def forecasts(train, held):
         for before, until in zip(dense.FOLDS, ends, strict=True):
             policy = train.loc[train.signal_at.ge(before - pd.DateOffset(months=12)) & train.complete_at.lt(before)]
             current = held.loc[held.signal_at.ge(before) & held.signal_at.lt(until)]
-            result, evidence = estimate(policy, current)
+            fit, evidence = fit_bands(policy)
+            result = predict_bands(fit, current)
             fits.append({"through_kst_exclusive": before.isoformat(), "last_training_exit_kst": policy.complete_at.max().isoformat(),
                          "training_rows": len(policy), "training_clocks": policy.signal_at.nunique(),
                          "scored": len(current), **evidence})
