@@ -839,6 +839,32 @@ def btc_direction_replay_snapshot(root, btc):
         return {"status": "unavailable", "detail": type(error).__name__}
 
 
+def liquid_direction_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_top_sides.json"
+    try:
+        report = read_json(path)
+        if any(report[key] != paper[key] for key in (
+                "revision", "score_floor", "hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side")):
+            return {"status": "different_model_or_costs"}
+        if report["status"] != "settled":
+            return {"status": report["status"]}
+        stats = ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")
+        by_regime = {}
+        for state, group in report["results"]["all"]["by_regime"].items():
+            by_regime[state] = {"funded_pairs": group["funded_pairs"], "both_at_55": group["pairs_both_at_55"],
+                                "arms": {side: {**{key: item["at_55"]["verified"][key] for key in stats},
+                                                "passed": item["passes_55_profit_and_omissions"]}
+                                         for side, item in group["results"].items()}}
+        choice = report["chronological_regime_side_choice"]
+        return {"status": "settled", "source": path.relative_to(root).as_posix(), "by_regime": by_regime,
+                "chronological_picks": choice["portfolio"]["verified"]["n"],
+                "chronological_passed": choice["passes_55_profit_and_omissions"]}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -888,7 +914,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                     "decisions_before_fill", "admitted", "latest_by_regime_and_side")})
                 btc_comparison["adaptive"]["by_regime"] = {state: outcome(item) for state, item in adaptive["by_regime"].items()}
         directional = report.get("liquid_direction_comparison", {})
-        side_comparison = {"status": directional.get("status", "not_available")}
+        side_comparison = {"status": directional.get("status", "not_available"),
+                           "historical_replay": liquid_direction_replay_snapshot(root, report)}
         if side_comparison["status"] == "observing":
             side_comparison["scan"] = directional["scan"]["status"]
             side_comparison["by_regime"] = {state: {**{key: item[key] for key in (
