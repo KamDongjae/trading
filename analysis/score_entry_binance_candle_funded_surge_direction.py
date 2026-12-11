@@ -90,7 +90,7 @@ def main(args):
     source = json.loads(source_bytes)
     if (AUDIT.FEE, AUDIT.SLIP) != (source["fee_per_side"], source["slippage_per_side"]):
         raise ValueError("The direction comparison cannot change the reconciled transaction costs")
-    rows, _ = surge.calendar.calendar(gate_builder=surge.surge_gates, require_bull=False)
+    rows, _ = surge.calendar.calendar(gate_builder=surge.surge_gates, require_trend=False)
     earlier = rows.loc[rows.proxy_net.notna() & rows.proxy_short_net.notna()
                        & (rows.complete_at + AUDIT.SETTLEMENT_LAG).lt(surge.FIRST_TEST)]
     movement, move_fit = fit(earlier, direction=False)

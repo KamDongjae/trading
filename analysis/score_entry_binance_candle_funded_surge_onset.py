@@ -19,12 +19,16 @@ FIRST_TEST = pd.Timestamp("2025-01-01")
 YEARS = (2025, 2026)
 
 
-def surge_gates(context):
+def transition_gates(context, state, arms):
     regime = context.market_regime.asfreq("1h")
     prior = regime.shift()
-    surge = regime.eq("surge")
-    return {ARMS[0]: surge & prior.notna() & prior.ne("surge") & prior.ne("unknown"),
-            ARMS[1]: surge & prior.eq("surge")}
+    active = regime.eq(state)
+    return {arms[0]: active & prior.notna() & prior.ne(state) & prior.ne("unknown"),
+            arms[1]: active & prior.eq(state)}
+
+
+def surge_gates(context):
+    return transition_gates(context, "surge", ARMS)
 
 
 def existing_exclusions(ledger, refs, panel):
@@ -40,9 +44,9 @@ def existing_exclusions(ledger, refs, panel):
         **sources, "separate_low_score": len(balanced["sampled_clocks_kst"]), "breadth_recovery": 2 * len(broader["sampled_pairs_kst"])}
 
 
-def fit_arms(rows, pairs):
+def fit_arms(rows, pairs, *, names=ARMS):
     arms, fits = {}, {}
-    for i, name in enumerate(ARMS):
+    for i, name in enumerate(names):
         picked = rows.loc[[pair[i] for pair in pairs]].copy()
         earlier = rows.loc[rows.arm.eq(name) & rows.complete_at.lt(FIRST_TEST) & rows.proxy_net.notna()]
         earlier = earlier.assign(won=earlier.proxy_net.gt(0.))
@@ -54,21 +58,26 @@ def fit_arms(rows, pairs):
     return arms, fits
 
 
-def main(args):
-    ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
-    used, excluded = existing_exclusions(ledger, refs, args.rotation_panel)
-    rows, trigger_counts = calendar.calendar(gate_builder=surge_gates, require_bull=False)
-    observed = min(kst_now(), AUDIT.CASH.recent.movement.exchange_clock())
+def collect_matches(rows, used, observed, *, state, arms, salt, years=YEARS):
     pairs, by_year, coverage = [], {}, {}
-    for year in YEARS:
+    for year in years:
         upcoming = rows.loc[rows.signal_at.dt.year.eq(year) & rows.complete_at.lt(observed)]
-        selected, coverage[str(year)] = calendar.matched_clocks(upcoming, used, arms=ARMS, limits={"surge": 28}, salt="long-surge-onset-v1")
+        selected, coverage[str(year)] = calendar.matched_clocks(upcoming, used, arms=arms, limits={state: 28}, salt=salt)
         by_year[str(year)] = selected
         pairs.extend(selected)
         windows = rows.loc[[i for pair in selected for i in pair], ["timestamp", "complete_at"]]
         used = pd.concat([used, windows], ignore_index=True)
     if not pairs:
-        raise ValueError("No separate surge onset and continuation positions can be matched")
+        raise ValueError(f"No separate {state} onset and continuation positions can be matched")
+    return pairs, by_year, coverage
+
+
+def main(args):
+    ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
+    used, excluded = existing_exclusions(ledger, refs, args.rotation_panel)
+    rows, trigger_counts = calendar.calendar(gate_builder=surge_gates, require_trend=False)
+    observed = min(kst_now(), AUDIT.CASH.recent.movement.exchange_clock())
+    pairs, by_year, coverage = collect_matches(rows, used, observed, state="surge", arms=ARMS, salt="long-surge-onset-v1")
     arms, fits = fit_arms(rows, pairs)
     books, settled = ROTATION.settle(arms, pd.concat(arms.values()).signal_at, observed, cache=args.new_receipts)
     all_years = calendar.audit_pairs(books, pairs, arms=ARMS)

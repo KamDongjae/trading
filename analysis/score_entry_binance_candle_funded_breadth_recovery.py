@@ -46,7 +46,8 @@ def breadth_gates(context):
             "sustained_breadth": trend & trough.ge(.55)}
 
 
-def calendar(*, gate_builder=breadth_gates, require_bull=True):
+def calendar(*, gate_builder=breadth_gates, require_trend=True, side="LONG"):
+    sign = {"LONG": 1., "SHORT": -1.}[side]
     path = rotation.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     contracts = {record["coin"]: symbol for symbol, record in symbols.items() if symbol.endswith("USDT")}
@@ -66,14 +67,14 @@ def calendar(*, gate_builder=breadth_gates, require_bull=True):
         if ticker in ("BTC", "ETH"):
             continue
         frame = raw.join(context[["market_regime", "leader_return", "breadth", "median1", "market_r4"]])
-        strength = (.6 * (frame.r24 - frame.leader_return) + .4 * frame.r4) / frame.atr_pct
-        eligible = frame.r4.gt(0.) & frame.atr_pct.gt(0.) & frame.liquidity.ge(500_000.) & strength.gt(0.)
-        if require_bull:
-            eligible &= frame.bull
+        strength = sign * (.6 * (frame.r24 - frame.leader_return) + .4 * frame.r4) / frame.atr_pct
+        eligible = (sign * frame.r4).gt(0.) & frame.atr_pct.gt(0.) & frame.liquidity.ge(500_000.) & strength.gt(0.)
+        if require_trend:
+            eligible &= frame.bull if side == "LONG" else frame.bear
         for name, gate in gates.items():
             active = frame.loc[eligible & gate.reindex(frame.index, fill_value=False)].copy()
             offers.append(active.assign(arm=name, ticker=ticker, contract=contracts[ticker], signal_at=active.index + HOUR,
-                                        strength=strength.reindex(active.index), verdict="LONG"))
+                                        strength=strength.reindex(active.index), verdict=side))
     rows = pd.concat(offers, ignore_index=True)
     chosen = rows.sort_values(["signal_at", "strength", "ticker"], ascending=[True, False, True], kind="stable").drop_duplicates("signal_at")
     _, proxy_net = entry_returns(chosen.verdict, chosen.proxy_open, chosen.proxy_close)
