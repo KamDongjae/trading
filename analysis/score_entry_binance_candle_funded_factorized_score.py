@@ -97,7 +97,7 @@ def evaluate(original, scored, rules, published):
     return evidence
 
 
-def run():
+def study_data():
     existing, settings, refs = AUDIT.concentration.candidates()
     prior_raw, expanded_raw = AUDIT.OUT.read_bytes(), expansion.OUT.read_bytes()
     original_labels, expanded = map(json.loads, (prior_raw, expanded_raw))
@@ -108,18 +108,29 @@ def run():
         raise ValueError("Use only the unchanged exact, expanded source and registration")
     original = expansion.paired_history(existing, original_labels)
     prior = original.loc[original.scope.eq("prior")]
-    additional = STUDY.CALIBRATION.history.intervals(pd.DataFrame(expanded["label_receipts"]))
+    additional = STUDY.CALIBRATION.history.intervals(pd.DataFrame(expanded["label_receipts"]).assign(scope="training_expansion"))
     pool = pd.concat([prior, additional], ignore_index=True)
+    return settings, inputs, expanded, original, pool
+
+
+def chronological_sets(original, pool):
+    prior = original.loc[original.scope.eq("prior")]
     preceding_year, test_year = REPLAY.BEFORE_2025, REPLAY.BEFORE_2026
     fit = pool.loc[(pool.complete_at + REPLAY.joint.AUDIT.SETTLEMENT_LAG).lt(preceding_year)]
     calibration = prior.loc[prior.signal_at.ge(preceding_year)]
     timing = {"fit_before_2025": fit_receipt(fit, preceding_year), "rule_evidence": fit_receipt(calibration, test_year),
               "fit_before_2026": fit_receipt(pool, test_year)}
-    rules = REPLAY.choose_rules(forecasts(fit, calibration))
     held = original.loc[~original.scope.eq("prior")].sort_values("timestamp")
     if (set(held.scope) != {"disjoint_archive", "top_sides"} or held.signal_at.lt(test_year).any()
             or held.timestamp.shift(-1).lt(held.complete_at).any()):
         raise ValueError("Both evaluation groups must preserve distinct 2026 position windows")
+    return fit, calibration, held, timing
+
+
+def run():
+    settings, inputs, expanded, original, pool = study_data()
+    fit, calibration, held, timing = chronological_sets(original, pool)
+    rules = REPLAY.choose_rules(forecasts(fit, calibration))
     predictions = forecasts(pool, held)
     results = {scope: evaluate(rows, {name: model.loc[rows.index] for name, model in predictions.items()}, rules,
                                expanded["heldout_results"][scope]) for scope, rows in held.groupby("scope")}

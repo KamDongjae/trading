@@ -119,12 +119,13 @@ def paired_history(existing, labels):
                         on=["signal_at", "contract", "scope"], validate="one_to_one")
 
 
-def fit_label_model(train, label):
+def fit_label_model(train, label, *, sample_weight=None):
     if set(train[label]) != {0, 1, 2}:
         raise ValueError("Every fitting stage needs examples of both paid directions and neither")
     model = make_pipeline(StandardScaler(), LogisticRegression(C=.18, max_iter=300))
+    weights = weighted_windows(train) if sample_weight is None else sample_weight
     with threadpool_limits(limits=1):
-        model.fit(train[FEATURES], train[label], logisticregression__sample_weight=weighted_windows(train))
+        model.fit(train[FEATURES], train[label], logisticregression__sample_weight=weights)
     return model
 
 
