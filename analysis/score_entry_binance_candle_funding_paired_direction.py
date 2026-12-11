@@ -39,7 +39,7 @@ def original_quotes(ledger, directory, refs):
     return attached
 
 
-def pair_outcomes(rows):
+def opposite_returns(rows):
     direction = rows.verdict.map({"LONG": 1., "SHORT": -1.})
     price = rows.price_net_pct / 100.
     # Invert the verified price-only return to recover the underlying exit/open price ratio.
@@ -47,11 +47,18 @@ def pair_outcomes(rows):
     ratio *= (1. + direction * audit.SLIP) / (1. - direction * audit.SLIP)
     other = rows.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})
     _, other_price = entry_returns(other, 1., ratio)
-    quoted = rows.short_return.where(other.eq("SHORT"), rows.long_return)
-    if not ratio.gt(0.).all() or not np.allclose(other_price, quoted, rtol=0., atol=1e-10):
-        raise ValueError("The opposite price return must reproduce the archived same-contract quotes")
     # Funding on the same underlying position changes sign and uses its own slipped entry denominator.
     other_funding = -rows.funding_pct * (1. + direction * audit.SLIP) / (1. - direction * audit.SLIP)
+    if not ratio.gt(0.).all():
+        raise ValueError("The original price return implies an invalid underlying price ratio")
+    return other, other_price, other_funding
+
+
+def pair_outcomes(rows):
+    other, other_price, other_funding = opposite_returns(rows)
+    quoted = rows.short_return.where(other.eq("SHORT"), rows.long_return)
+    if not np.allclose(other_price, quoted, rtol=0., atol=1e-10):
+        raise ValueError("The opposite price return must reproduce the archived same-contract quotes")
     paired = rows.assign(opposite_side=other, opposite_net_pct=other_price + other_funding,
                          move_probability=rows.original_score + rows.other_score)
     both = paired.net_pct.gt(0.) & paired.opposite_net_pct.gt(0.)

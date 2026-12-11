@@ -140,16 +140,16 @@ def matrix(rows, fields):
                          **{field: rows[field].clip(-5., 5.) for field in fields}}, index=rows.index)
 
 
-def forecast(book):
+def forecast(book, *, modes=MODES):
     history = book.loc[book.cohort.isin(TRAIN_COHORTS)]
-    forecasts = {name: [] for name in MODES}
+    forecasts = {name: [] for name in modes}
     notes = []
     for month, batch in book.groupby("block_start"):
         prior = AUDIT.recent(history, month)
         class_count = prior.outcome.value_counts().reindex(["LONG", "SHORT", "neither"], fill_value=0)
         if len(prior) < 2 * MIN_CALIBRATION or class_count.min() < 4:
             continue
-        for name, fields in MODES.items():
+        for name, fields in modes.items():
             classifier = LogisticRegression(C=.35).fit(matrix(prior, fields), prior.outcome)
             estimate = pd.DataFrame(classifier.predict_proba(matrix(batch, fields)), columns=classifier.classes_, index=batch.index)
             is_long = estimate.LONG.ge(estimate.SHORT)
@@ -179,7 +179,7 @@ def walk_cuts(scores):
             parts.append(picks)
             evidence.append({"month": month.isoformat(), "regime": state, "side": side,
                              "earlier_predictions": len(context), "cut": chosen, "selected_clocks": len(picks)})
-    return pd.concat(parts), evidence
+    return (pd.concat(parts) if parts else scores.iloc[:0]), evidence
 
 
 def compare(rows):
