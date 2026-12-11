@@ -59,7 +59,7 @@ def features(rows, market_move):
                          "proxy_close": rows.close.shift(-4).where(forward_contiguous)}, index=rows.index).loc[allowed]
 
 
-def candidates():
+def candidates(*, signal_features=features, rank_by=("movement_prior", "typical_hourly_quote")):
     path = ROTATION.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     state_bars = [BREADTH.hourly(ticker, path) for ticker in BREADTH.UNIVERSE]
@@ -73,13 +73,13 @@ def candidates():
         file = path / f"binance_{ticker}_1h.csv"
         if not file.is_file():
             return None
-        scored = features(bars(file), bitcoin_move).join(regimes)
+        scored = signal_features(bars(file), bitcoin_move).join(regimes)
         scored = scored.loc[scored.market_regime.isin(HOLDOUT.STATES)]
         return scored.assign(signal_at=scored.index + HOUR, contract=contract, ticker=ticker)
 
     def rank(frame):
-        ordered = frame.sort_values(["signal_at", "movement_prior", "typical_hourly_quote", "ticker"],
-                                    ascending=[True, False, False, True])
+        ordered = frame.sort_values(["signal_at", *rank_by, "ticker"],
+                                    ascending=[True, *([False] * len(rank_by)), True])
         return ordered.loc[ordered.groupby("signal_at").cumcount().lt(TOP_CONTRACTS)]
 
     pending, ranked, scanned = [], pd.DataFrame(), 0
@@ -148,10 +148,9 @@ def report(book):
             "same_selected_shorts": HOLDOUT.costs.robust(selected.loc[selected.verdict.eq("SHORT")])}
 
 
-def main(args):
-    ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
+def prior_windows(args, ledger, refs, *additional_reports):
     used, sources = breakout.flow.exclusions(ledger, refs, args)
-    for path in (breakout.flow.OUT, breakout.OUT):
+    for path in (breakout.flow.OUT, breakout.OUT, *additional_reports):
         report_data = json.loads(path.read_bytes())
         if report_data["references"] != refs:
             raise ValueError("Earlier independently quoted windows do not match the current price and funding archive")
@@ -166,10 +165,16 @@ def main(args):
         entries = pd.to_datetime([entry["signal_at"] for entry in prior_funding]) + ROTATION.ENTRY
         used = pd.concat([used, pd.DataFrame({"timestamp": entries, "complete_at": entries + ROTATION.HOLD})], ignore_index=True)
         sources["short_trigger_transfer"] = len(entries)
+    return used.drop_duplicates(), sources
+
+
+def main(args):
+    ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
+    used, sources = prior_windows(args, ledger, refs)
     rows, scanned = candidates()
     rated, receipts = forecast(rows)
     observed = min(kst_now(), AUDIT.CASH.recent.movement.exchange_clock())
-    selected, coverage = select(rated, used.drop_duplicates(), observed)
+    selected, coverage = select(rated, used, observed)
     quoted = selected.assign(verdict="LONG").set_index("signal_at", drop=False).rename_axis("clock_key")
     books, exact = ROTATION.settle({"empirical_range": quoted}, selected.signal_at, observed, cache=args.receipts)
     book = books["empirical_range"]
