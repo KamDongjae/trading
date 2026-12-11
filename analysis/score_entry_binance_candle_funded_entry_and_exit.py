@@ -25,7 +25,7 @@ def policy_name(entry, exit):
     return entry if exit == "hold_4h" else f"{entry}__{exit}"
 
 
-def evaluate_exit(original, full, path, events, offset, policy):
+def evaluate_exit(original, full, path, events, offset, policy, *, simulator=stop.simulate):
     if not policy or pd.isna(full["net_pct"]):
         return {**full, "optimistic_net_pct": full["net_pct"], "exit_minute": timing.HOLD,
                 "exit_reason": "held_4h" if not policy else "unverified_funding", "ambiguous_funding": False, "same_bar": False}
@@ -33,7 +33,7 @@ def evaluate_exit(original, full, path, events, offset, policy):
     traded = np.flatnonzero(segment[:, 2] > 0.)
     bars = segment[traded][:, [0, 3, 4, 1]]
     sign = 1 if original.verdict == "LONG" else -1
-    price, minute, reason, both = stop.simulate(bars, traded + 1, sign, None, **policy)
+    price, minute, reason, both = simulator(bars, traded + 1, sign, None, **policy)
     if reason == "held_4h":
         return {**full, "optimistic_net_pct": full["net_pct"], "exit_minute": timing.HOLD,
                 "exit_reason": reason, "ambiguous_funding": False, "same_bar": both}
@@ -48,7 +48,7 @@ def evaluate_exit(original, full, path, events, offset, policy):
             "ambiguous_funding": ambiguous, "same_bar": both}
 
 
-def price(book, paths, *, entry_rules=ENTRY, exit_rules=EXITS):
+def price(book, paths, *, entry_rules=ENTRY, exit_rules=EXITS, simulator=stop.simulate):
     available = book.loc[book.index.isin(paths)].dropna(subset=["net_pct"])
 
     def one(row):
@@ -68,7 +68,7 @@ def price(book, paths, *, entry_rules=ENTRY, exit_rules=EXITS):
                 continue
             full = base if entry == timing.FIXED else timing.position(row, path, events, offset)
             for exit, recipe in exit_rules.items():
-                priced[policy_name(entry, exit)] = evaluate_exit(row, full, path, events, offset, recipe)
+                priced[policy_name(entry, exit)] = evaluate_exit(row, full, path, events, offset, recipe, simulator=simulator)
         return row.Index, priced, None
 
     with ThreadPoolExecutor(max_workers=5) as pool:
