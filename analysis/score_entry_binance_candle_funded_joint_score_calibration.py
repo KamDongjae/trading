@@ -95,8 +95,7 @@ def joint_target(rows):
     return np.select([rows.long_net.gt(0.), rows.short_net.gt(0.)], [1, 2], default=0)
 
 
-def fit(prior, interaction):
-    movement, direction = design(prior, interaction=interaction)
+def fit_columns(prior, movement, direction):
     base = raw_logits(prior)
     labels = np.eye(3)[joint_target(prior)]
     weights = weighted_windows(prior).to_numpy()
@@ -120,14 +119,21 @@ def fit(prior, interaction):
     return result.x
 
 
-def predict(rows, params, *, interaction):
-    movement, direction = design(rows, interaction=interaction)
+def fit(prior, interaction):
+    return fit_columns(prior, *design(prior, interaction=interaction))
+
+
+def predict_columns(rows, params, movement, direction):
     values = logits(raw_logits(rows), movement, direction, params)
     p = np.exp(values - logsumexp(values, axis=1, keepdims=True))
     long, short = p[:, 1], p[:, 2]
     take_long = long >= short
     return rows.assign(p_calibrated_long=long, p_calibrated_short=short, probability=np.maximum(long, short),
                        verdict=np.where(take_long, "LONG", "SHORT"), net_pct=rows.long_net.where(take_long, rows.short_net))
+
+
+def predict(rows, params, *, interaction):
+    return predict_columns(rows, params, *design(rows, interaction=interaction))
 
 
 def forecasts(rows, method):

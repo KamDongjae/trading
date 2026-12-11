@@ -24,13 +24,17 @@ READ_AT = pd.Timedelta(minutes=2)
 MAX_AGE = pd.Timedelta(seconds=30)
 
 
-def read_day(contract, day, offers):
+def read_depth_day(contract, day, bands):
     response = requests.get(f"{ARCHIVE}/{contract}/{contract}-bookDepth-{day}.zip", timeout=(5, 15))
     response.raise_for_status()
     raw = response.content
     rows = pd.read_csv(BytesIO(raw), compression="zip", usecols=["timestamp", "percentage", "notional"], parse_dates=["timestamp"])
-    readings = rows.loc[rows.percentage.abs().isin(BANDS)].pivot(index="timestamp", columns="percentage", values="notional")
-    readings = readings.sort_index()
+    readings = rows.loc[rows.percentage.abs().isin(bands)].pivot(index="timestamp", columns="percentage", values="notional")
+    return sha256(raw).hexdigest(), readings.sort_index()
+
+
+def read_day(contract, day, offers):
+    digest, readings = read_depth_day(contract, day, BANDS)
     snapshots = []
     for offer in offers.itertuples():
         window = readings.loc[offer.read_at - MAX_AGE:offer.read_at]
@@ -46,7 +50,7 @@ def read_day(contract, day, offers):
                 continue
             snapshots.append({"position": offer.position, "band_pct_per_side": band, "snapshot_utc": selected.name,
                               "bid_notional": bid, "ask_notional": ask})
-    return sha256(raw).hexdigest(), snapshots
+    return digest, snapshots
 
 
 def measure(selected, base):
@@ -82,7 +86,7 @@ def compare(pool, snapshots):
     return {"coverage": coverage, "results": results}
 
 
-def run():
+def sealed_calendars():
     raw_top, raw_transfer = (path.read_bytes() for path in (top.OUT, STUDY.OUT))
     orig, separate = map(json.loads, (raw_top, raw_transfer))
     costs = {key: orig[key] for key in ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")}
@@ -99,6 +103,12 @@ def run():
     reserved = intervals(pd.DataFrame(orig["reserved_clocks"]))[["timestamp", "complete_at"]]
     arms = {"top_sides": intervals(source),
             "disjoint_archive": top.balanced.without_overlap(intervals(transfer), reserved)}
+    sources = {"top_sides": sha256(raw_top).hexdigest(), "transfer": sha256(raw_transfer).hexdigest()}
+    return arms, {**costs, "revision": orig["revision"]}, sources
+
+
+def run():
+    arms, settings, sources = sealed_calendars()
     offers = pd.concat({name: STUDY.AUDIT.BOOK(rows.loc[rows.probability.ge(TARGET)]) for name, rows in arms.items()},
                        names=["scope"]).reset_index(level="scope").reset_index(drop=True).rename_axis("position").reset_index()
     if (offers.net_pct.isna().any() or offers.duplicated(["signal_at", "contract"]).any()
@@ -135,8 +145,7 @@ def run():
     receipts = observed.merge(offers[fields], on="position", validate="many_to_one").drop(columns="position")
     for column in ("signal_at", "timestamp", "snapshot_utc"):
         receipts[column] = receipts[column].map(lambda stamp: stamp.isoformat())
-    write_json(OUT, {**costs, "observed_at_kst": kst_now().isoformat(), "revision": orig["revision"],
-                     "sources": {"top_sides": sha256(raw_top).hexdigest(), "transfer": sha256(raw_transfer).hexdigest()},
+    write_json(OUT, {**settings, "observed_at_kst": kst_now().isoformat(), "sources": sources,
                      "archive_url": ARCHIVE, "day_sha256": downloads, "unavailable_days": failed,
                      "readings": receipts.to_dict("records"),
                      "results": report, "passes_both_samples": repeated, "passes_both_samples_by_regime_side": contexts,
