@@ -90,6 +90,8 @@ def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY):
     members = {symbol: meta["coin"] for symbol, meta in catalog.items() if symbol.endswith("USDT")
                and (kinds.get(meta["coin"]) or ["COIN"])[-1] == "COIN"}
     frozen = dict(tuple(legacy.groupby("contract")))
+    if wide.empty:
+        members = {contract: ticker for contract, ticker in members.items() if contract in frozen}
     btc = DENSE.asset_features(DENSE.market.bars(path / "binance_BTC_1h.csv"))[["r4", "r24"]]
     btc = btc.rename(columns={"r4": "btc_r4", "r24": "btc_r24"}).shift(freq=DENSE.HOUR)
 

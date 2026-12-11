@@ -110,11 +110,12 @@ def choose_cut(earlier):
     return max(eligible, default=None, key=lambda result: (result["worst_month_out_net_pct"], result["n"]))
 
 
-def adaptive(scored, dates):
+def adaptive(scored, dates, *, freeze_at=None):
     calibrated = scored.loc[scored.cohort.isin(payoff.direction.TRAIN_COHORTS)]
     trace, applied = [], []
     for month, offers in dates.groupby("block_start", sort=True):
-        lookback = AUDIT.recent(calibrated, month).dropna(subset=["net_pct"])
+        boundary = month if freeze_at is None else freeze_at
+        lookback = AUDIT.recent(calibrated, boundary).dropna(subset=["net_pct"])
         rules = {}
         for state in STATES:
             for side in ("LONG", "SHORT"):
