@@ -201,13 +201,14 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
     return "sealed_before_fill" if insert.rowcount else "already_sealed"
 
 
-def audit_report(book, plans, control, observed, active, *, origin_count=2):
+def audit_report(book, plans, control, observed, active, *, origin_count=2, include_opposite_scores=False):
     metadata_by_revision = {revision: plan["metadata"] for revision, plan in plans.items()}
     first = min(metadata_by_revision.values(), key=lambda meta: meta["registered_at_kst"])
     check = audit.integrity(book, first, observed, combined.PREFILL, combined.ENTRY, combined.HOLD,
                             revisions=metadata_by_revision, origin_count=origin_count)
     probes = {}
     observation_reasons = {}
+    opposite_scores = {}
     if len(book):
         monthly_positions = []
         receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
@@ -252,6 +253,13 @@ def audit_report(book, plans, control, observed, active, *, origin_count=2):
                         or not np.allclose([replay.probability, replay.adverse_wick_to_atr, replay.applied_weight],
                                            [row.probability, row.adverse_wick_to_atr, row.applied_weight], rtol=0, atol=1e-12)):
                     check["violations"].append({"signal_id": int(row.id), "reason": "recorded_score_does_not_reproduce"})
+                if include_opposite_scores:
+                    # Both probabilities come from the same winning origin and frozen input row.
+                    opposite = float(replay.p_native if replay.reversed else replay.p_reverse)
+                    if not 0. <= opposite <= replay.probability or replay.probability + opposite > 1. + 1e-12:
+                        check["violations"].append({"signal_id": int(row.id), "reason": "invalid_opposite_side_probability"})
+                    else:
+                        opposite_scores[row.id] = opposite
                 strength_check = probe_strength(plans[row.revision], control, inputs, row.requested_weight)
                 probes[row.id] = strength_check
                 if any(result["native_decreased"] or result["reverse_increased"] for result in strength_check.values()):
@@ -269,6 +277,8 @@ def audit_report(book, plans, control, observed, active, *, origin_count=2):
                     "admitted" if passed and not busy else "position_slot_occupied" if passed else "monthly_rule_declined")
     check["status"] = "failed" if check["violations"] else "passed"
     valid = audit.verified_rows(book, check["violations"])
+    if include_opposite_scores:
+        check["opposite_scores"] = {int(signal_id): opposite_scores[signal_id] for signal_id in valid.id if signal_id in opposite_scores}
     check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
     if observation_reasons:
         from score_entry_binance_candle_funding_observation import short_trigger_review

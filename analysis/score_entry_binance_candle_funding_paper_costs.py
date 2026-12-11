@@ -16,6 +16,7 @@ import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_observation as observation
 import score_entry_binance_candle_funding_single_forward as single
 from score_entry_binance_funding_payments import BOUNDARY, FUNDING_API, MAX_PRIOR_AGE, cashflows, fetch_events, parse_events
+from score_entry_context import entry_returns
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target, score_win_order
 from simulation_review import write_json
 
@@ -50,8 +51,10 @@ def verified_books(control, plans, journals, observed, *, continuity_plans=None)
         try:
             with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as journal:
                 source = funding.read_book(journal)
-                proof = funding.audit_report(source, journal_plans, control, observed, active=None, origin_count=origin_count)
+                proof = funding.audit_report(source, journal_plans, control, observed, active=None, origin_count=origin_count,
+                                             include_opposite_scores=True)
                 valid = funding.audit.verified_rows(source, proof["violations"]).loc[lambda rows: rows.sealed_at.notna()]
+                valid = valid.assign(opposite_probability=valid.id.map(proof["opposite_scores"]))
                 audits[label] = {"status": proof["status"], "violations": proof["violations"]}
                 if label == "official":
                     valid, audits[label]["weekly_calendar"] = weekly_selection(journal, valid, control, observed)
@@ -203,6 +206,41 @@ def score_floor_evidence(book, settled, observed):
         f"{state}/{side}": bands(rows) for (state, side), rows in evidence.groupby(["regime", "verdict"], observed=True)}}
 
 
+def paired_direction_evidence(book, settled, payments):
+    """Compare sides on verified prices and payments of the same pre-fill contract."""
+    pairs = settled.dropna(subset=["net_pct", "opposite_probability"])
+    opposite_side = pairs.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})
+    _, opposite_price_net = entry_returns(opposite_side, pairs.entry_price, pairs.exit_price)
+    opposite = pairs.assign(verdict=opposite_side, net_pct=opposite_price_net)
+    opposite_net = []
+    for row in opposite.itertuples():
+        key = (row.contract, row.signal_at.isoformat(), row.complete_at.isoformat())
+        events, _ = payments[key]
+        opposite_net.append(cashflows(row, row.entry_price, events)["all_in_net_pct"])
+    pairs = pairs.assign(opposite_side=opposite_side, opposite_net_pct=opposite_net)
+
+    def outcomes(rows):
+        picked = rows.net_pct.gt(0.)
+        other = rows.opposite_net_pct.gt(0.)
+        directional = picked.ne(other) & rows.probability.sub(rows.opposite_probability).abs().gt(1e-12)
+        informative = int(directional.sum())
+        wins = int((directional & picked).sum())
+        return {"selected_side": observed_target(rows.net_pct), "opposite_side": observed_target(rows.opposite_net_pct),
+                "only_selected_profitable": int((picked & ~other).sum()),
+                "only_opposite_profitable": int((other & ~picked).sum()),
+                "both_profitable": int((picked & other).sum()), "neither_profitable": int((~picked & ~other).sum()),
+                "unequal_scores_and_one_profitable_side": informative, "higher_score_won": wins,
+                "higher_score_win_pct_given_one_profitable_side": 100. * wins / informative if informative else None}
+
+    fields = ["signal_at", "contract", "regime", "verdict", "probability", "net_pct",
+              "opposite_side", "opposite_probability", "opposite_net_pct"]
+    recent = pairs.sort_values("signal_at").loc[:, fields].tail(funding.audit.RECENT)
+    recent = recent.assign(signal_at=recent.signal_at.map(pd.Timestamp.isoformat))
+    return {"replayed_sealed_signals": int(book.opposite_probability.notna().sum()), "funded_pairs": len(pairs),
+            "all": outcomes(pairs), "by_regime": {state: outcomes(rows) for state, rows in pairs.groupby("regime")},
+            "recent": recent.to_dict("records")}
+
+
 def summarize(book, payments, proof, observed):
     settled = settled_funding(book, payments)
     columns = ("net_pct", "funding_pct", "payments_while_open", "funding_status")
@@ -221,6 +259,7 @@ def summarize(book, payments, proof, observed):
             "groups": {name: paper_sample(group, available) for name, group in arms.items()},
             "by_regime_and_direction": {f"{state}/{side}": paper_sample(group, available)
                                         for (state, side), group in arms["above_55"].groupby(["regime", "verdict"])},
+            "paired_direction_evidence": paired_direction_evidence(book, settled, payments),
             "score_floor_evidence": score_floor_evidence(book, settled, observed),
             "score_order_after_funding": score_win_order(settled, "probability", ("month", "regime", "verdict")),
             "recent": detail.where(detail.notna(), None).to_dict("records")}
