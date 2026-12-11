@@ -9,6 +9,7 @@ import score_entry_binance_candle_funded_calibrated_exits as exits
 import score_entry_binance_candle_funded_persistent_loss as persistence
 import score_entry_binance_candle_funded_prefill_exits as earlier
 import score_entry_binance_candle_funded_top_sides as top
+import score_entry_binance_candle_funded_top_sides_breakeven as breakeven
 from score_entry_net_policy_audit import TARGET, kst_now
 from simulation_review import write_json
 
@@ -36,7 +37,8 @@ def holdings(selected, previous, old_exit):
         forecasts.extend(rows)
     offers = STUDY.CALIBRATION.history.intervals(pd.DataFrame(forecasts))
     offers = offers.loc[offers.probability.ge(TARGET)].copy()
-    ref = pd.DataFrame(json.loads(previous)["rated"] + json.loads(previous)["missing"])
+    prior = json.loads(previous)
+    ref = pd.DataFrame(prior["rated"] + prior["missing"])
     intervals = ref[["timestamp", "complete_at"]].apply(lambda values: pd.to_datetime(values, format="ISO8601"))
     unseen = top.balanced.without_overlap(offers, intervals)
     offers["outside_prefill_exit"] = offers.index.isin(unseen.index)
@@ -85,8 +87,20 @@ def walk(archive, test, variants):
     return {"decisions": rules, "by_regime_side": table}
 
 
+def profitability_subset(book, source, base, costs):
+    if (source["top_sides_sha256"] != sha256(base).hexdigest()
+            or any(source[key] != costs[key] for key in top.pairs.TIMINGS) or source["score_floor"] != TARGET):
+        raise ValueError("The break-even subset must use the same earlier forecasts and fixed entries")
+    forecasts = STUDY.CALIBRATION.history.intervals(pd.DataFrame(source["dated_forecasts"]))
+    known = forecasts.loc[forecasts.probability.ge(TARGET) & forecasts.original_expected_net_pct.gt(0.)]
+    wanted = EARLY.position_index(known)
+    if not wanted.index.isin(book.index).all():
+        raise ValueError("A profitable forecast cannot change the original side, symbol or signal")
+    return book.loc[book.index.isin(wanted.index)]
+
+
 def run():
-    base, prefill, old = (item.read_bytes() for item in (top.OUT, earlier.prefill.OUT, earlier.OUT))
+    base, prefill, old, expected = (item.read_bytes() for item in (top.OUT, earlier.prefill.OUT, earlier.OUT, breakeven.OUT))
     tape, costs, refs = holdings(json.loads(base), prefill, json.loads(old))
     observed = kst_now()
     paths, quotes = exits.AUDIT.CASH.archive.BRACKETS.minute_paths(tape, observed=observed)
@@ -100,11 +114,15 @@ def run():
     newest = verified.loc[verified.source.eq("top_sides")]
     history = verified.loc[verified.source.eq("disjoint_archive")]
     newly_priced = newest.loc[newest.outside_prefill_exit]
-    scopes = {"top_sides": newest, "top_sides_outside_previous_exit_windows": newly_priced, "disjoint_archive": history}
+    positive = profitability_subset(newest, json.loads(expected), base, costs)
+    scopes = {"top_sides": newest, "top_sides_outside_previous_exit_windows": newly_priced, "disjoint_archive": history,
+              "positive_expectancy_top_sides": positive, "positive_expectancy_outside_previous_exit_windows":
+                  positive.loc[positive.outside_prefill_exit]}
     results = {name: {"/".join(key): summary(rows, variants) for key, rows in group.groupby(CONTROLS)}
                for name, group in scopes.items()}
     write_json(OUT, {**costs, "observed_at_kst": observed.isoformat(), "top_sides_sha256": sha256(base).hexdigest(),
-                     "previous_exit_sha256": sha256(old).hexdigest(), "disjoint_archive_sources": refs,
+                     "previous_exit_sha256": sha256(old).hexdigest(), "break_even_sha256": sha256(expected).hexdigest(),
+                     "disjoint_archive_sources": refs,
                      "verified_positions": len(verified), "quotes": quotes, "funding_errors": errors,
                      "rules": RULES | PERSISTENT, "results": results, "prior_archive_exit_selection": walk(history, newly_priced, variants),
                      "protocol": ("Use exactly the recorded positions and original fees, reprice the full hold independently, and reserve "
@@ -114,7 +132,7 @@ def run():
                                   "A chronological exit choice uses only the disjoint archive positions completed before each month.")})
     print("Reconciled exact four-hour positions", len(verified), flush=True)
     for name, states in results.items():
-        q = states.get("down/SHORT", {}) 
+        q = states.get("down/SHORT", {})
         print(name, {rule: tuple(result["pessimistic_funding"]["verified"][key] for key in ("n", "wins", "mean_net_pct"))
                      for rule, result in q.get("exits", {}).items()}, flush=True)
 
