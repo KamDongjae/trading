@@ -1230,6 +1230,23 @@ def extreme_direction_replay_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def extreme_score_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_2026_extreme_scores.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "calendar_availability": report["calendar_availability"],
+                "by_regime": {state: {"funded_positions": item["funded_positions"], "origins": item["origins"],
+                                      "passes_both_halves": item["passes_both_halves"],
+                                      "at_55": {method: funded_score_outcome(evidence) for method, evidence in item["fixed"].items()}}
+                              for state, item in report["by_regime"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def disagreement_calibration_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_disagreement_calibration.json"
     try:
@@ -1434,6 +1451,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
+                "2026_extreme_scores": extreme_score_snapshot(root, report),
                 "disagreement_calibration": disagreement_calibration_snapshot(root, report),
                 "adaptive_threshold_replay": adaptive_threshold_replay_snapshot(root, report),
                 "enlarged_seed_threshold_replay": adaptive_threshold_replay_snapshot(root, report, "enlarged_seed_threshold_replay"),
