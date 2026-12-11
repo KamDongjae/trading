@@ -57,12 +57,13 @@ def settle(arms, controls, observed):
             for name, rows in arms.items()}, {"priced_from_prior_exact_receipts": len(candidates) - len(unknown), **evidence}
 
 
-def matched_comparison(arms, control):
+def matched_comparison(arms, control, *, same_side=True):
     tested = arms.set_index("signal_at", drop=False).sort_index()
     baseline = control.set_index("signal_at", drop=False).sort_index()
-    if not (tested.timestamp.equals(baseline.timestamp) and tested.complete_at.equals(baseline.complete_at)
-            and tested.verdict.equals(baseline.verdict)):
-        raise ValueError("Changing the selected contract must preserve the scheduled time and side")
+    if not (tested.timestamp.equals(baseline.timestamp) and tested.complete_at.equals(baseline.complete_at)):
+        raise ValueError("Comparisons must preserve the scheduled entry and exit times")
+    if same_side and not tested.verdict.equals(baseline.verdict):
+        raise ValueError("Changing the selected contract must preserve the direction")
     comparable = tested.net_pct.notna() & baseline.net_pct.notna()
     before, after = baseline.loc[comparable], tested.loc[comparable]
     better_by = after.net_pct - before.net_pct

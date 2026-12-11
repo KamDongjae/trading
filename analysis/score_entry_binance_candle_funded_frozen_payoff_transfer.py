@@ -82,7 +82,7 @@ def eligibility(args, book, refs, observed):
     return legacy, wide, proof
 
 
-def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplemental=None, history=None):
+def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplemental=None, history=None, include_turnover=False):
     path = history if history is not None else ROTATION.ARCHIVE.ROOT / "history_binance"
     catalog = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtypes = path / "_subtypes.json"
@@ -108,7 +108,7 @@ def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplementa
 
         def join(rows):
             aligned = inputs.reindex(rows.signal_at).set_axis(rows.index)
-            return rows.join(aligned.drop(columns="typical"))
+            return rows.join(aligned if include_turnover else aligned.drop(columns="typical"))
 
         rows = wide.assign(contract=contract, ticker=ticker, verdict=None, cohort=WIDE)
         liquid = inputs.typical.reindex(rows.signal_at).ge(DENSE.market.MIN_QUOTE).to_numpy()
