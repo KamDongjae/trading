@@ -929,6 +929,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
         if break_even_comparison["status"] == "observing":
             break_even_comparison.update({key: break_even[key] for key in ("qualified_parent_clocks", "sealed_break_even_clocks")})
             break_even_comparison["scan"] = break_even["scan"]
+            break_even_comparison["disjoint_archive_passed"] = break_even.get("disjoint_archive_passed")
             for name in ("original_55", "positive_expectancy"):
                 break_even_comparison[name] = outcome(break_even[name])
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],

@@ -1,4 +1,5 @@
 """Test per-position break-even probabilities using the frozen paper payoff model."""
+import argparse
 from hashlib import sha256
 import json
 
@@ -105,6 +106,27 @@ def evaluation(rows):
             "policies": results}
 
 
+def verify_disjoint_archive(report, source, frozen):
+    earlier, costs, references, _, _ = MODEL.inputs()
+    if any(costs[key] != frozen["metadata"][key] for key in paper.COSTS):
+        raise ValueError("The previous funded archive uses different execution costs")
+    blocked = STUDY.CALIBRATION.history.intervals(pd.DataFrame(source["reserved_clocks"]))[["timestamp", "complete_at"]]
+    down = earlier.loc[earlier.signal_at.ge(MODEL.ORIGIN.BEFORE_2026) & earlier.origin.eq(MODEL.ORIGIN.LIQUID)
+                       & earlier.market_regime.eq("down") & earlier.verdict.eq("SHORT") & earlier.p_calibrated_short.ge(TARGET)]
+    separate = top.balanced.without_overlap(down, blocked)
+    with threadpool_limits(limits=1):
+        forecast = MODEL.predict(separate, frozen["probability"], frozen["sizes"])[MODEL.SIZE_CONTROL]
+    gain = forecast.expected_gain * frozen["multipliers"]["down/SHORT/gain"]
+    loss = forecast.expected_loss * frozen["multipliers"]["down/SHORT/loss"]
+    ready = forecast.assign(probability=forecast.p_calibrated_short, break_even=loss / (gain + loss))
+    selected = ready.loc[ready.probability.gt(ready.break_even)]
+    liability = MODEL.payoff.liquidity
+    measured = liability.contrast(selected, liability.original_at_selected_counts(ready, selected))
+    return {**report, "disjoint_historical_archive": {"sources": references, "original_55": STUDY.AUDIT.quality(ready),
+                                                     "positive_expectancy": measured,
+                                                     "passes_55_profit_and_omissions": STUDY.frontier.robust_at_cost(selected)}}
+
+
 def run():
     raw, raw_model = (path.read_bytes() for path in (top.OUT, MODEL.OUT))
     source = json.loads(raw)
@@ -131,4 +153,15 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-disjoint-archive", action="store_true", help="Test the frozen rule on the disjoint, previously priced archive")
+    if parser.parse_args().check_disjoint_archive:
+        raw, model_raw = (path.read_bytes() for path in (top.OUT, MODEL.OUT))
+        source = json.loads(raw)
+        _, _, frozen = inputs(source, model_raw)
+        report = json.loads(OUT.read_bytes())
+        if report["top_sides_sha256"] != sha256(raw).hexdigest() or report["magnitude_model"] != frozen["metadata"]:
+            raise ValueError("The supplemental comparison needs the original frozen break-even report")
+        write_json(OUT, verify_disjoint_archive(report, source, frozen))
+    else:
+        run()

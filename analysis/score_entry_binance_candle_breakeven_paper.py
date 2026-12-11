@@ -38,7 +38,8 @@ def registered(plan, path=EVIDENCE):
             or report["score_floor"] != TARGET or any(report[key] != model[key] for key in payoff.COSTS)
             or not proof["passes_55_profit_and_omissions"]):
         raise ValueError("The paper observer needs the same registered model and funded down-short validation")
-    return sha256(raw).hexdigest()
+    return {"sha256": sha256(raw).hexdigest(),
+            "disjoint_archive_passed": report.get("disjoint_historical_archive", {}).get("passes_55_profit_and_omissions")}
 
 
 def publish(db, plan, evidence, candidate, signal, now, exchange_clock, read_hours):

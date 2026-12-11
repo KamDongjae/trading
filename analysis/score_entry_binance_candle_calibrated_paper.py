@@ -339,7 +339,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                 adaptive_scan = {"status": "unavailable", "detail": str(error)}
                     if candidates is not None and side_scan["status"] == "sealed_before_fill":
                         try:
-                            break_even_scan = breakeven.publish(db, btc_plan, break_even_evidence, candidates.get("SHORT"), signal,
+                            break_even_scan = breakeven.publish(db, btc_plan, break_even_evidence["sha256"], candidates.get("SHORT"), signal,
                                                                now, exchange_clock, read_hours)
                         except ERRORS as error:
                             break_even_scan = {"status": "unavailable", "detail": str(error)}
@@ -378,6 +378,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             if break_even_evidence is not None:
                 try:
                     break_even_result = breakeven.summarize(db, btc_plan, side_books["SHORT"], observed, break_even_scan)
+                    break_even_result["disjoint_archive_passed"] = break_even_evidence["disjoint_archive_passed"]
                 except ERRORS as error:
                     break_even_result = {"status": "unavailable", "detail": str(error), "scan": break_even_scan}
         except ERRORS as error:
