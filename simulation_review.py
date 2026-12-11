@@ -20,7 +20,7 @@ from strategy_rules import SHORT_TUNING_PATH, short_tuning
 ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
-INTERVAL_HOURS = 3
+INTERVAL_HOURS = 6
 CODE_TARGETS = frozenset(("trading_server.py", "trading_client.py", "sizing_rule.py", "loss_cases.py"))
 CODE_LINE_LIMIT = 1000  # [2026-12-07 사용자 요청] 바뀐 줄 1000줄 이내
 CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, diff 검토는 Claude (되돌리려면 둘을 맞바꿈)
@@ -80,6 +80,8 @@ STRATEGY_FILE = "strategies/binance_v3_short.json"
 RETURN_REVIEW_FOCUS = (
     "이번 검토의 우선순위는 수익률 개선입니다. 진입 기준·점수·필터 후보를 활성 전략과 같은 "
     "데이터와 비용 조건에서 비교하고, 순손익·거래당 수익률·거래 수·낙폭이 어떻게 달라지는지 확인하세요. "
+    "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
+    "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
 )
@@ -736,6 +738,37 @@ def review(root, result, strategy_path, pending_path):
         archive_discussion(discussion, "code_change", outcome)
 
 
+def funded_four_hour_snapshot(root, slot):
+    path = root / "results" / "score_entry_binance_candle_funding_paper_costs.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        observed = datetime.fromisoformat(report["observed_at_kst"])
+        observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return {"source": source, "status": "unavailable", "detail": type(error).__name__}
+
+    def outcome(group):
+        funded = group.get("with_funding", {})
+        return {"settled_trades": funded.get("n"), "win_pct": funded.get("win_pct"),
+                "total_net_pct": funded.get("sum_net_pct"), "due_without_price": group.get("due_without_price_settlement"),
+                "awaiting_funding": group.get("awaiting_funding_verification"),
+                "passed": group.get("passes_55_and_positive_net_with_funding", False)}
+
+    official = report.get("journals", {}).get("official", {})
+    policies = official.get("admitted_by_policy_and_regime", {})
+    score = official.get("score_order_after_funding", {})
+    return {"source": source, "status": report.get("status"), "observed_at_kst": observed.isoformat(),
+            "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
+            "hold_hours": 4, "win_floor": report.get("win_floor"), "fee_per_side": report.get("fee_per_side"),
+            "slippage_per_side": report.get("slippage_per_side"), "journal_status": official.get("status"),
+            "all_official_observations": outcome(official.get("groups", {}).get("all", {})),
+            "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
+            "admitted_by_policy_and_regime": {
+                policy: {regime: outcome(group) for regime, group in regimes.items()}
+                for policy, regimes in policies.items()}}
+
+
 def run(root, now, simulate_only):
     if not simulate_only:
         maintain_discussion_archive(root, now)
@@ -776,7 +809,8 @@ def run(root, now, simulate_only):
         pending = results / f".{day}-pending.json"
         try:
             measured = simulate(root, pending, profile, cuts, rule, timeout=5400)
-            result = {**measured, "date": day, "run_id": run_id}
+            result = {**measured, "date": day, "run_id": run_id,
+                      "binance_funded_four_hour_paper": funded_four_hour_snapshot(root, slot)}
             daily["runs"][run_id] = result
             write_json(result_path, daily)
         finally:
