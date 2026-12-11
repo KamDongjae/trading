@@ -973,9 +973,12 @@ def top_trader_concentration_snapshot(root, paper):
             for scope, record in holdout["results"].items():
                 item = record["accounts_vs_positions_only"]
                 accounts, baseline = (item[key]["verified"] for key in ("selected", "same_count_original"))
+                changes = item["direction_switches_on_same_clocks"]["changed_and_admitted"]
                 comparisons[lag][scope] = {"settled_trades": accounts["n"], "win_pct": accounts["win_pct"],
                                            "net_pct": accounts["sum_net_pct"], "positions_only_win_pct": baseline["win_pct"],
                                            "positions_only_net_pct": baseline["sum_net_pct"],
+                                           "changed_directions_at_55": changes["accounts"]["verified"]["n"],
+                                           "direction_change_net_delta_pct": changes["net_delta_pct"],
                                            "passed": item["passes_score_win_and_profit"]}
         return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
                 "observed_at_kst": report["observed_at_kst"], "passes_all_scopes_and_lags": report["passes_all_scopes_and_lags"],

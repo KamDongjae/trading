@@ -125,6 +125,18 @@ def forecast(earlier, later):
     return scores, {"positions": len(earlier), "last_exit_kst": earlier.complete_at.max().isoformat(), "coefficients": coefficients}
 
 
+def compare_accounts(positions, accounts):
+    chosen = accounts.loc[accounts.probability.ge(TARGET)]
+    outcome = replay.assess(positions, accounts, chosen)
+    changes = accounts.loc[accounts.verdict.ne(positions.verdict)]
+    outcomes = {}
+    for label, rows in (("all_changed", changes), ("changed_and_admitted", changes.loc[changes.index.isin(chosen.index)])):
+        same_clocks = positions.loc[rows.index]
+        outcomes[label] = {"accounts": replay.joint.AUDIT.quality(rows), "positions_only": replay.joint.AUDIT.quality(same_clocks),
+                           "net_delta_pct": float(rows.net_pct.sum() - same_clocks.net_pct.sum())}
+    return {**outcome, "direction_switches_on_same_clocks": outcomes}
+
+
 def assess(known, offers):
     past = known.loc[known.scope.eq("prior")]
     first_fit = past.loc[(past.complete_at + replay.joint.AUDIT.SETTLEMENT_LAG).lt(replay.BEFORE_2025)]
@@ -139,10 +151,9 @@ def assess(known, offers):
         outcome = replay.evaluate(rows, scored, rules)
         position = scored["positions_only"]
         accounts = scored["positions_and_accounts"]
-        outcome["accounts_vs_positions_only"] = replay.assess(position, accounts, accounts.loc[accounts.probability.ge(TARGET)])
+        outcome["accounts_vs_positions_only"] = compare_accounts(position, accounts)
         for state, part in accounts.groupby("market_regime"):
-            outcome["by_regime"][state]["accounts_vs_positions_only"] = replay.assess(
-                position.loc[part.index], part, part.loc[part.probability.ge(TARGET)])
+            outcome["by_regime"][state]["accounts_vs_positions_only"] = compare_accounts(position.loc[part.index], part)
         outcomes[scope] = outcome
     if set(outcomes) != {"disjoint_archive", "top_sides"}:
         raise ValueError("Both 2026 samples need matching pre-entry positioning receipts")
