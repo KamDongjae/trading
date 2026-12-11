@@ -46,7 +46,7 @@ def breadth_gates(context):
             "sustained_breadth": trend & trough.ge(.55)}
 
 
-def calendar():
+def calendar(*, gate_builder=breadth_gates, require_bull=True):
     path = rotation.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     contracts = {record["coin"]: symbol for symbol, record in symbols.items() if symbol.endswith("USDT")}
@@ -60,14 +60,16 @@ def calendar():
     leaders = pd.concat([tapes[ticker].r24 for ticker in ("BTC", "ETH")], axis=1)
     context = market.join(breadth.rename("breadth")).assign(leaders_rising=leaders.gt(0.).all(axis=1),
                                                             leader_return=leaders.mean(axis=1, skipna=False))
-    gates = breadth_gates(context)
+    gates = gate_builder(context)
     offers = []
     for ticker, raw in tapes.items():
         if ticker in ("BTC", "ETH"):
             continue
         frame = raw.join(context[["market_regime", "leader_return"]])
         strength = (.6 * (frame.r24 - frame.leader_return) + .4 * frame.r4) / frame.atr_pct
-        eligible = frame.bull & frame.r4.gt(0.) & frame.atr_pct.gt(0.) & frame.liquidity.ge(500_000.) & strength.gt(0.)
+        eligible = frame.r4.gt(0.) & frame.atr_pct.gt(0.) & frame.liquidity.ge(500_000.) & strength.gt(0.)
+        if require_bull:
+            eligible &= frame.bull
         for name, gate in gates.items():
             active = frame.loc[eligible & gate.reindex(frame.index, fill_value=False)].copy()
             offers.append(active.assign(arm=name, ticker=ticker, contract=contracts[ticker], signal_at=active.index + HOUR,
@@ -81,14 +83,14 @@ def calendar():
     return chosen, {name: int(gate.sum()) for name, gate in gates.items()}
 
 
-def matched_clocks(rows, excluded):
+def matched_clocks(rows, excluded, *, arms=ARMS, limits=MAX_PAIRS, salt="long-breadth-v1"):
     ready = holdout.without_overlap(rows, excluded)
-    controls = ready.loc[ready.arm.eq(ARMS[1])]
-    recovery = ready.loc[ready.arm.eq(ARMS[0])].copy()
-    recovery["clock_hash"] = recovery.signal_at.map(lambda x: sha256(f"long-breadth-v1:{x.isoformat()}".encode()).hexdigest())
+    controls = ready.loc[ready.arm.eq(arms[1])]
+    recovery = ready.loc[ready.arm.eq(arms[0])].copy()
+    recovery["clock_hash"] = recovery.signal_at.map(lambda x: sha256(f"{salt}:{x.isoformat()}".encode()).hexdigest())
     pairs = []
     intervals = []
-    for regime, max_count in MAX_PAIRS.items():
+    for regime, max_count in limits.items():
         count = 0
         for trigger in recovery.loc[recovery.market_regime.eq(regime)].sort_values("clock_hash").itertuples():
             if any(trigger.timestamp < end and trigger.complete_at > start for start, end in intervals):
@@ -105,11 +107,11 @@ def matched_clocks(rows, excluded):
                 break
             if count == max_count:
                 break
-    return pairs, {name: ready.loc[ready.arm.eq(name)].market_regime.value_counts().to_dict() for name in ARMS}
+    return pairs, {name: ready.loc[ready.arm.eq(name)].market_regime.value_counts().to_dict() for name in arms}
 
 
-def audit_pairs(books, pairs):
-    first, second = (books[name].set_index("pair_id", drop=False) for name in ARMS)
+def audit_pairs(books, pairs, *, arms=ARMS):
+    first, second = (books[name].set_index("pair_id", drop=False) for name in arms)
     ids = sorted(first.index[first.net_pct.notna()].intersection(second.index[second.net_pct.notna()]))
     left, right = first.loc[ids], second.loc[ids]
     if not left.block_start.equals(right.block_start) or not left.market_regime.equals(right.market_regime):
@@ -120,7 +122,7 @@ def audit_pairs(books, pairs):
               "matched_delta_pct": float(changes.sum()),
               "delta_omitting_each_month_pct": {month.isoformat(): float(changes.loc[left.block_start.ne(month)].sum())
                                                for month in sorted(left.block_start.unique())}}
-    for name, rows in ((ARMS[0], left), (ARMS[1], right)):
+    for name, rows in zip(arms, (left, right), strict=True):
         result[name] = {"matched_book": holdout.costs.robust(rows),
                         "by_regime": {state: holdout.costs.robust(view) for state, view in rows.groupby("market_regime")},
                         "score_order": score_win_order(rows, "probability", ("market_regime",)),
