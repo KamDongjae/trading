@@ -11,6 +11,7 @@ import score_entry_binance_candle_funded_2025_label_training as training
 import score_entry_binance_candle_funded_2026_extreme_scores as extremes
 import score_entry_binance_candle_funded_combination_causal as causal
 import score_entry_binance_candle_funded_liquidity_loss_score as liquidity
+import score_entry_binance_candle_paid_loss_veto_paper as paper
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now
 from simulation_review import write_json
 
@@ -23,12 +24,11 @@ VETOES = ("closed_hour_volatility", "severe_probability", "tiered_loss")
 SEVERE, CATASTROPHIC, QUANTILE = -8., -20., .75
 
 
-def risk_forecast(past, future, cutoff):
-    if past.empty or future.signal_at.lt(cutoff).any():
-        raise ValueError("Loss estimates require earlier settled examples and a training cutoff before the forecast")
+def fit_risk(past, cutoff):
+    if past.empty:
+        raise ValueError("Loss estimates require earlier settled examples")
     fit = SCORE.fit_receipt(past, cutoff)
     _, weights = training.sample_weights(past)
-    result = future[["sd24"]].rename(columns={"sd24": "closed_hour_volatility"})
     bands = {side: np.select([past[payout].le(CATASTROPHIC), past[payout].le(SEVERE)], [2, 1], default=0)
              for side, payout in SIDES.items()}
     pooled = sum(np.bincount(target, weights=weights, minlength=3) for target in bands.values()) + .5
@@ -36,20 +36,26 @@ def risk_forecast(past, future, cutoff):
     prior_share = MIN_CALIBRATION / (weights.sum() + MIN_CALIBRATION)
     fit["pooled_band_prior"] = pooled.tolist()
     fit["pooled_prior_share"] = float(prior_share)
+    models = {}
     for side, target in bands.items():
         classes = tuple(int(value) for value in np.unique(target))
-        probability = np.zeros((len(future), 3))
-        if len(classes) == 1:
-            probability[:, classes[0]] = 1.
-        else:
-            fitted = SCORE.expansion.fit_label_model(past.assign(paid_loss=target), "paid_loss", sample_weight=weights, classes=classes)
-            with threadpool_limits(limits=1):
-                probability[:, list(classes)] = fitted.predict_proba(future[training.FEATURES])
-        probability = (1. - prior_share) * probability + prior_share * pooled
+        model = None if len(classes) == 1 else SCORE.expansion.fit_label_model(
+            past.assign(paid_loss=target), "paid_loss", sample_weight=weights, classes=classes)
+        models[side] = model, classes
+        fit[side] = {"losses_8_pct": int((target >= 1).sum()), "losses_20_pct": int((target == 2).sum()), "observed_bands": list(classes)}
+    return models, fit
+
+
+def risk_forecast(past, future, cutoff):
+    if future.signal_at.lt(cutoff).any():
+        raise ValueError("Loss estimates require a training cutoff before the forecast")
+    models, fit = fit_risk(past, cutoff)
+    result = future[["sd24"]].rename(columns={"sd24": "closed_hour_volatility"})
+    for side in SIDES:
+        probability = paper.band_probabilities(models, training.FEATURES, fit["pooled_band_prior"], fit["pooled_prior_share"], future, side)
         severe = probability[:, 1:].sum(axis=1)
         result[side + "_severe_probability"] = severe
         result[side + "_tiered_loss"] = -SEVERE * severe + (SEVERE - CATASTROPHIC) * probability[:, 2]
-        fit[side] = {"losses_8_pct": int((target >= 1).sum()), "losses_20_pct": int((target == 2).sum()), "observed_bands": list(classes)}
     return result, fit
 
 

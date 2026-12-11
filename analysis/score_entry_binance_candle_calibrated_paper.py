@@ -281,7 +281,7 @@ def summarize(paid, observed):
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
             comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
-            book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed):
+            book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed, loss_veto_path=expanded.loss_veto.PLAN):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -304,6 +304,8 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     expanded_plan = None
     expanded_scan = {"status": "outside_publication_window"}
     expanded_result = {"status": "not_registered"}
+    loss_veto_plan = None
+    loss_veto_scan = {"status": "not_registered"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -318,6 +320,13 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         except (*ERRORS, EOFError) as error:
             expanded_result = {"status": "unavailable", "detail": str(error)}
             expanded_plan = None
+        if expanded_plan is not None:
+            try:
+                loss_veto_plan = expanded.loss_veto.load(expanded_plan["metadata"], loss_veto_path)
+                if loss_veto_plan is not None:
+                    loss_veto_scan = {"status": "outside_publication_window"}
+            except (*ERRORS, EOFError) as error:
+                loss_veto_scan = {"status": "unavailable", "detail": str(error)}
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -367,6 +376,12 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                             expanded_scan["adaptive_threshold"] = expanded.adaptive.seal(db, expanded_plan["metadata"], signal, now, exchange_clock)
                                         except (*ERRORS, pd.errors.DatabaseError) as error:
                                             expanded_scan["adaptive_threshold"] = {"status": "unavailable", "detail": str(error)}
+                                        if loss_veto_plan is not None:
+                                            try:
+                                                loss_veto_scan = expanded.loss_veto.publish(db, loss_veto_plan, candidates["closed_candidate"],
+                                                                                           signal, now, exchange_clock)
+                                            except ERRORS as error:
+                                                loss_veto_scan = {"status": "unavailable", "detail": str(error)}
                         except ERRORS as error:
                             expanded_scan = {"status": "unavailable", "detail": str(error)}
                     if side_scan["status"] == "sealed_before_fill":
@@ -456,8 +471,13 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 expanded_timing = expanded_plan["metadata"]
                 expanded_errors = settle(db, expanded_timing["revision"], observed, now, ranged_quotes)
                 expanded_book = position_book(db, expanded_timing["revision"])
-                expanded_result = {**expanded.review(db, expanded_timing, expanded_book, observed, exchange_clock, exit_quotes, now=now),
+                expanded_result = {**expanded.review(db, expanded_timing, expanded_book, observed, exchange_clock, exit_quotes,
+                                                    now=now, loss_veto_plan=loss_veto_plan),
                                    "scan": expanded_scan, "retryable_pricing_errors": expanded_errors}
+                risk = expanded_result["paid_loss_veto"]
+                if loss_veto_plan is None and loss_veto_scan["status"] == "unavailable":
+                    risk.update(loss_veto_scan)
+                risk["scan"] = loss_veto_scan
             except (*ERRORS, AttributeError) as error:
                 expanded_result = {"status": "unavailable", "detail": str(error), "scan": expanded_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,

@@ -1378,6 +1378,9 @@ def expanded_exit_paper_snapshot(observer):
                                                 "by_regime": {state: regime_outcome(item) for state, item in adaptive["by_regime"].items()}}
         elif adaptive:
             snapshot["adaptive_thresholds"] = adaptive
+        risk = observer.get("paid_loss_veto")
+        if risk:
+            snapshot["paid_loss_veto"] = risk
     return snapshot
 
 

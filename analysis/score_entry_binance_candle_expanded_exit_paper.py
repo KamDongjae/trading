@@ -19,6 +19,7 @@ import score_entry_binance_candle_funded_calibrated_exits as exits
 import score_entry_binance_candle_funded_score_order_gate as ordering
 import score_entry_binance_candle_funding_exit_forward as quote_exit
 import score_entry_binance_candle_funding_paper_costs as funding
+import score_entry_binance_candle_paid_loss_veto_paper as loss_veto
 from score_entry_binance_funding_payments import cashflows, exit_funding_bounds, position_payments
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS paper_expanded_exit_outcome (
     PRIMARY KEY (revision, signal_at, policy),
     CHECK (optimistic_net_pct >= net_pct)
 );
-""" + direction.SCHEMA + adaptive.SCHEMA
+""" + direction.SCHEMA + adaptive.SCHEMA + loss_veto.SCHEMA
 
 
 def revision(metadata, model):
@@ -148,7 +149,7 @@ def close_position(row, events, observed, fetch, original_direction):
     return result, original_net
 
 
-def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=None, now=kst_now):
+def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=None, now=kst_now, loss_veto_plan=None):
     revision_key = timing["revision"]
     pairs = direction.paired_signals(db, timing)
     original_sides = pairs.original_direction.to_dict()
@@ -227,6 +228,13 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
         adaptive_report = adaptive.summarize(db, timing, fixed, pairs, observed, as_of=verification_as_of, receipts=receipts)
     except (*funding.ERRORS, sqlite3.Error, pd.errors.DatabaseError) as error:
         adaptive_report = {"status": "unavailable", "detail": str(error)}
+    risk_report = {"status": "not_registered"}
+    if loss_veto_plan is not None:
+        try:
+            paid_pairs = adaptive.verified_pairs(receipts, fixed, pairs, observed, verification_as_of)
+            risk_report = loss_veto.summarize(db, loss_veto_plan, paid_pairs, observed, verification_as_of)
+        except (*funding.ERRORS, sqlite3.Error, pd.errors.DatabaseError) as error:
+            risk_report = {"status": "unavailable", "detail": str(error)}
     return {"status": "collecting_outcomes" if len(book) else "awaiting_candidates", "revision": revision_key,
             "registered_at_kst": timing["registered_at_kst"], "sealed_forecasts": len(book), "reserved_positions": len(admitted),
             "earlier_exit_recipe_passed": timing["earlier_exit_recipe_passed"], "policies": timing["policies"],
@@ -234,7 +242,7 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
             "verified_reserved_positions": int(matched.loc[completed.index].sum()), "quote_errors": errors,
             "awaiting_verified_funding": len(pending_funding), "funding_status_examples": pending_funding[:8],
             "direction_comparison": direction.report(fixed, pairs, observed),
-            "adaptive_thresholds": adaptive_report, "all": sample.pop("all"), "by_regime": sample}
+            "adaptive_thresholds": adaptive_report, "paid_loss_veto": risk_report, "all": sample.pop("all"), "by_regime": sample}
 
 
 if __name__ == "__main__":
