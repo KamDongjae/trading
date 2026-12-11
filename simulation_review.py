@@ -816,6 +816,29 @@ def funded_four_hour_snapshot(root, slot):
                 for policy, regimes in policies.items()}}
 
 
+def btc_direction_replay_snapshot(root, btc):
+    path = root / "results" / "score_entry_binance_candle_funded_btc_direction_holdout.json"
+    try:
+        report = read_json(path)
+        if (report["score_revision"] != btc["revision"] or report["realized_win_floor"] != btc["score_floor"]
+                or any(report[key] != btc[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side"))):
+            return {"status": "different_model_or_costs"}
+        scopes = {}
+        for name, item in report["results"].items():
+            exact = item["all"]
+            scopes[name] = {"exact_funded_clocks": exact["exact_funded_clocks"],
+                            "direction_changes": exact["btc_direction_changes"],
+                            "direction_changes_at_55": exact["direction_changes_at_55"],
+                            "walk_forward": {policy: {**trial["all"]["verified"],
+                                                      "passes_55_profit_and_omissions": trial["passes_55_profit_and_omissions"]}
+                                             for policy, trial in item["walk_forward"].items()}}
+        return {"status": "evaluated", "source": path.relative_to(root).as_posix(), "results": scopes}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -844,6 +867,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
         if btc_comparison["status"] == "registered":
             btc_comparison.update({key: btc[key] for key in ("revision", "original_published", "paired_before_fill",
                                                             "paired_funded_count", "score_order")})
+            btc_comparison["direction_replay"] = btc_direction_replay_snapshot(root, btc)
             btc_comparison["by_regime"] = {state: {policy: outcome(sample) for policy, sample in policies.items()}
                                            for state, policies in btc["by_regime"].items()}
             direction = btc.get("direction_audit", {})

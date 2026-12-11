@@ -34,6 +34,30 @@ def funded_sides(rows):
     return known.assign(long_net=known.net_pct.where(side, reverse), short_net=reverse.where(side, known.net_pct))
 
 
+def preferred_side(rows):
+    use_long = rows.btc_long_probability.gt(rows.btc_short_probability) | (
+        rows.btc_long_probability.eq(rows.btc_short_probability) & rows.verdict.eq("LONG"))
+    return rows.assign(p_calibrated_long=rows.btc_long_probability, p_calibrated_short=rows.btc_short_probability,
+                       verdict=np.where(use_long, "LONG", "SHORT"), net_pct=rows.long_net.where(use_long, rows.short_net),
+                       probability=rows.btc_long_probability.where(use_long, rows.btc_short_probability))
+
+
+def compare(rows):
+    original = rows.assign(p_calibrated_long=rows.p_long, p_calibrated_short=rows.p_short)
+    btc = preferred_side(rows)
+    change = btc.verdict.ne(rows.verdict)
+    qualified = btc.loc[btc.probability.ge(TARGET)]
+    group = ("block_start", "market_regime", "verdict")
+    return {"exact_funded_clocks": len(rows), "btc_direction_changes": int(change.sum()),
+            "direction_changes_at_55": int(change.loc[qualified.index].sum()),
+            "original_net": model.AUDIT.quality(rows), "btc_direction_net": model.AUDIT.quality(btc),
+            "btc_direction_net_at_55": model.AUDIT.quality(qualified),
+            "delta_on_switched_clocks_pct": float((btc.net_pct - rows.net_pct).loc[change].sum()),
+            "original_forecast": model.JOINT.diagnostics(original), "btc_forecast": model.JOINT.diagnostics(btc),
+            "original_score_order": score_win_order(original, "probability", group),
+            "btc_score_order": score_win_order(btc, "probability", group)}
+
+
 def evaluate(paired):
     published = paired.dropna(subset=HEADS)
     if not published.empty:
@@ -46,25 +70,6 @@ def evaluate(paired):
     outcomes = funded_sides(bank)
     if (outcomes.long_net.gt(0.) & outcomes.short_net.gt(0.)).any():
         raise ValueError("Both sides cannot have a positive net return on the same fully priced contract")
-
-    def compare(rows):
-        original = rows.assign(p_calibrated_long=rows.p_long, p_calibrated_short=rows.p_short)
-        btc_long = rows.btc_long_probability.gt(rows.btc_short_probability)
-        use_long = btc_long | (rows.btc_long_probability.eq(rows.btc_short_probability) & rows.verdict.eq("LONG"))
-        btc = rows.assign(p_calibrated_long=rows.btc_long_probability, p_calibrated_short=rows.btc_short_probability,
-                          verdict=np.where(use_long, "LONG", "SHORT"), net_pct=rows.long_net.where(use_long, rows.short_net),
-                          probability=rows.btc_long_probability.where(use_long, rows.btc_short_probability))
-        change = btc.verdict.ne(rows.verdict)
-        qualified = btc.loc[btc.probability.ge(TARGET)]
-        group = ("block_start", "market_regime", "verdict")
-        return {"exact_funded_clocks": len(rows), "btc_direction_changes": int(change.sum()),
-                "direction_changes_at_55": int(change.loc[qualified.index].sum()),
-                "original_net": model.AUDIT.quality(rows), "btc_direction_net": model.AUDIT.quality(btc),
-                "btc_direction_net_at_55": model.AUDIT.quality(qualified),
-                "delta_on_switched_clocks_pct": float((btc.net_pct - rows.net_pct).loc[change].sum()),
-                "original_forecast": model.JOINT.diagnostics(original), "btc_forecast": model.JOINT.diagnostics(btc),
-                "original_score_order": score_win_order(original, "probability", group),
-                "btc_score_order": score_win_order(btc, "probability", group)}
 
     return {"published_both_heads": len(published), "legacy_single_head_clocks": len(paired) - len(published),
             "disjoint_clocks": len(bank), "results": compare(outcomes),
