@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import cache
 import json
 import sqlite3
 from pathlib import Path
@@ -14,6 +15,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
 import score_entry_binance_candle_funded_calibrated_transfer as study
 import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
@@ -110,10 +112,10 @@ def read_flow(symbol, signal):
     return breadth.rotation.clean_hours(bars)
 
 
-def find_candidate(plan, signal, catalog, frames):
+def find_candidate(plan, signal, catalog, frames, *, paired=False):
     state, coverage = market_regime(frames, signal - HOUR)
     if state not in study.CALIBRATION.STATES:
-        return None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
+        return None, None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
     subtype_file = hourly.feed.history_source / "_subtypes.json"
     types = json.loads(subtype_file.read_text(encoding="utf-8-sig")) if subtype_file.is_file() else {}
     earliest = hourly.feed.milliseconds(signal - FLOW_HOURS * HOUR)
@@ -142,37 +144,55 @@ def find_candidate(plan, signal, catalog, frames):
             "contracts": len(symbols), "closed_histories": len(latest), "failed_contracts": len(failed),
             "failure_examples": dict(list(failed.items())[:4])}
     if failed or "BTCUSDT" not in latest:
-        return None, info
+        return None, None, info
     btc = latest["BTCUSDT"][["r4", "r24"]].rename(columns={"r4": "btc_r4", "r24": "btc_r24"})
     liquid = [features.assign(signal_at=signal, market_regime=state, contract=symbol, ticker=symbols[symbol],
                               origin=study.ORIGIN.LIQUID, long_net=np.nan, short_net=np.nan)
               for symbol, features in latest.items() if features.typical.iat[0] >= study.DENSE.market.MIN_QUOTE]
     if not liquid:
-        return None, {**info, "status": "no_liquid_candidates"}
+        return None, None, {**info, "status": "no_liquid_candidates"}
     rows = study.DENSE.market_inputs(pd.concat(liquid, ignore_index=True), btc).dropna(subset=study.DENSE.FEATURES)
     if rows.empty:
-        return None, {**info, "status": "no_complete_features"}
+        return None, None, {**info, "status": "no_complete_features"}
     with threadpool_limits(limits=1):
         scores = study.fixed_calibration(study.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
     choice = scores.sort_values(["probability", "contract"], ascending=[False, True]).iloc[0]
-    return choice, {**info, "status": "scored", "scored_candidates": len(scores), "unmapped_active_contracts": len(active - catalog.keys())}
+    contender = study.rank_liquidity(study.near_score_pool(scores, choice)) if paired and choice.probability >= TARGET else None
+    return choice, contender, {**info, "status": "scored", "scored_candidates": len(scores), "unmapped_active_contracts": len(active - catalog.keys())}
 
 
-def publish(db, plan, row, signal, now, exchange_clock):
+def publish(db, plan, row, signal, now, exchange_clock, *, comparison=None, contender=None):
     timing = plan["metadata"]
     fill = signal + pd.Timedelta(minutes=timing["entry_delay_minutes"])
     close = fill + pd.Timedelta(minutes=timing["hold_minutes"])
     key = timing["revision"], signal.isoformat()
     if not pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < fill:
         return "outside_publication_window"
-    with db:
+    def record(revision, selected):
         db.execute("""INSERT OR IGNORE INTO calibrated_paper_signal
                     (revision, signal_at, fill_at, complete_at, market_regime, contract, ticker, verdict, probability, p_long, p_short)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                   (*key, fill.isoformat(), close.isoformat(), row.market_regime, row.contract, row.ticker, row.verdict,
-                    float(row.probability), float(row.p_calibrated_long), float(row.p_calibrated_short)))
-    previous = db.execute("SELECT sealed_at FROM calibrated_paper_signal WHERE revision=? AND signal_at=?", key).fetchone()
-    if previous[0] is not None:
+                   (revision, key[1], fill.isoformat(), close.isoformat(), selected.market_regime, selected.contract,
+                    selected.ticker, selected.verdict, float(selected.probability), float(selected.p_calibrated_long),
+                    float(selected.p_calibrated_short)))
+
+    comparison_revision = None
+    with db:
+        record(key[0], row)
+        original = db.execute("SELECT * FROM calibrated_paper_signal WHERE revision=? AND signal_at=?", key).fetchone()
+        if comparison is not None and contender is not None and pd.Timestamp(comparison["registered_at_kst"]) < signal:
+            same_context = contender.verdict == original["verdict"] and contender.market_regime == original["market_regime"]
+            within_band = (contender.probability >= TARGET
+                           and original["probability"] - study.LIQUIDITY_SCORE_BAND - 1e-12 <= contender.probability <= original["probability"] + 1e-12)
+            if same_context and within_band:
+                comparison_revision = comparison["revision"]
+                record(comparison_revision, contender)
+    pending = original["sealed_at"] is None
+    if comparison_revision is not None:
+        paired = db.execute("SELECT sealed_at FROM calibrated_paper_signal WHERE revision=? AND signal_at=?",
+                            (comparison_revision, key[1])).fetchone()
+        pending = pending or paired["sealed_at"] is None
+    if not pending:
         return "sealed_before_fill"
     sealed = max(now(), exchange_clock())
     if sealed >= fill:
@@ -183,6 +203,10 @@ def publish(db, plan, row, signal, now, exchange_clock):
                     AND earlier.admitted=1 AND earlier.complete_at>?) THEN 1 ELSE 0 END
                     WHERE revision=? AND signal_at=? AND sealed_at IS NULL""",
                    (sealed.isoformat(), timing["score_floor"], *key, fill.isoformat(), *key))
+        if comparison_revision is not None:
+            db.execute("""UPDATE calibrated_paper_signal SET sealed_at=?, admitted=(SELECT admitted FROM calibrated_paper_signal
+                        WHERE revision=? AND signal_at=?) WHERE revision=? AND signal_at=? AND sealed_at IS NULL""",
+                       (sealed.isoformat(), *key, comparison_revision, key[1]))
     return "sealed_before_fill"
 
 
@@ -212,7 +236,7 @@ def settle(db, revision, observed, now, fetch):
     return errors
 
 
-def summarize(db, revision, observed, exchange_clock):
+def funded_book(db, revision, observed, exchange_clock):
     book = pd.read_sql_query("""SELECT *, fill_at AS timestamp FROM calibrated_paper_signal
                              WHERE revision=? AND sealed_at IS NOT NULL ORDER BY signal_at""", db, params=(revision,))
     for key in ("signal_at", "timestamp", "complete_at", "sealed_at", "settled_at"):
@@ -221,6 +245,10 @@ def summarize(db, revision, observed, exchange_clock):
     verified = funding.settled_funding(book, windows)
     paid = book.drop(columns="net_pct").join(verified[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
     paid["block_start"] = paid.signal_at.dt.to_period("M").dt.start_time
+    return paid
+
+
+def summarize(paid, observed):
     states = {}
     for regime in study.CALIBRATION.STATES:
         rows = paid.loc[paid.market_regime.eq(regime)]
@@ -232,7 +260,8 @@ def summarize(db, revision, observed, exchange_clock):
     return {"published_before_fill": len(paid), "settled_with_funding": int(paid.net_pct.notna().sum()), "market_regimes": states}
 
 
-def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT):
+def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
+            comparison_path=liquidity.REGISTRATION):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -240,20 +269,35 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     if (timing["fee_per_side"], timing["slippage_per_side"]) != (FEE, SLIP):
         raise ValueError("The paper journal costs differ from the registered research costs")
     status = {"status": "outside_publication_window"}
+    comparison = None
+    comparison_result = {"status": "not_registered"}
+    try:
+        comparison = liquidity.load(timing, comparison_path)
+    except ERRORS as error:
+        comparison_result = {"status": "unavailable", "detail": str(error)}
     with closing(sqlite3.connect(journal, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA + funding.SCHEMA)
         if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
             try:
-                choice, status = find_candidate(plan, signal, catalog, frames)
+                choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None)
                 if choice is not None:
-                    status["status"] = publish(db, plan, choice, signal, now, exchange_clock)
+                    status["status"] = publish(db, plan, choice, signal, now, exchange_clock, comparison=comparison, contender=contender)
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
         observed = min(now(), exchange_clock())
-        errors = settle(db, timing["revision"], observed, now, quote)
+        cached_quote = cache(quote)
+        errors = settle(db, timing["revision"], observed, now, cached_quote)
+        baseline = funded_book(db, timing["revision"], observed, exchange_clock)
+        if comparison is not None:
+            try:
+                errors.extend(settle(db, comparison["revision"], observed, now, cached_quote))
+                alternative = funded_book(db, comparison["revision"], observed, exchange_clock)
+                comparison_result = liquidity.summarize(comparison, baseline, alternative)
+            except ERRORS as error:
+                comparison_result = {"status": "unavailable", "detail": str(error)}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
-                  **summarize(db, timing["revision"], observed, exchange_clock)}
+                  **summarize(baseline, observed), "liquidity_comparison": comparison_result}
     write_json(output, result)
     return result
 
@@ -262,17 +306,23 @@ def registration_cli():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--register", action="store_true")
+    mode.add_argument("--register-liquidity", action="store_true")
     mode.add_argument("--scan-only", action="store_true")
     for name in ("proposal-cache", "expanded-cache", "funding-cache", "receipts"):
         parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
+    if args.register_liquidity:
+        record = liquidity.register(joblib.load(PLAN)["metadata"])
+        print("Registered liquidity comparison", record["revision"], record["registered_at_kst"], flush=True)
+        return
     if args.scan_only:
         saved = joblib.load(hourly.CACHE)
         signal = saved["frames"]["BTC"].index.max() + HOUR
         catalog, _, _ = hourly.feed.metadata()
-        choice, status = find_candidate(joblib.load(PLAN), signal, catalog, saved["frames"])
+        choice, contender, status = find_candidate(joblib.load(PLAN), signal, catalog, saved["frames"], paired=True)
         print(json.dumps({"signal_at": signal.isoformat(), **status, "choice": choice.contract if choice is not None else None,
-                          "score": float(choice.probability) if choice is not None else None}), flush=True)
+                          "score": float(choice.probability) if choice is not None else None,
+                          "liquidity_choice": contender.contract if contender is not None else None}), flush=True)
         return
     if any(getattr(args, key) is None for key in ("proposal_cache", "expanded_cache", "funding_cache", "receipts")):
         parser.error("registration requires the earlier proposal, funding, and settlement archives")

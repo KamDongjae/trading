@@ -21,6 +21,7 @@ ROTATION, DENSE = FRESH.ROTATION, FRESH.DENSE
 OUT = frontier.OUT.with_stem("score_entry_binance_candle_funded_calibrated_transfer")
 WIDE_PER_REGIME = 128
 COMPARISONS_PER_CELL = 24
+LIQUIDITY_SCORE_BAND = .05
 FIELDS = [*FRESH.FIELDS, "cohort", "origin", "original_side", "probability", "p_calibrated_long", "p_calibrated_short", "p_long", "p_short"]
 
 
@@ -37,6 +38,25 @@ def fixed_calibration(rows, fit):
     size = ORIGIN.adjusted(base, heads["movement"], "move_probability", keys)
     long = ORIGIN.adjusted(base, heads["direction"], "long_given_move", keys)
     return CALIBRATION.published_scores(base, size, long)
+
+
+def score_for_side(rows, side):
+    long = side == "LONG"
+    return rows.assign(verdict=side, probability=rows.p_calibrated_long if long else rows.p_calibrated_short,
+                       estimated_severe_loss=rows.p_large_long_loss if long else rows.p_large_short_loss)
+
+
+def near_score_pool(rated, current):
+    same_side = score_for_side(rated, current.verdict)
+    close_to_best = same_side.probability.ge(current.probability - LIQUIDITY_SCORE_BAND - 1e-12)
+    near = same_side.loc[same_side.probability.ge(TARGET) & close_to_best]
+    if not near.contract.eq(current.contract).any():
+        raise ValueError("The alternate pool must include the original high-score contract")
+    return near
+
+
+def rank_liquidity(near):
+    return near.sort_values(["typical", "probability", "contract"], ascending=[False, False, True]).iloc[0]
 
 
 def earlier_calibration(tape, costs, references):

@@ -83,6 +83,7 @@ RETURN_REVIEW_FOCUS = (
     "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
     "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
     "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
+    "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
 )
@@ -791,10 +792,23 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                            "win_loss_pairs": item["score_order"]["win_loss_pairs"],
                            "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
                    for state, item in report["market_regimes"].items()}
+        paired = report.get("liquidity_comparison", {})
+        liquidity = {"status": paired.get("status", "not_registered")}
+        if liquidity["status"] == "registered":
+            liquidity["revision"] = paired["revision"]
+            liquidity["by_regime"] = {state: {
+                **{key: item.get(key) for key in ("baseline_admissions", "paired_before_entry", "matched_funded_count",
+                                                  "unpaired_baseline", "changed_contract", "net_delta_pct", "losses_avoided",
+                                                  "passes_realized_55_and_positive_net_after_omissions")},
+                "before_win_pct": item["before"]["verified"].get("win_pct"),
+                "after_win_pct": item["after"]["verified"].get("win_pct"),
+                "after_total_net_pct": item["after"]["verified"].get("sum_net_pct")}
+                for state, item in paired["by_regime"].items()}
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
-                "published_before_fill": report["published_before_fill"], "by_regime": regimes}
+                "published_before_fill": report["published_before_fill"], "by_regime": regimes,
+                "liquidity_comparison": liquidity}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

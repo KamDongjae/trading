@@ -18,7 +18,7 @@ from simulation_review import write_json
 
 FRESH, AUDIT = study.FRESH, study.AUDIT
 OUT = study.OUT.with_stem("score_entry_binance_candle_funded_calibrated_pair_selection")
-BAND = .05
+BAND = study.LIQUIDITY_SCORE_BAND
 TREND = {"up": "LONG", "surge": "LONG", "down": "SHORT", "crash": "SHORT"}
 RULES = ("near_score_liquidity", "near_score_lower_tail", "market_direction_diagnostic")
 FIELDS = [*study.FIELDS, "typical", "estimated_severe_loss"]
@@ -42,25 +42,16 @@ def inputs(path):
     return old, plan, {**settings, "baseline_sha256": sha256(raw).hexdigest()}
 
 
-def same_direction(rows, side):
-    long = side == "LONG"
-    return rows.assign(verdict=side, probability=rows.p_calibrated_long if long else rows.p_calibrated_short,
-                       estimated_severe_loss=rows.p_large_long_loss if long else rows.p_large_short_loss)
-
-
 def rank(batch, field, ascending):
     return batch.sort_values([field, "probability", "contract"], ascending=[ascending, False, True]).iloc[0]
 
 
 def choose(batch, current):
-    same_side = same_direction(batch, current.verdict)
-    near = same_side.loc[same_side.probability.ge(max(TARGET, current.probability - BAND) - 1e-12)]
-    if near.empty or not near.contract.eq(current.contract).any():
-        raise ValueError("An alternative pool must include the initially selected contract")
+    near = study.near_score_pool(batch, current)
     direction = TREND.get(current.market_regime)
-    return {"near_score_liquidity": rank(near, "typical", False),
+    return {"near_score_liquidity": study.rank_liquidity(near),
             "near_score_lower_tail": rank(near, "estimated_severe_loss", True),
-            "market_direction_diagnostic": (rank(same_direction(batch, direction), "probability", False) if direction else
+            "market_direction_diagnostic": (rank(study.score_for_side(batch, direction), "probability", False) if direction else
                                             near.loc[near.contract.eq(current.contract)].iloc[0])}
 
 
