@@ -53,9 +53,12 @@ def register(base, *, path=REGISTRATION, source=SOURCE, now=kst_now):
 
 def match(before, after):
     shared = before.signal_at.isin(after.signal_at)
-    tests = paired.matched_comparison(after, before.loc[shared])
-    ordered = score_win_order(pd.concat([before.loc[shared], after], ignore_index=True), "probability", ("signal_at", "verdict"))
-    verified = before.loc[shared].set_index("signal_at").net_pct.notna()
+    matched = before.loc[shared]
+    # Empty journals can have different timestamp resolutions even though neither contains an entry or exit.
+    tested = matched.iloc[:0] if after.empty else after
+    tests = paired.matched_comparison(tested, matched)
+    ordered = score_win_order(pd.concat([matched, tested], ignore_index=True), "probability", ("signal_at", "verdict"))
+    verified = matched.set_index("signal_at").net_pct.notna()
     exact = after.loc[after.signal_at.isin(verified.index[verified])].dropna(subset=["net_pct"])
     return {**tests, "baseline_admissions": len(before), "paired_before_entry": len(after), "unpaired_baseline": int((~shared).sum()),
             "score_order": ordered, "passes_realized_55_and_positive_net_after_omissions": (
