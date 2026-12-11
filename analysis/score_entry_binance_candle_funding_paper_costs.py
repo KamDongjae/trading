@@ -101,7 +101,7 @@ def weekly_exit_comparison(book, proof, payments, observed, journal):
         return {"status": "unavailable", "detail": str(failure)}
 
 
-def payment_windows(db, rows, observed, exchange_clock, fetch):
+def payment_windows(db, rows, observed, exchange_clock, fetch, *, cached_only=False):
     windows = {(row.contract, row.signal_at.isoformat(), row.complete_at.isoformat()): row
                for row in rows.itertuples() if pd.notna(row.settled_at)}
     results, pending = {}, []
@@ -123,7 +123,7 @@ def payment_windows(db, rows, observed, exchange_clock, fetch):
         pending.append((cached["attempted_at"] if cached is not None else "", key))
         results[key] = (None, "waiting_for_funding_query")
     candidates = [(attempt, key) for attempt, key in pending if windows[key].complete_at + READY_LAG <= observed]
-    if not candidates:
+    if cached_only or not candidates:
         return results
     try:
         as_of = min(observed, exchange_clock())

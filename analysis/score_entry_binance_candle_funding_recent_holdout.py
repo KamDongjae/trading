@@ -83,7 +83,7 @@ def acquire(symbol, signal, observed, periods, *, ranges):
                 raise
 
 
-def replay(control, plan, candidates, observed):
+def replay(control, plan, candidates, observed, *, include_pair_inputs=False):
     entry_min = int(COMBINED.ENTRY / COMBINED.MINUTE)
     hold_min = int(COMBINED.HOLD / COMBINED.MINUTE)
     tasks = sorted({(signal, contract) for signal, _, _, rows in candidates
@@ -143,6 +143,9 @@ def replay(control, plan, candidates, observed):
                        "cost_move_probability": cost_move, "direction_probability": conditional,
                        "opposite_direction_net_pct": float(net.iat[1]), "monthly_eligible": bool(eligible), "monthly_decision": reason,
                        "applied_funding_weight": float(choice.applied_weight), "strength_probe_violations": violations})
+        if include_pair_inputs:
+            output[-1].update(contract=choice.contract, atr_pct=float(choice.atr_pct),
+                              prefill_move_pct=float(choice.signed_four) * (-1 if choice.short_origin else 1))
     return pd.DataFrame(output), errors
 
 
