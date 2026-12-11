@@ -79,8 +79,8 @@ def joint_loss(params, prior, movement, direction, labels, weights, pairs, order
     return float(target), derivative + penalty * params
 
 
-def fit(rows, order_weight):
-    movement, direction = design(rows)
+def fit(rows, order_weight, *, design_fn=design):
+    movement, direction = design_fn(rows)
     penalty = np.full(movement.shape[1] + direction.shape[1], 2. * MIN_CALIBRATION)
     penalty[[0, movement.shape[1]]] = .5 * MIN_CALIBRATION
     initial = np.zeros(len(penalty))
@@ -97,8 +97,8 @@ def fit(rows, order_weight):
     return result.x, {"LONG" if side == 1 else "SHORT": len(values[0]) for side, values in pairs.items()}
 
 
-def score(rows, params, method):
-    z = joint.logits(joint.raw_logits(rows), *design(rows), params)
+def score(rows, params, method, *, design_fn=design):
+    z = joint.logits(joint.raw_logits(rows), *design_fn(rows), params)
     probability = np.exp(z - logsumexp(z, axis=1, keepdims=True))
     long, short = probability[:, 1], probability[:, 2]
     go_long = long >= short
