@@ -1245,6 +1245,29 @@ def disagreement_calibration_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def adaptive_threshold_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_adaptive_threshold_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        current = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (current is not None and current != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def stats(item):
+            values = item["paid"]
+            return {**{key: values[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    "score_order_pct": item["score_order"]["score_order_pct"], "passes_forward_validation": item["passes_forward_validation"]}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "passes_all_samples": report["passes_all_samples"],
+                "by_scope": {scope: {name: {"seed_clocks": arm["seed_clocks"], "test_clocks": arm["test_clocks"],
+                                              "first_qualified_rule": arm["first_qualified_rule"], "adaptive": stats(arm["adaptive"]["overall"]),
+                                              "fixed": {policy: stats(item) for policy, item in arm["fixed_policies"].items()}}
+                                     for name, arm in modes.items()} for scope, modes in report["by_scope"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1386,6 +1409,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "disagreement_calibration": disagreement_calibration_snapshot(root, report),
+                "adaptive_threshold_replay": adaptive_threshold_replay_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
