@@ -79,7 +79,7 @@ def earlier_calibration(tape, costs, references):
     return fit, {"report_sha256": sha256(raw).hexdigest(), "reproduced_calibrated_scores": len(replayed)}
 
 
-def unused_clocks(args, tape, refs, observed):
+def unused_clocks(args, tape, refs, observed, *, per_regime=WIDE_PER_REGIME, salt="binance-calibrated-transfer-2026-v1"):
     blocked, sources = FRESH.prior_windows(args, tape, refs, observed)
     proposals, original = FRESH.archived_calendar(args, refs, ORIGIN.BEFORE_2026.year)
     legacy = DENSE.windows.separate_from(original, blocked)
@@ -94,8 +94,7 @@ def unused_clocks(args, tape, refs, observed):
     timeline = timeline.loc[timeline.complete_at.lt(close_limit)]
     wide_exclusion = FRESH.past_ranges.merge_windows(pd.concat([blocked, proposals], ignore_index=True))
     available = DENSE.windows.separate_from(timeline, wide_exclusion)
-    clocks, wide_counts = FRESH.HOLDOUT.sample_clocks(available, wide_exclusion, per_state=WIDE_PER_REGIME,
-                                                     salt="binance-calibrated-transfer-2026-v1")
+    clocks, wide_counts = FRESH.HOLDOUT.sample_clocks(available, wide_exclusion, per_state=per_regime, salt=salt)
     wide = available.loc[available.signal_at.isin(clocks)].copy()
     wide["block_start"] = wide.signal_at.dt.to_period("M").dt.start_time
     return legacy, wide, {"earlier_exclusions": sources, "original_slots_available": legacy.market_regime.value_counts().to_dict(),
