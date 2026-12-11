@@ -152,15 +152,19 @@ def validated_threshold(history):
     return {"net_score_floor": threshold, "earlier_retained": retained, "worst_month_omission_gain_pct": worst_month_gain}
 
 
-def walk(scored, test, training_cohorts):
+def walk(scored, test, training_cohorts, *, rule_cache=None):
     archive = scored.loc[scored.cohort.isin(training_cohorts)]
+    rules = {} if rule_cache is None else rule_cache
     trades, audit = [], []
     for month, due in test.groupby("block_start"):
         previous = admission.in_scope(archive, month)
         decisions = {}
         for (regime, side), batch in due.groupby(["market_regime", "verdict"]):
             sample = previous.loc[previous.market_regime.eq(regime) & previous.verdict.eq(side)]
-            certified = validated_threshold(sample)
+            key = (month, regime, side)
+            if key not in rules:
+                rules[key] = validated_threshold(sample)
+            certified = rules[key]
             if certified is not None:
                 trades.append(batch.loc[batch.net_score.ge(certified["net_score_floor"])])
             decisions[f"{regime}/{side}"] = {"earlier_positions": len(sample), "rule": certified}

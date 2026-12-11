@@ -106,17 +106,19 @@ def matrix(rows, fields, base):
     return intercepts.join(rows[list(fields)])
 
 
-def rolling(tape):
+def rolling(tape, *, feature_sets=None, evaluation_start=FIRST):
     source = tape.loc[tape.cohort.isin([TRAIN, NATIVE])]
+    if feature_sets is None:
+        feature_sets = {"price_only": PRICE_FIELDS, "price_and_oi": OI_FIELDS, "price_oi_and_build": BUILD_FIELDS}
     scores, receipts = [], []
     for month, future in tape.groupby("block_start"):
-        if month < FIRST:
+        if evaluation_start is not None and month < evaluation_start:
             continue
         prior = admission.in_scope(source, month)
         losses = prior.loc[prior.net_pct.le(0)].assign(severe=lambda rows: rows.net_pct.le(downside.LOSS))
         base = (losses.severe.sum() + .5) / (len(losses) + 1.)
         forecasts, fits = {}, {}
-        for key, fields in (("price_only", PRICE_FIELDS), ("price_and_oi", OI_FIELDS), ("price_oi_and_build", BUILD_FIELDS)):
+        for key, fields in feature_sets.items():
             def design(rows, head, context):
                 return matrix(rows, fields, base)
 
