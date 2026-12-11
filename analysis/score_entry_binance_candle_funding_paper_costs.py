@@ -271,6 +271,30 @@ def summarize(book, payments, proof, observed):
             "recent": detail.where(detail.notna(), None).to_dict("records")}
 
 
+def forward_calendar_evidence(before, after, added, *, complete, displaced):
+    delta = float(after.net_pct.sum() - before.net_pct.sum()) if complete and len(after) else None
+    omissions = {}
+    if delta is not None:
+        for week in sorted(set(before.week) | set(after.week)):
+            kept_before = before.loc[before.week.ne(week)]
+            kept_after = after.loc[after.week.ne(week)]
+            kept_added = added.loc[added.week.ne(week)]
+            omissions[week.isoformat()] = {
+                "net_delta_vs_official_pct": float(kept_after.net_pct.sum() - kept_before.net_pct.sum()),
+                "added_only": observed_target(kept_added.net_pct),
+                "whole_candidate": observed_target(kept_after.net_pct),
+            }
+    supported = (len(added) >= MIN_CALIBRATION and added.week.nunique() >= 3 and delta is not None and delta > 0.
+                 and not displaced
+                 and observed_target(added.net_pct)["meets_55_and_positive_net_in_this_sample"]
+                 and observed_target(after.net_pct)["meets_55_and_positive_net_in_this_sample"]
+                 and all(item["net_delta_vs_official_pct"] > 0.
+                         and item["added_only"]["meets_55_and_positive_net_in_this_sample"]
+                         and item["whole_candidate"]["meets_55_and_positive_net_in_this_sample"]
+                         for item in omissions.values()))
+    return delta, omissions, bool(supported)
+
+
 def compare_direction_calendar(books, audits, payments, control, plans, observed, journal, *, trial=None, cutoff=None):
     provisional = trial is not None and plans[trial["funding_revision"]]["metadata"].get("role") == continuity.ROLE
     primary = "continuity" if provisional else "official"
@@ -297,21 +321,8 @@ def compare_direction_calendar(books, audits, payments, control, plans, observed
     before, after = (funded[name] for name in names)
     added = after if provisional else funded["added_conditional"]
     complete = not any(summary[name]["due_without_verified_funding"] for name in names)
-    delta = float(after.net_pct.sum() - before.net_pct.sum()) if complete and len(after) else None
-    omissions = {}
-    if delta is not None:
-        for week in sorted(set(before.week) | set(after.week)):
-            kept_before = before.loc[before.week.ne(week)]
-            kept_after = after.loc[after.week.ne(week)]
-            kept_added = added.loc[added.week.ne(week)]
-            omissions[week.isoformat()] = {"net_delta_vs_official_pct": float(kept_after.net_pct.sum() - kept_before.net_pct.sum()),
-                                          "added_only": observed_target(kept_added.net_pct)}
-    supported = (len(added) >= MIN_CALIBRATION and added.week.nunique() >= 3 and delta is not None and delta > 0.
-                 and not len(groups["displaced_official"])
-                 and observed_target(added.net_pct)["meets_55_and_positive_net_in_this_sample"]
-                 and summary[names[1]]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
-                 and all(item["net_delta_vs_official_pct"] > 0. and item["added_only"]["meets_55_and_positive_net_in_this_sample"]
-                         for item in omissions.values()))
+    delta, omissions, supported = forward_calendar_evidence(before, after, added, complete=complete,
+                                                             displaced=len(groups["displaced_official"]))
     if provisional:
         weeks = {week: {"net_delta_vs_raw_55_pct": item["net_delta_vs_official_pct"], "conditional": item["added_only"]}
                  for week, item in omissions.items()}
