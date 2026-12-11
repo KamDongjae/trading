@@ -846,6 +846,12 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                                                             "paired_funded_count", "score_order")})
             btc_comparison["by_regime"] = {state: {policy: outcome(sample) for policy, sample in policies.items()}
                                            for state, policies in btc["by_regime"].items()}
+            adaptive = btc.get("adaptive", {})
+            btc_comparison["adaptive"] = {"status": adaptive.get("status", "not_registered")}
+            if adaptive.get("status") == "observing":
+                btc_comparison["adaptive"].update({key: adaptive[key] for key in (
+                    "decisions_before_fill", "admitted", "latest_by_regime_and_side")})
+                btc_comparison["adaptive"]["by_regime"] = {state: outcome(item) for state, item in adaptive["by_regime"].items()}
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,

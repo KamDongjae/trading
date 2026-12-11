@@ -15,6 +15,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_btc_adaptive_paper as btc_adaptive
 import score_entry_binance_candle_btc_payoff_paper as btc_payoff
 import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
 import score_entry_binance_candle_funded_calibrated_transfer as study
@@ -277,6 +278,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     btc_plan = None
     btc_result = {"status": "not_registered"}
     btc_scan = {"status": "outside_publication_window"}
+    adaptive_scan = {"status": "outside_publication_window"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -287,7 +289,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
-                db.executescript(btc_payoff.SCHEMA)
+                db.executescript(btc_payoff.SCHEMA + btc_adaptive.SCHEMA)
         except ERRORS as error:
             btc_result = {"status": "unavailable", "detail": str(error)}
             btc_plan = None
@@ -303,6 +305,11 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                                                                            min_hours=btc_payoff.MIN_HOURS))
                         except ERRORS as error:
                             btc_scan = {"status": "source_unavailable", "detail": str(error)}
+                        if btc_scan["status"] == "sealed_before_fill":
+                            try:
+                                adaptive_scan = btc_adaptive.publish(db, btc_plan, signal, now, exchange_clock)
+                            except ERRORS as error:
+                                adaptive_scan = {"status": "unavailable", "detail": str(error)}
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
         observed = min(now(), exchange_clock())
@@ -311,9 +318,16 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         baseline = funded_book(db, timing["revision"], observed, exchange_clock)
         if btc_plan is not None:
             try:
-                btc_result = {**btc_payoff.summarize(db, btc_plan, baseline, observed), "scan": btc_scan}
+                prospective, pairs = btc_payoff.paired_book(db, btc_plan, baseline)
+                btc_result = {**btc_payoff.summarize(btc_plan, prospective, pairs, observed), "scan": btc_scan}
             except ERRORS as error:
                 btc_result = {"status": "unavailable", "detail": str(error), "scan": btc_scan}
+            else:
+                try:
+                    btc_adaptive.record_outcomes(db, btc_plan["metadata"]["revision"], pairs, max(now(), observed))
+                    btc_result["adaptive"] = {**btc_adaptive.summarize(db, btc_plan, pairs, observed), "scan": adaptive_scan}
+                except ERRORS as error:
+                    btc_result["adaptive"] = {"status": "unavailable", "detail": str(error), "scan": adaptive_scan}
         if comparison is not None:
             try:
                 errors.extend(settle(db, comparison["revision"], observed, now, cached_quote))

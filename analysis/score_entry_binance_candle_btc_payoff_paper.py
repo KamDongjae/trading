@@ -9,7 +9,6 @@ from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
 import score_entry_binance_candle_funded_btc_payoff as model
-import score_entry_binance_candle_funded_btc_payoff_holdout as holdout
 import score_entry_binance_candle_funding_paper_costs as funding
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now, score_win_order
 
@@ -19,7 +18,6 @@ COSTS = ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minut
 HOURS = model.btc.LOOKBACK + 5
 MIN_HOURS = model.btc.MIN_HOURS + 5
 RULE = "btc_adjusted_probability_and_past_calibrated_payoff"
-POLICIES = ("original_55", "btc_55", "btc_55_and_positive_payoff")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS btc_payoff_paper_forecast (
     revision TEXT NOT NULL,
@@ -53,9 +51,11 @@ def load(base, path=PLAN):
 def register(base, path=PLAN):
     if path.is_file():
         return load(base, path)
+    from score_entry_binance_candle_funded_btc_payoff_holdout import OUT as holdout_report
+
     historical = model.OUT.read_bytes()
     replay = json.loads(historical)
-    independent = holdout.OUT.read_bytes()
+    independent = holdout_report.read_bytes()
     evidence = json.loads(independent)
     if (evidence["status"] != "settled" or evidence["prior_btc_payoff_report_sha256"] != sha256(historical).hexdigest()
             or base["score_floor"] != TARGET or any(replay[key] != base[key] for key in COSTS)):
@@ -135,7 +135,7 @@ def publish(db, plan, choice, signal, now, exchange_clock, read_hours):
     return {"status": "sealed_before_fill", **dict(saved)}
 
 
-def summarize(db, plan, baseline, observed):
+def paired_book(db, plan, baseline):
     metadata = plan["metadata"]
     forecasts = pd.read_sql_query("""SELECT signal_at, sealed_at AS btc_sealed_at, contract, verdict, btc_probability, expected_net
                                     FROM btc_payoff_paper_forecast WHERE revision=? AND baseline_revision=?""",
@@ -147,6 +147,11 @@ def summarize(db, plan, baseline, observed):
     if (not paired.btc_sealed_at.lt(paired.timestamp).all() or not paired.btc_sealed_at.ge(paired.sealed_at).all()
             or len(paired) != len(forecasts)):
         raise ValueError("Every BTC observation must point to the same pre-fill sealed position")
+    return prospective, paired
+
+
+def summarize(plan, prospective, paired, observed):
+    metadata = plan["metadata"]
     eligible = paired.btc_probability.ge(TARGET)
     books = {"original_55": paired.loc[paired.probability.ge(TARGET)], "btc_55": paired.loc[eligible],
              "btc_55_and_positive_payoff": paired.loc[eligible & paired.expected_net.gt(0.)]}
