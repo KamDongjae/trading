@@ -962,13 +962,22 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
             pressure_observer.update({"paired_pressure_clocks": pressure["paired_pressure_clocks"], "scan": pressure["scan"],
                                       "by_regime_side": {context: {name: outcome(record) for name, record in policies.items()}
                                                          for context, policies in pressure["by_regime_side"].items()}})
+        book = report.get("order_book_comparison", {})
+        book_observer = {"status": book.get("status", "not_available")}
+        if book_observer["status"] == "observing":
+            book_observer.update({key: book[key] for key in ("scan", "levels_per_side", "mid_band_bps_per_side",
+                                                            "snapshots", "signal_clocks")})
+            book_observer["by_regime_side"] = {context: {
+                "eligible_positions": item["eligible_positions"], "positions_with_order_book": item["positions_with_order_book"],
+                "outcomes_with_order_book": outcome(item["outcomes_with_order_book"]), "win_loss_order": item["win_loss_order"]}
+                for context, item in book["by_regime_side"].items()}
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
-                "market_pressure_comparison": pressure_observer}
+                "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

@@ -15,6 +15,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_book_depth_paper as book_depth
 import score_entry_binance_candle_breakeven_paper as breakeven
 import score_entry_binance_candle_btc_adaptive_paper as btc_adaptive
 import score_entry_binance_candle_btc_payoff_paper as btc_payoff
@@ -274,7 +275,8 @@ def summarize(paid, observed):
 
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
-            comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE):
+            comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
+            book_quote=book_depth.fetch):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -290,6 +292,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     adaptive_scan = {"status": "outside_publication_window"}
     side_scan = {"status": "outside_publication_window"}
     pressure_scan = {"status": "outside_publication_window"}
+    book_scan = {"status": "outside_publication_window"}
     break_even_scan = {"status": "outside_publication_window"}
     break_even_result = {"status": "not_registered"}
     break_even_evidence = None
@@ -299,7 +302,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         comparison_result = {"status": "unavailable", "detail": str(error)}
     with closing(sqlite3.connect(journal, timeout=15)) as db:
         db.row_factory = sqlite3.Row
-        db.executescript(SCHEMA + funding.SCHEMA + pressure.SCHEMA)
+        db.executescript(SCHEMA + funding.SCHEMA + pressure.SCHEMA + book_depth.SCHEMA)
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -351,6 +354,11 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                                                now, exchange_clock, read_hours)
                         except ERRORS as error:
                             break_even_scan = {"status": "unavailable", "detail": str(error)}
+                    if side_scan["status"] == "sealed_before_fill":
+                        try:
+                            book_scan = book_depth.publish(db, timing, signal, now, book_quote)
+                        except ERRORS as error:
+                            book_scan = {"status": "unavailable", "detail": str(error)}
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
         observed = min(now(), exchange_clock())
@@ -395,10 +403,14 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             pressure_result = pressure.summarize(db, timing, side_books, observed, pressure_scan)
         except ERRORS as error:
             pressure_result = {"status": "unavailable", "detail": str(error), "scan": pressure_scan}
+        try:
+            book_result = book_depth.summarize(db, timing, side_books, observed, book_scan)
+        except ERRORS as error:
+            book_result = {"status": "unavailable", "detail": str(error), "scan": book_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
                   "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result,
-                  "market_pressure_comparison": pressure_result}
+                  "market_pressure_comparison": pressure_result, "order_book_comparison": book_result}
     write_json(output, result)
     return result
 
