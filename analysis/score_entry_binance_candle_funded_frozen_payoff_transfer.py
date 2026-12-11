@@ -82,8 +82,8 @@ def eligibility(args, book, refs, observed):
     return legacy, wide, proof
 
 
-def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplemental=None):
-    path = ROTATION.ARCHIVE.ROOT / "history_binance"
+def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplemental=None, history=None):
+    path = history if history is not None else ROTATION.ARCHIVE.ROOT / "history_binance"
     catalog = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtypes = path / "_subtypes.json"
     kinds = json.loads(subtypes.read_text(encoding="utf-8-sig")) if subtypes.is_file() else {}
