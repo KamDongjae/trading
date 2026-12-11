@@ -1121,9 +1121,12 @@ def funded_entry_score_snapshot(root, paper, study):
         snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(),
                     "fit": report["fit"], "earlier_rules_by_regime": {state: rule["earlier_model_and_cut"]
                                                                      for state, rule in report["prior_rules"].items()},
-                    "passes_both_samples": report["passes_both_samples"], "by_scope": {
+                    "by_scope": {
                         scope: {name: funded_score_outcome(item) for name, item in result["fixed"].items()}
                         for scope, result in report["heldout_results"].items()}}
+        for key in ("passes_both_samples", "passes_all_samples", "passes_all_samples_by_regime", "proposal_coverage"):
+            if key in report:
+                snapshot[key] = report[key]
         if "support" in report:
             snapshot["training_support"] = report["support"]["before_2026"]
         return snapshot
@@ -1362,6 +1365,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
                 "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
+                "proposal_label_training": funded_entry_score_snapshot(root, report, "proposal_label_training"),
                 "expanded_score_blend": expanded_score_blend_snapshot(root, report),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
