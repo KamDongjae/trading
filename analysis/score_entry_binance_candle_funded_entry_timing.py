@@ -27,9 +27,9 @@ RULES = {FIXED: (BASE, None), "fixed_10m": (10, None), "fixed_15m": (15, None),
          "pullback_025_until_15m": (None, -.25), "pullback_050_until_15m": (None, -.50)}
 
 
-def quote_paths(book, *, include_ranges=False):
+def quote_paths(book, *, include_ranges=False, observed=None):
     canonical = book.assign(timestamp=book.signal_at)
-    quoted, frames, keys, proof = minute.load_quote_windows(canonical, ranges=True)
+    quoted, frames, keys, proof = minute.load_quote_windows(canonical, ranges=True, observed=observed)
     if not quoted.index.equals(book.index) or quoted.contract.ne(book.contract).any():
         raise ValueError("The archive must map each ticker to its original funded USD-M contract")
     paths = {}
