@@ -153,6 +153,10 @@ def describe_tail(book, variants):
     return cases
 
 
+def same_score_transfer(test):
+    return test.loc[~test.cohort.isin(direction.TRAIN_COHORTS) & test.probability.ge(TARGET)]
+
+
 def run(args):
     rows, refs, digest = direction.load_book(args)
     book = early.position_index(rows)
@@ -171,6 +175,9 @@ def run(args):
     training = complete.loc[complete.cohort.isin(direction.TRAIN_COHORTS)]
     test = book.loc[book.signal_at.ge(direction.BOUNDARY)]
     results = {name: summarize(positions, variants, training) for name, positions in test.groupby("cohort")}
+    relevant = same_score_transfer(test)
+    if len(relevant):
+        results["independent_scores_55_or_higher"] = summarize(relevant, variants, training)
     write_json(OUT, {"references": refs, "admission_report_sha256": digest, "premium_attribution_sha256": sha256(source).hexdigest(),
                      "observed_at_kst": observed.isoformat(), "index_source": premium.INDEX, "entry_delay_minutes": 5,
                      "slot_minutes": HOLD_MINUTES, "realized_win_floor": TARGET, "fee_per_side": AUDIT.FEE,
