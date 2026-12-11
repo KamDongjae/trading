@@ -32,6 +32,8 @@ CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12
 # 한쪽만 응답하면 그쪽이 작성·검토를 별도 세션으로 나눠 단독 진행(기준·3배 상한·1000줄 제한 그대로),
 # 독립 교차 검토가 없었다는 사실을 로그·결과 파일에 기록. 양쪽이 다시 응답하면 다음 회차부터 자동 복귀.
 AGENT_PROBE_TIMEOUT = 300
+FINAL_REVIEW_TIMEOUT = 300
+FINAL_REVIEW_RETRY_TIMEOUT = 180
 AGENT_STATUS_FILE = "agent_status.json"
 # [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
 LOSS_INSTRUCTION = (
@@ -286,6 +288,39 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
         if kind == "number" and (type(value) not in (int, float) or not math.isfinite(value)):
             raise ValueError(f"{name} returned an invalid {key}")
     return answer
+
+
+def final_review_evidence(payload, *, short=False):
+    result = payload["result"]
+    proposal = payload["claude"]
+    reply = payload["gpt"]
+    loss_summary = {key: result["loss_cases"][key] for key in ("leverage", "threshold_roi", "all", "halves", "pnl3_of_loss_cases")
+                    if key in result.get("loss_cases", {})}
+    account = proposal.get("auto_entry_losses", {})
+    account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "matched_records",
+                                                    "realized_loss_count", "unrealized_loss_count") if key in account}
+    basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
+                                          "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
+    basis["loss_cases"] = loss_summary
+    original = {key: proposal[key] for key in ("proposal", "loss_analysis", "cut", "entry_rule", "rule_trial") if key in proposal}
+    original["auto_entry_losses"] = account_summary
+    critique = {key: reply[key] for key in ("assessment", "improvements", "loss_review", "cut", "entry_rule") if key in reply}
+    if short:
+        for opinion in (original, critique):
+            for key in ("proposal", "loss_analysis", "assessment", "improvements", "loss_review"):
+                if key in opinion:
+                    opinion[key] = opinion[key][:1200]
+    return {"result": basis, "claude": original, "gpt": critique, "previous_code_change": payload.get("previous_code_change")}
+
+
+def finalize_review(author, instruction, payload, fields):
+    try:
+        return ask(author, instruction, final_review_evidence(payload), fields, timeout=FINAL_REVIEW_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"Final review timed out for {payload['result']['run_id']}; retrying saved proposal and review with a smaller payload",
+              flush=True)
+        return ask(author, instruction + " 답변은 각 항목의 결정과 근거를 짧게 적으세요.",
+                   final_review_evidence(payload, short=True), fields, timeout=FINAL_REVIEW_RETRY_TIMEOUT)
 
 
 def git(directory, *arguments, input_text=None):
@@ -672,7 +707,7 @@ def review(root, result, strategy_path, pending_path):
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
-    final = ask(author,
+    final = finalize_review(author,
                 note + RETURN_REVIEW_FOCUS + "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
                 "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
