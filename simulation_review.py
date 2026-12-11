@@ -755,15 +755,23 @@ def funded_four_hour_snapshot(root, slot):
                 "awaiting_funding": group.get("awaiting_funding_verification"),
                 "passed": group.get("passes_55_and_positive_net_with_funding", False)}
 
-    official = report.get("journals", {}).get("official", {})
+    journals = report.get("journals", {})
+    official = journals.get("official", {})
+    observer = journals.get("paired_observation", {})
     policies = official.get("admitted_by_policy_and_regime", {})
     score = official.get("score_order_after_funding", {})
+    observer_scores = observer.get("score_order_after_funding", {})
     return {"source": source, "status": report.get("status"), "observed_at_kst": observed.isoformat(),
             "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
             "hold_hours": 4, "win_floor": report.get("win_floor"), "fee_per_side": report.get("fee_per_side"),
             "slippage_per_side": report.get("slippage_per_side"), "journal_status": official.get("status"),
             "all_official_observations": outcome(official.get("groups", {}).get("all", {})),
             "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
+            "paired_observation": {"journal_status": observer.get("status"),
+                                   "all": outcome(observer.get("groups", {}).get("all", {})),
+                                   "above_floor": outcome(observer.get("groups", {}).get("above_55", {})),
+                                   "score_order": {key: observer_scores.get(key) for key in
+                                                   ("win_loss_pairs", "winning_score_higher_pct")}},
             "admitted_by_policy_and_regime": {
                 policy: {regime: outcome(group) for regime, group in regimes.items()}
                 for policy, regimes in policies.items()}}
@@ -794,7 +802,8 @@ def run(root, now, simulate_only):
         prior_id = prior_slot.isoformat(timespec="minutes")
         daily = {"date": day, "runs": {prior_id: {**daily, "run_id": prior_id}}}
         write_json(result_path, daily)
-    if run_id not in daily["runs"]:
+    is_new = run_id not in daily["runs"]
+    if is_new:
         profile = server_profile(root)
         strategy = read_json(strategy_path) if strategy_path.exists() else {}
         baseline = profile["baseline_cut"]
@@ -809,14 +818,16 @@ def run(root, now, simulate_only):
         pending = results / f".{day}-pending.json"
         try:
             measured = simulate(root, pending, profile, cuts, rule, timeout=5400)
-            result = {**measured, "date": day, "run_id": run_id,
-                      "binance_funded_four_hour_paper": funded_four_hour_snapshot(root, slot)}
-            daily["runs"][run_id] = result
-            write_json(result_path, daily)
+            daily["runs"][run_id] = {**measured, "date": day, "run_id": run_id}
         finally:
             pending.unlink(missing_ok=True)
+    result = daily["runs"][run_id]
+    snapshot = funded_four_hour_snapshot(root, slot)
+    previous_snapshot = result.get("binance_funded_four_hour_paper")
+    if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or snapshot.get("same_review_slot"))):
+        result["binance_funded_four_hour_paper"] = snapshot
+        write_json(result_path, daily)
     if not simulate_only and not publish_deferred:
-        result = daily["runs"][run_id]
         try:
             review(root, result, strategy_path, pending_path)
         finally:
