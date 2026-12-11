@@ -16,8 +16,8 @@ FIRST = pd.Timestamp("2025-01-01")
 CONTEXT = ["market_regime", "verdict"]
 
 
-def concordance(book):
-    months = {month.isoformat(): score_win_order(rows, "probability") for month, rows in book.groupby("block_start")}
+def concordance(book, context=()):
+    months = {month.isoformat(): score_win_order(rows, "probability", context) for month, rows in book.groupby("block_start")}
     informative = {key: record for key, record in months.items() if record["win_loss_pairs"]}
     pairs = sum(record["win_loss_pairs"] for record in informative.values())
     twice_correct = {key: round(record["win_loss_pairs"] * record["winning_score_higher_pct"] / 50.)

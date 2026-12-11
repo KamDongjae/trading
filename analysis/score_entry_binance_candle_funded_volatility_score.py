@@ -91,8 +91,8 @@ def fit_and_score(training, validation, offered):
     return scored, counts
 
 
-def choose_cut(earlier):
-    rank = concordance(earlier)
+def choose_cut(earlier, *, order_context=()):
+    rank = concordance(earlier, order_context)
     if not rank["ordering_supported"]:
         return None
     eligible = []
