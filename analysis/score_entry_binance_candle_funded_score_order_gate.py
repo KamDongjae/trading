@@ -20,12 +20,14 @@ def concordance(book):
     months = {month.isoformat(): score_win_order(rows, "probability") for month, rows in book.groupby("block_start")}
     informative = {key: record for key, record in months.items() if record["win_loss_pairs"]}
     pairs = sum(record["win_loss_pairs"] for record in informative.values())
-    correct = sum(record["win_loss_pairs"] * record["winning_score_higher_pct"] / 100. for record in informative.values())
-    omit = {key: 100. * (correct - record["win_loss_pairs"] * record["winning_score_higher_pct"] / 100.)
-            / (pairs - record["win_loss_pairs"]) for key, record in informative.items() if pairs > record["win_loss_pairs"]}
+    twice_correct = {key: round(record["win_loss_pairs"] * record["winning_score_higher_pct"] / 50.)
+                     for key, record in informative.items()}
+    total = sum(twice_correct.values())
+    omit = {key: 50. * (total - twice_correct[key]) / (pairs - record["win_loss_pairs"])
+            for key, record in informative.items() if pairs > record["win_loss_pairs"]}
     examples = sum(record["comparable_signals"] for record in informative.values())
     return {"exact_positions": len(book), "comparable_positions": examples, "win_loss_pairs": pairs,
-            "score_order_pct": 100. * correct / pairs if pairs else None, "score_order_omitting_each_month_pct": omit,
+            "score_order_pct": 50. * total / pairs if pairs else None, "score_order_omitting_each_month_pct": omit,
             "ordering_supported": (examples >= MIN_CALIBRATION and len(omit) >= 2 and min(omit.values()) > 50.)}
 
 
@@ -59,7 +61,9 @@ def portfolio(sample):
     exact = booked.dropna(subset=["net_pct"])
     result = transfer.reliability(exact)
     result["passes_55_profit_and_omissions"] &= len(exact) == len(booked)
-    return {"booked": len(booked), "unverified": len(booked) - len(exact), **result}
+    verified = AUDIT.quality(booked)["verified"]
+    payoff = {key: verified[key] for key in ("mean_win_pct", "mean_loss_pct", "breakeven_win_pct_at_observed_payoffs")}
+    return {"booked": len(booked), "unverified": len(booked) - len(exact), "observed_payoff": payoff, **result}
 
 
 def compare(sample):
