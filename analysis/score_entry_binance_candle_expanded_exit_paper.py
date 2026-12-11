@@ -12,6 +12,7 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_expanded_direction_paper as direction
 import score_entry_binance_candle_funded_calibrated_exits as exits
 import score_entry_binance_candle_funded_score_order_gate as ordering
 import score_entry_binance_candle_funding_exit_forward as quote_exit
@@ -37,7 +38,7 @@ CREATE TABLE IF NOT EXISTS paper_expanded_exit_outcome (
     PRIMARY KEY (revision, signal_at, policy),
     CHECK (optimistic_net_pct >= net_pct)
 );
-"""
+""" + direction.SCHEMA
 
 
 def revision(metadata, model):
@@ -122,7 +123,7 @@ def candidate(plan, features):
         probability=max(long, short)).iloc[0]
 
 
-def close_position(row, events, observed, fetch):
+def close_position(row, events, observed, fetch, original_direction):
     tape = fetch(row.contract, row.timestamp, quote_exit.PERIODS, observed, ranges=True)
     checkout = SimpleNamespace(contract=row.contract, timestamp=row.timestamp, verdict=row.verdict, entry_price=row.entry_price,
                                exit_price=float(tape.close.iloc[-1]), net_pct=row.net_pct)
@@ -138,11 +139,17 @@ def close_position(row, events, observed, fetch):
         if reason != "held_4h":
             low, high, ambiguous = exit_funding_bounds(amounts, pd.Timestamp(closed))
         result.append((name, closed, reason, price_net + low, price_net + high, int(ambiguous)))
-    return result
+    original_net = None
+    if original_direction is not None:
+        original_net = (full["all_in_net_pct"] if original_direction == row.verdict else
+                        direction.original_return(row, original_direction, checkout.exit_price, events))
+    return result, original_net
 
 
 def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=None):
     revision_key = timing["revision"]
+    pairs = direction.paired_signals(db, timing)
+    original_sides = pairs.original_direction.to_dict()
     keyframe = pd.read_sql_query("""SELECT signal_at,contract,policy,exit_at,exit_reason,net_pct,optimistic_net_pct,ambiguous_funding
                                     FROM paper_expanded_exit_outcome WHERE revision=?""", db, params=(revision_key,))
     if len(keyframe):
@@ -159,15 +166,24 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
         key = (row.contract, row.signal_at.isoformat(), row.complete_at.isoformat())
         events, _ = windows[key]
         try:
-            outcomes = close_position(row, events, observed, fetch)
+            outcomes, original_net = close_position(row, events, observed, fetch, original_sides.get(row.signal_at))
         except funding.ERRORS as error:
             errors.append({"signal_at": key[1], "contract": row.contract, "detail": str(error)})
             continue
         with db:
             db.executemany("INSERT OR IGNORE INTO paper_expanded_exit_outcome VALUES (?,?,?,?,?,?,?,?,?)",
                            [(revision_key, key[1], row.contract, *item) for item in outcomes])
-    sealed = pd.read_sql_query("""SELECT signal_at,contract,policy,exit_at,exit_reason,net_pct,optimistic_net_pct,ambiguous_funding
-                                  FROM paper_expanded_exit_outcome WHERE revision=?""", db, params=(revision_key,))
+            if original_net is not None:
+                db.execute("""UPDATE paper_expanded_direction_pair SET original_net_pct=?
+                              WHERE revision=? AND signal_at=? AND original_net_pct IS NULL""", (original_net, revision_key, key[1]))
+    db.execute("SAVEPOINT read_expanded_settlement")
+    try:
+        sealed = pd.read_sql_query("""SELECT signal_at,contract,policy,exit_at,exit_reason,net_pct,optimistic_net_pct,ambiguous_funding
+                                      FROM paper_expanded_exit_outcome WHERE revision=?""", db, params=(revision_key,))
+        pairs = direction.paired_signals(db, timing)
+    finally:
+        db.execute("RELEASE read_expanded_settlement")
+    pairs = pairs.loc[pairs.index.isin(book.signal_at)]
     sealed["signal_at"] = pd.to_datetime(sealed.signal_at, format="ISO8601")
     labels = ["signal_at", "contract"]
     variants = {name: book.drop(columns="net_pct").join(
@@ -207,7 +223,7 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
             "awaiting_four_hours": len(admitted) - len(completed), "verified_candidates": int(matched.sum()),
             "verified_reserved_positions": int(matched.loc[completed.index].sum()), "quote_errors": errors,
             "awaiting_verified_funding": len(pending_funding), "funding_status_examples": pending_funding[:8],
-            "all": sample.pop("all"), "by_regime": sample}
+            "direction_comparison": direction.report(fixed, pairs, observed), "all": sample.pop("all"), "by_regime": sample}
 
 
 if __name__ == "__main__":

@@ -360,6 +360,8 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                 state = publish(db, expanded_plan, expanded_choice, signal, lambda: max(now(), root_seal), exchange_clock)
                                 expanded_scan = {"status": state, "contract": expanded_choice.contract, "direction": expanded_choice.verdict,
                                                  "probability": float(expanded_choice.probability)}
+                                if state == "sealed_before_fill":
+                                    expanded_scan["direction_pair"] = expanded.direction.seal(db, expanded_plan["metadata"], signal, now, exchange_clock)
                         except ERRORS as error:
                             expanded_scan = {"status": "unavailable", "detail": str(error)}
                     if side_scan["status"] == "sealed_before_fill":

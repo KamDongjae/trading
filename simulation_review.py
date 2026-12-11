@@ -1169,6 +1169,20 @@ def expanded_exit_paper_snapshot(observer):
 
         snapshot["all"] = outcomes(observer["all"])
         snapshot["by_regime"] = {state: outcomes(result) for state, result in observer["by_regime"].items()}
+        paired = observer.get("direction_comparison")
+        if paired:
+            def direction_results(item):
+                fields = ("n", "wins", "win_pct", "mean_net_pct")
+                return {**{key: item[key] for key in ("admitted", "also_admitted_by_original", "unverified", "awaiting_four_hours",
+                                                     "net_delta_pct", "passes_forward_validation")},
+                        **{side: {key: item[side]["verified"][key] for key in fields} for side in ("original_direction", "expanded_direction")},
+                        "expanded_win_score_order_pct": item["score_order"]["score_order_pct"]}
+
+            snapshot["direction_comparison"] = {**{key: paired[key] for key in ("sealed_pairs", "changed_forecasts", "verified_pairs")},
+                                                "all_admissions": direction_results(paired["all_admissions"]),
+                                                "changed_direction_admissions": direction_results(paired["changed_direction_admissions"]),
+                                                "changed_direction_by_regime": {state: direction_results(item)
+                                                                                for state, item in paired["changed_direction_by_regime"].items()}}
     return snapshot
 
 
