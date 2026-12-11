@@ -181,7 +181,29 @@ def settled_funding(book, payments):
     return settled.assign(month=settled.signal_at.dt.to_period("M").dt.to_timestamp())
 
 
-def summarize(book, payments, proof):
+def score_floor_evidence(book, settled, observed):
+    fields = ["regime", "verdict", "probability", "complete_at", "settled_at", "fixed_admitted"]
+    evidence = book.loc[:, fields].join(settled["net_pct"], validate="one_to_one")
+
+    def bands(rows):
+        reaches_floor = rows.probability.ge(TARGET)
+        result = {}
+        for name, signals in (("below_55", rows.loc[~reaches_floor]), ("at_or_above_55", rows.loc[reaches_floor])):
+            closed = signals.settled_at.notna()
+            due = signals.complete_at.le(observed)
+            verified = signals.net_pct.dropna()
+            result[name] = {"sealed_signals": len(signals), "fixed_admitted": int(signals.fixed_admitted.sum()),
+                            "awaiting_four_hour_close": int((~due & ~closed).sum()),
+                            "due_without_price_settlement": int((due & ~closed).sum()),
+                            "awaiting_funding_verification": int((closed & signals.net_pct.isna()).sum()),
+                            "with_funding": observed_target(verified)}
+        return result
+
+    return {"all": bands(evidence), "by_regime_and_direction": {
+        f"{state}/{side}": bands(rows) for (state, side), rows in evidence.groupby(["regime", "verdict"], observed=True)}}
+
+
+def summarize(book, payments, proof, observed):
     settled = settled_funding(book, payments)
     columns = ("net_pct", "funding_pct", "payments_while_open", "funding_status")
     available = proof["status"] == "passed"
@@ -199,6 +221,7 @@ def summarize(book, payments, proof):
             "groups": {name: paper_sample(group, available) for name, group in arms.items()},
             "by_regime_and_direction": {f"{state}/{side}": paper_sample(group, available)
                                         for (state, side), group in arms["above_55"].groupby(["regime", "verdict"])},
+            "score_floor_evidence": score_floor_evidence(book, settled, observed),
             "score_order_after_funding": score_win_order(settled, "probability", ("month", "regime", "verdict")),
             "recent": detail.where(detail.notna(), None).to_dict("records")}
 
@@ -322,7 +345,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
     weekly_take = {"status": "awaiting_verified_weekly_journal"}
     if "official" in books:
         weekly_take = weekly_exit_comparison(books["official"], audits["official"], payments, observed, journals["official"][0])
-    audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
+    audits.update({label: summarize(book, payments, audits[label], observed) for label, book in books.items()})
     official = audits.get("official", {}).get("groups", {}).get("all", {})
     count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
     incomplete = any(book["status"] != "passed" or (book["groups"]["all"]["settled_candidates"]
