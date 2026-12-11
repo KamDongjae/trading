@@ -15,6 +15,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_btc_payoff_paper as btc_payoff
 import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
 import score_entry_binance_candle_funded_calibrated_transfer as study
 import score_entry_binance_candle_funded_breadth_recovery as breadth
@@ -93,22 +94,24 @@ def market_regime(frames, closed):
     return breadth.rotation.ARCHIVE.market_states(pd.concat(context)).at[closed, "market_regime"], len(context)
 
 
-def read_flow(symbol, signal):
+def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None):
     if not hasattr(WORKER, "session"):
         WORKER.session = requests.Session()
-    first = signal - FLOW_HOURS * HOUR
+    first = signal - hours * HOUR
     start = hourly.feed.milliseconds(first)
     end = hourly.feed.milliseconds(signal)
-    records = hourly.feed.public(WORKER.session, "/fapi/v1/klines", {"symbol": symbol, "interval": "1h", "limit": FLOW_HOURS,
+    records = hourly.feed.public(WORKER.session, "/fapi/v1/klines", {"symbol": symbol, "interval": "1h", "limit": hours,
                                                                     "startTime": start, "endTime": end - 1})
     raw = pd.DataFrame(records)
-    expected = start + np.arange(FLOW_HOURS) * 3_600_000
-    if (raw.shape[1] < 11 or not np.array_equal(raw[0], expected)
+    count = len(raw)
+    expected = end - (count - np.arange(count)) * 3_600_000
+    if (not (hours if min_hours is None else min_hours) <= count <= hours
+            or raw.shape[1] < 11 or not np.array_equal(raw[0], expected)
             or not np.array_equal(raw[6], expected + 3_599_999)):
         raise ValueError("the requested public USD-M hours were incomplete")
     fields = {1: "open", 2: "high", 3: "low", 4: "close", 5: "volume", 7: "value", 10: "taker_buy_value"}
     bars = raw[list(fields)].astype(float).rename(columns=fields)
-    bars.index = pd.date_range(first, periods=FLOW_HOURS, freq="h")
+    bars.index = pd.date_range(signal - count * HOUR, periods=count, freq="h")
     return breadth.rotation.clean_hours(bars)
 
 
@@ -261,7 +264,7 @@ def summarize(paid, observed):
 
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
-            comparison_path=liquidity.REGISTRATION):
+            comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -271,6 +274,9 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     status = {"status": "outside_publication_window"}
     comparison = None
     comparison_result = {"status": "not_registered"}
+    btc_plan = None
+    btc_result = {"status": "not_registered"}
+    btc_scan = {"status": "outside_publication_window"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -278,17 +284,36 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     with closing(sqlite3.connect(journal, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA + funding.SCHEMA)
+        try:
+            btc_plan = btc_payoff.load(timing, btc_path)
+            if btc_plan is not None:
+                db.executescript(btc_payoff.SCHEMA)
+        except ERRORS as error:
+            btc_result = {"status": "unavailable", "detail": str(error)}
+            btc_plan = None
         if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
             try:
                 choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None)
                 if choice is not None:
                     status["status"] = publish(db, plan, choice, signal, now, exchange_clock, comparison=comparison, contender=contender)
+                    if btc_plan is not None and status["status"] == "sealed_before_fill":
+                        try:
+                            btc_scan = btc_payoff.publish(db, btc_plan, choice, signal, now, exchange_clock,
+                                                          lambda contract, hour: read_flow(contract, hour, hours=btc_payoff.HOURS,
+                                                                                           min_hours=btc_payoff.MIN_HOURS))
+                        except ERRORS as error:
+                            btc_scan = {"status": "source_unavailable", "detail": str(error)}
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
         observed = min(now(), exchange_clock())
         cached_quote = cache(quote)
         errors = settle(db, timing["revision"], observed, now, cached_quote)
         baseline = funded_book(db, timing["revision"], observed, exchange_clock)
+        if btc_plan is not None:
+            try:
+                btc_result = {**btc_payoff.summarize(db, btc_plan, baseline, observed), "scan": btc_scan}
+            except ERRORS as error:
+                btc_result = {"status": "unavailable", "detail": str(error), "scan": btc_scan}
         if comparison is not None:
             try:
                 errors.extend(settle(db, comparison["revision"], observed, now, cached_quote))
@@ -297,7 +322,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             except ERRORS as error:
                 comparison_result = {"status": "unavailable", "detail": str(error)}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
-                  **summarize(baseline, observed), "liquidity_comparison": comparison_result}
+                  **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result}
     write_json(output, result)
     return result
 

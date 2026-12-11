@@ -839,11 +839,18 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "after_win_pct": item["after"]["verified"].get("win_pct"),
                 "after_total_net_pct": item["after"]["verified"].get("sum_net_pct")}
                 for state, item in paired["by_regime"].items()}
+        btc = report.get("btc_payoff_comparison", {})
+        btc_comparison = {"status": btc.get("status", "not_registered")}
+        if btc_comparison["status"] == "registered":
+            btc_comparison.update({key: btc[key] for key in ("revision", "original_published", "paired_before_fill",
+                                                            "paired_funded_count", "score_order")})
+            btc_comparison["by_regime"] = {state: {policy: outcome(sample) for policy, sample in policies.items()}
+                                           for state, policies in btc["by_regime"].items()}
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
-                "liquidity_comparison": liquidity}
+                "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
