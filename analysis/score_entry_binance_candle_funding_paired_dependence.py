@@ -157,7 +157,7 @@ def compare(raw, independent, params):
             **{name: holdout.evaluate(book) for name, book in arms.items()}}
 
 
-def main(args):
+def load_panels(args):
     ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
     checksums = {key: refs[key] for key in ("funding_sha256", "spacing_sha256")}
     previous = json.loads(holdout.OUT.read_bytes())
@@ -180,16 +180,23 @@ def main(args):
     higher = pd.concat([COMPETE.original_tape(reference), other], ignore_index=True)
     training = pairs(pd.concat([development, AUDIT.recent(higher, holdout.HOLDOUT)], ignore_index=True))
     training = training.loc[(training.complete_at + AUDIT.SETTLEMENT_LAG).lt(holdout.HOLDOUT)]
+    validation = {"separate_low_score_calendar": pairs(independent),
+                  "previous_calibrated_55_calendar": pairs(higher.loc[higher.signal_at.ge(holdout.HOLDOUT)])}
+    pricing = {"development_pricing": development_pricing, "lower_pricing": low_pricing, "higher_alternate_pricing": higher_pricing}
+    return training, validation, refs, pricing
+
+
+def main(args):
+    training, validation, refs, pricing = load_panels(args)
     out_of_fold, oof_fits = holdout.fit_scores(training, training, monthly=True)
     params, fit_evidence = fit(pairs(out_of_fold))
     results, receipts = {}, {}
-    for name, candidates in (("separate_low_score_calendar", independent),
-                             ("previous_calibrated_55_calendar", higher.loc[higher.signal_at.ge(holdout.HOLDOUT)])):
-        base, receipts[name] = holdout.fit_scores(pairs(candidates), training, monthly=False)
-        results[name] = compare(pairs(candidates), pairs(base), params)
+    for name, candidates in validation.items():
+        base, receipts[name] = holdout.fit_scores(candidates, training, monthly=False)
+        results[name] = compare(candidates, pairs(base), params)
     write_json(OUT, {"references": refs, "training_before_kst": holdout.HOLDOUT.isoformat(),
                      "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP,
-                     "development_pricing": development_pricing, "lower_pricing": low_pricing, "higher_alternate_pricing": higher_pricing,
+                     **pricing,
                      "latest_training_exit_kst": training.complete_at.max().isoformat(), "dependent_fit": fit_evidence,
                      "out_of_fold_marginal_fits": oof_fits, "heldout_marginal_fits": receipts, "results": results,
                      "protocol": ("Train on pre-2026 exact paired prices and dollar funding. Fit pair dependence with chronological "
@@ -199,8 +206,12 @@ def main(args):
     print("Independent evaluation books", {name: view["dependent_joint"]["exact_clocks"] for name, view in results.items()}, flush=True)
 
 
-if __name__ == "__main__":
-    parser = AUDIT.argument_parser(__doc__, include_audit_only=False)
+def argument_parser(description):
+    parser = AUDIT.argument_parser(description, include_audit_only=False)
     for name in ("rotation-panel", "holdout-receipts", "training-receipts", "alternate-receipts"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    main(parser.parse_args())
+    return parser
+
+
+if __name__ == "__main__":
+    main(argument_parser(__doc__).parse_args())
