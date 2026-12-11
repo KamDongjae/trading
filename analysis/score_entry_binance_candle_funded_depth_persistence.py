@@ -84,13 +84,13 @@ def window_features(levels, end):
             "first_quote_utc": values.index[0].isoformat(), "last_quote_utc": values.index[-1].isoformat()}
 
 
-def read_depth(offers, references, refresh):
+def read_depth(offers, references, refresh, *, cache=CACHE):
     clocks = offers[["scope", "signal_at", "contract"]].assign(signal_at=offers.signal_at.map(pd.Timestamp.isoformat))
     recipe = [clocks.to_dict("records"), references, BAND, MINUTES, MIN_MARKS, str(archive.READ_AT), str(archive.MAX_AGE),
               getsource(window_features)]
     revision = sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    if not refresh and CACHE.is_file():
-        saved = json.loads(CACHE.read_bytes())
+    if not refresh and cache.is_file():
+        saved = json.loads(cache.read_bytes())
         if saved["revision"] == revision:
             print("Reused depth windows", len(saved["windows"]), flush=True)
             return saved
@@ -121,7 +121,7 @@ def read_depth(offers, references, refresh):
             if features is not None:
                 windows.append({"position": position.Index, **features})
     saved = {"revision": revision, "day_sha256": digests, "unavailable_days": errors, "windows": windows}
-    write_json(CACHE, saved)
+    write_json(cache, saved)
     return saved
 
 

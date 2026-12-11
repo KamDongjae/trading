@@ -928,6 +928,38 @@ def order_book_persistence_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def extreme_liquid_calendar_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_liquid_calendar.json"
+    try:
+        report = read_json(path)
+        settings = ("score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in settings):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "availability": report["availability"],
+                    "sealed_positions": len(report["sealed_orders"]), "unscored_clocks": len(report["unscored_reserved_clocks_kst"])}
+        if report["status"] == "settled":
+            snapshot["exact_funding"] = report["funding_coverage"]["exact_funding"]
+            snapshot["by_regime"] = {state: {
+                "at_55": {key: item["above_55"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                "below_55_positions": item["below_55"]["verified"]["n"],
+                "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                "passes_55_and_profit": item["selection_with_full_funding_robust"]}
+                for state, item in report["results"].items()}
+        transfer = report.get("earlier_cut_transfer", {}).get("by_regime", {})
+        if transfer:
+            snapshot["cut_transfer"] = {state: {
+                "available_held_2026": item["available_held_2026"],
+                "earlier_cut": item["choices"]["with_new_2025_clocks"]["prior"]["rule"],
+                "passes_55_and_profit_2026": item["choices"]["with_new_2025_clocks"]["passes_55_and_profit_2026"]}
+                for state, item in transfer.items()}
+        depth = report.get("depth_transfer")
+        if depth:
+            snapshot["depth_transfer"] = {key: depth[key] for key in ("sealed_added_positions", "covered_added_positions", "available_held_2026")}
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1018,7 +1050,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
-                "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer}
+                "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
+                "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
