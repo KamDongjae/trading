@@ -7,7 +7,7 @@ import pandas as pd
 
 import score_entry_binance_candle_funded_calibrated_exits as exits
 import score_entry_binance_candle_funded_prefill_veto as prefill
-from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, score_win_order
+from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, performance, score_win_order
 from simulation_review import write_json
 
 
@@ -57,22 +57,26 @@ def included(rows, entry):
     return rows.loc[kept[entry]]
 
 
+def entry_evidence(held):
+    actual_4h = STRESS.AUDIT.quality(held)
+    order = score_win_order(held, "probability", CONTEXT)
+    order_agrees = order["win_loss_pairs"] > 0 and order["winning_score_higher_pct"] > 50.
+    omissions = {month.isoformat(): performance(held.loc[held.block_start.ne(month), "net_pct"])["win_pct"]
+                 for month in sorted(held.block_start.unique())}
+    passed = (len(held) >= MIN_CALIBRATION and len(omissions) >= 3 and actual_4h["verified"]["win_pct"] >= 100. * TARGET
+              and order_agrees and all(value >= 100. * TARGET for value in omissions.values()))
+    return actual_4h, order, omissions, bool(passed)
+
+
 def comparison(book, outcomes, candidate):
     held = book.loc[candidate.index]
     fixed = STRESS.LIQUIDITY.original_at_selected_counts(book, held)
     matched = STRESS.LIQUIDITY.contrast(candidate, fixed)
-    actual_4h = STRESS.AUDIT.quality(held)
-    order = score_win_order(held, "probability", CONTEXT)
-    order_agrees = order["win_loss_pairs"] > 0 and order["winning_score_higher_pct"] > 50.
-    four_hour_omissions = {month.isoformat(): STRESS.AUDIT.quality(held.loc[held.block_start.ne(month)])["verified"]["win_pct"]
-                          for month in sorted(held.block_start.unique())}
+    actual_4h, order, omissions, entry_passed = entry_evidence(held)
     return {"exact_4h_on_selected_entries": actual_4h, "early_exit_vs_same_count_original_4h": matched,
-            "four_hour_win_pct_with_month_omissions": four_hour_omissions, "four_hour_score_order": order,
+            "four_hour_win_pct_with_month_omissions": omissions, "four_hour_score_order": order,
             "exit_effect_on_same_trades": EARLY.compare(held, candidate, outcomes[FIXED]),
-            "passes_joint_gate": bool(len(held) >= MIN_CALIBRATION and len(four_hour_omissions) >= 3
-                                      and actual_4h["verified"]["win_pct"] >= 100. * TARGET and order_agrees
-                                      and all(value >= 100. * TARGET for value in four_hour_omissions.values())
-                                      and matched["passes_profit_win_floor_and_month_omissions"])}
+            "passes_joint_gate": entry_passed and matched["passes_profit_win_floor_and_month_omissions"]}
 
 
 def apply(rows, policy, outcomes):
@@ -82,11 +86,17 @@ def apply(rows, policy, outcomes):
 
 def learn(rows, outcomes):
     eligible = []
-    if len(rows) >= MIN_CALIBRATION and rows.block_start.nunique() >= 3:
-        for policy in POLICIES.keys() - {BASELINE}:
-            measures = comparison(rows, outcomes, apply(rows, policy, outcomes))
-            if measures["passes_joint_gate"]:
-                joint = measures["early_exit_vs_same_count_original_4h"]
+    for entry in ENTRIES:
+        selected = included(rows, entry)
+        if len(selected) < MIN_CALIBRATION or not entry_evidence(selected)[-1]:
+            continue
+        fixed = STRESS.LIQUIDITY.original_at_selected_counts(rows, selected)
+        for exit in EXITS:
+            policy = f"{entry}/{exit}"
+            if policy == BASELINE:
+                continue
+            joint = STRESS.LIQUIDITY.contrast(outcomes[exit].loc[selected.index], fixed)
+            if joint["passes_profit_win_floor_and_month_omissions"]:
                 worst = min(check["net_delta_pct"] for check in joint["omit_each_month"].values())
                 eligible.append((worst, joint["delta_net_pct"], policy))
     return max(eligible)[2] if eligible else BASELINE
