@@ -75,6 +75,11 @@ def better_than_original(orders):
     return bool(delta.sum() > 0. and all(delta.loc[orders.block_start.ne(month)].sum() > 0. for month in orders.block_start.unique()))
 
 
+def realized_gate(orders, model):
+    return (orders.net_pct.notna().all() and frontier.robust_at_cost(orders)
+            and (model == "original" or better_than_original(orders)))
+
+
 def choose(offers, floor):
     known = offers.loc[offers.net_pct.notna()]
     support = {"matured_paired_clocks": len(offers), "verified_paired_clocks": len(known),
@@ -89,9 +94,7 @@ def choose(offers, floor):
             continue
         for cutoff in cuts:
             selected = audit.BOOK(ranked.loc[ranked.probability.ge(cutoff)])
-            if selected.net_pct.isna().any() or not frontier.robust_at_cost(selected):
-                continue
-            if model == "expanded" and not better_than_original(selected):
+            if not realized_gate(selected, model):
                 continue
             worst = float(selected.net_pct.sum() - selected.groupby("block_start").net_pct.sum().max())
             rule = {"model": model, "floor": cutoff, "verified_positions": len(selected),
@@ -99,6 +102,41 @@ def choose(offers, floor):
                     "score_order_pct": proof["score_order_pct"]}
             candidates.append((worst, len(selected), -cutoff, -priority, rule))
     return {**support, "rule": max(candidates)[-1] if candidates else None}
+
+
+def confirm(offers, rule, selected_at):
+    later = offers.loc[offers.signal_at.ge(pd.Timestamp(selected_at))]
+    ranked = ranked_book(later, rule["model"])
+    held = audit.BOOK(ranked.loc[ranked.probability.ge(rule["floor"])])
+    paid = held.dropna(subset=["net_pct"])
+    months = paid.block_start.nunique()
+    score = ordering.concordance(audit.BOOK(ranked).dropna(subset=["net_pct"]), ("verdict",))
+    status = "awaiting_confirmation"
+    if len(held) == len(paid) and len(paid) >= MIN_CALIBRATION and months >= 3:
+        status = "confirmed" if realized_gate(paid, rule["model"]) and score["ordering_supported"] else "confirmation_failed"
+    return {"status": status, "candidate_selected_at_kst": selected_at, "settled_positions": len(paid), "months": months,
+            "latest_verified_at_kst": paid.verified_at.max().isoformat() if len(paid) else None,
+            "unverified_positions": len(held) - len(paid), "outcome": audit.quality(paid)["verified"], "score_order": score}
+
+
+def stage(db, timing, signal, state):
+    revision, seal = timing["revision"], signal.isoformat()
+    earlier = known_outcomes(db, revision, signal)
+    local = earlier.loc[earlier.market_regime.eq(state)]
+    saved = db.execute("""SELECT evidence FROM paper_expanded_adaptive_decision WHERE revision=? AND market_regime=?
+                          AND signal_at<? ORDER BY signal_at DESC LIMIT 1""", (revision, state, seal)).fetchone()
+    previous = json.loads(saved["evidence"]) if saved is not None else {}
+    confirmation = previous.get("confirmation")
+    if confirmation and confirmation["status"] != "confirmation_failed":
+        evidence = previous
+        selected_at = confirmation["candidate_selected_at_kst"]
+    else:
+        evidence = {**choose(local, timing["score_floor"]), "training_before_kst": seal, "market_regime": state}
+        selected_at = seal
+    if evidence["rule"]:
+        evidence["confirmation"] = confirm(local, evidence["rule"], selected_at)
+        evidence["validation_before_kst"] = seal
+    return evidence
 
 
 def seal(db, timing, signal, now, exchange_clock):
@@ -120,11 +158,9 @@ def seal(db, timing, signal, now, exchange_clock):
     if offer is None or not signal <= now() < pd.Timestamp(offer["fill_at"]):
         return {"status": "outside_publication_window"}
     state = offer["market_regime"]
-    earlier = known_outcomes(db, key[0], signal)
-    evidence = {**choose(earlier.loc[earlier.market_regime.eq(state)], timing["score_floor"]),
-                "training_before_kst": key[1], "market_regime": state}
+    evidence = stage(db, timing, signal, state)
     rule = evidence["rule"]
-    selected = bool(rule and offer[MODELS[rule["model"]][1]] >= rule["floor"])
+    selected = bool(rule and evidence["confirmation"]["status"] == "confirmed" and offer[MODELS[rule["model"]][1]] >= rule["floor"])
     decided = max(now(), exchange_clock(), pd.Timestamp(offer["paired_at"]))
     if decided >= pd.Timestamp(offer["fill_at"]):
         return {"status": "missed_paper_fill"}

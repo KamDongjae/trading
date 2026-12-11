@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import closing
+import json
 from types import SimpleNamespace
 import sqlite3
 
@@ -18,6 +19,7 @@ from simulation_review import write_json
 
 
 OUT = score.OUT.with_stem("score_entry_binance_candle_funded_adaptive_threshold_replay")
+SINGLE_STAGE = OUT.with_stem(OUT.stem + "_single_stage")
 MINUTE = pd.Timedelta(minutes=1)
 COLUMNS = ["signal_at", "timestamp", "complete_at", "market_regime", "contract", "ticker", "long_net", "short_net", *blend.HEADS, *blend.EXACT]
 
@@ -108,13 +110,17 @@ def replay(seed, held, settings):
             latest = decision["latest_verified_at_kst"]
             if latest is not None and pd.Timestamp(latest) >= row.signal_at:
                 raise ValueError("A replay decision used cashflows that were not yet verified")
+            phase = decision.get("confirmation")
+            if phase and phase["latest_verified_at_kst"] and pd.Timestamp(phase["latest_verified_at_kst"]) >= row.signal_at:
+                raise ValueError("A confirmation used a cashflow not yet verified before the signal")
             decisions.append({"signal_at": row.signal_at.isoformat(), "market_regime": row.market_regime, **decision})
         observed = pending[-1][0]
         while pending:
             release(db, trial["metadata"]["revision"], pending.popleft())
         audited = fixed_outcomes(db, control, trial, held_signals, observed)
     return {"seed_clocks": seed_count, "test_clocks": len(held),
-            "first_qualified_rule": next((row for row in decisions if row["rule"]), None),
+            "first_candidate_rule": next((row for row in decisions if row["rule"]), None),
+            "first_qualified_rule": next((row for row in decisions if row.get("confirmation", {}).get("status") == "confirmed"), None),
             "first_admitted": next((row for row in decisions if row["admitted"]), None),
             "sealed_decisions": decisions, **audited}
 
@@ -141,12 +147,21 @@ def run():
         raise ValueError("The expected complete calendars and disagreement calendar must all be represented")
     passes = {mode: all(item[mode]["adaptive"]["overall"]["passes_forward_validation"] for item in results.values())
               for mode in ("cold_start", "earlier_2025_seed")}
+    earlier = {}
+    if SINGLE_STAGE.is_file():
+        archived = json.loads(SINGLE_STAGE.read_bytes())
+        if (archived["expanded_revision"] == locked["metadata"]["revision"]
+                and archived["sources"] == {**hashes, "disagreements_sha256": signature}):
+            earlier = {scope: {mode: arm["adaptive"]["overall"]["paid"] for mode, arm in versions.items()}
+                       for scope, versions in archived["by_scope"].items()}
     write_json(OUT, {**settings, "status": "settled", "observed_at_kst": kst_now().isoformat(), "sources": {**hashes, "disagreements_sha256": signature},
                      "expanded_revision": locked["metadata"]["revision"], "fit": timing, "by_scope": results, "passes_all_samples": passes,
+                     "single_stage_baseline": earlier,
                      "protocol": "Replay the same SQLite pre-fill threshold selection used in the paper scheduler. Simulate cashflow "
                                  "availability at the first hourly poll after the close and funding lag, with five minutes to verify. "
                                  "Compare an empty start and a start with earlier 2025 paid predictions. Learn from later outcomes only "
-                                 "when verified before a new signal. Use temporary books with no effect on the current paper ledger."})
+                                 "when verified before a new signal. Freeze each selected cut and wait for its separate forward "
+                                 "confirmation before booking. Replay in temporary SQLite ledgers."})
     print("Production cutoff replay passing all scopes", passes, flush=True)
 
 

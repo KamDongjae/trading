@@ -1261,7 +1261,8 @@ def adaptive_threshold_replay_snapshot(root, paper):
 
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "passes_all_samples": report["passes_all_samples"],
                 "by_scope": {scope: {name: {"seed_clocks": arm["seed_clocks"], "test_clocks": arm["test_clocks"],
-                                              "first_qualified_rule": arm["first_qualified_rule"], "adaptive": stats(arm["adaptive"]["overall"]),
+                                              "first_candidate_rule": arm.get("first_candidate_rule"), "first_qualified_rule": arm["first_qualified_rule"],
+                                              "adaptive": stats(arm["adaptive"]["overall"]),
                                               "fixed": {policy: stats(item) for policy, item in arm["fixed_policies"].items()}}
                                      for name, arm in modes.items()} for scope, modes in report["by_scope"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
