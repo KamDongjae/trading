@@ -52,7 +52,7 @@ def market_inputs(rows, btc):
     return joined.assign(relative4=joined.r4 - joined.btc_r4, relative24=joined.r24 - joined.btc_r24)
 
 
-def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=None):
+def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=None, supplemental=None):
     source = history if history is not None else market.ROTATION.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((source / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtype_path = source / "_subtypes.json"
@@ -76,7 +76,10 @@ def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=N
         bars = market.bars(path).loc[past_from:]
         if bars.empty:
             return None, None
-        measurements = asset_features(bars).shift(freq=HOUR)
+        measurements = asset_features(bars)
+        if supplemental is not None:
+            measurements = measurements.join(supplemental(bars), validate="one_to_one")
+        measurements = measurements.shift(freq=HOUR)
         labels = []
         # This is a regular four-hour grid. No two training positions reuse their hour ranges.
         start = measurements.index
@@ -100,7 +103,7 @@ def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=N
         if contract in scopes:
             offers = scopes[contract]
             observed = measurements.reindex(offers.signal_at).set_axis(offers.index)
-            tests = offers.assign(**observed[list(SOURCE_COLUMNS)])
+            tests = offers.assign(**observed.drop(columns="typical"))
         return labels, tests
 
     training, held = [], []
