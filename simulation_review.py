@@ -1101,6 +1101,15 @@ def expanded_entry_exits_snapshot(root, paper, *, monthly=False):
         return {"status": "not_available"}
 
 
+def funded_score_outcome(item):
+    paid = item["selected"]["verified"]
+    return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+            "win_score_order_pct": item["score_order"]["score_order_pct"],
+            "delta_net_pct_vs_same_count": item["delta_net_pct"],
+            "worst_month_omission_delta_pct": min((row["net_delta_pct"] for row in item["omit_each_month"].values()), default=None),
+            "passes_score_win_and_profit": item["passes_score_win_and_profit"]}
+
+
 def funded_entry_score_snapshot(root, paper, study):
     path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
     try:
@@ -1109,23 +1118,32 @@ def funded_entry_score_snapshot(root, paper, study):
         if any(report[key] != paper[key] for key in fields):
             return {"status": "source_mismatch"}
 
-        def outcome(item):
-            paid = item["selected"]["verified"]
-            return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
-                    "win_score_order_pct": item["score_order"]["score_order_pct"],
-                    "delta_net_pct_vs_same_count": item["delta_net_pct"],
-                    "worst_month_omission_delta_pct": min((row["net_delta_pct"] for row in item["omit_each_month"].values()), default=None),
-                    "passes_score_win_and_profit": item["passes_score_win_and_profit"]}
-
         snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(),
                     "fit": report["fit"], "earlier_rules_by_regime": {state: rule["earlier_model_and_cut"]
                                                                      for state, rule in report["prior_rules"].items()},
                     "passes_both_samples": report["passes_both_samples"], "by_scope": {
-                        scope: {name: outcome(item) for name, item in result["fixed"].items()}
+                        scope: {name: funded_score_outcome(item) for name, item in result["fixed"].items()}
                         for scope, result in report["heldout_results"].items()}}
         if "support" in report:
             snapshot["training_support"] = report["support"]["before_2026"]
         return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_score_blend_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_score_blend.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded_revision = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded_revision is not None and expanded_revision != report["expanded_revision"])):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "weights": report["weights"],
+                "passes_all_samples": report["passes_all_samples"], "by_scope": {
+                    scope: {method: funded_score_outcome(item) for method, item in result["fixed_floor"].items()}
+                    for scope, result in report["heldout_results"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"status": "not_available"}
 
@@ -1344,6 +1362,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
                 "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
+                "expanded_score_blend": expanded_score_blend_snapshot(root, report),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
