@@ -82,7 +82,7 @@ def eligibility(args, book, refs, observed):
     return legacy, wide, proof
 
 
-def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY):
+def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplemental=None):
     path = ROTATION.ARCHIVE.ROOT / "history_binance"
     catalog = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtypes = path / "_subtypes.json"
@@ -101,11 +101,14 @@ def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY):
         if not filename.is_file():
             return []
         bars = DENSE.market.bars(filename).loc[since - pd.Timedelta(days=3):]
-        inputs = DENSE.asset_features(bars).shift(freq=DENSE.HOUR)
+        inputs = DENSE.asset_features(bars)
+        if supplemental is not None:
+            inputs = inputs.join(supplemental(bars), validate="one_to_one")
+        inputs = inputs.shift(freq=DENSE.HOUR)
 
         def join(rows):
             aligned = inputs.reindex(rows.signal_at).set_axis(rows.index)
-            return rows.join(aligned[list(DENSE.SOURCE_COLUMNS)])
+            return rows.join(aligned.drop(columns="typical"))
 
         rows = wide.assign(contract=contract, ticker=ticker, verdict=None, cohort=WIDE)
         liquid = inputs.typical.reindex(rows.signal_at).ge(DENSE.market.MIN_QUOTE).to_numpy()

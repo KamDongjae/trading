@@ -50,10 +50,10 @@ def liquidity(bars):
     return pd.DataFrame(fields, index=bars.index).replace([np.inf, -np.inf], np.nan)
 
 
-def forecast(hourly, test):
+def forecast(hourly, test, *, folds=DENSE.FOLDS):
     scores, fits = [], []
     with threadpool_limits(limits=2):
-        for first, end in zip(DENSE.FOLDS, (*DENSE.FOLDS[1:], pd.Timestamp("2027-01-01")), strict=True):
+        for first, end in zip(folds, (*folds[1:], pd.Timestamp("2027-01-01")), strict=True):
             prior = hourly.loc[hourly.signal_at.ge(first - pd.DateOffset(years=1)) & hourly.complete_at.lt(first)]
             held = test.loc[test.signal_at.ge(first) & test.signal_at.lt(end)].copy()
             # A single clock contributes the same weight regardless of the number of listed contracts.
