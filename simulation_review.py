@@ -1017,6 +1017,56 @@ def account_tail_gate_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def label_transition_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_label_transition.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        fields = ("positions", "changed_due_to_delay", "changed_due_to_funding_at_delayed_prices", "hourly_vs_exact_total_changes")
+        outcomes = {}
+        for scope, models in report["results"].items():
+            outcomes[scope] = {}
+            for method, item in models["fixed"].items():
+                selected = item["selected"]["verified"]
+                outcomes[scope][method] = {key: selected[key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "paired_labels": report["coverage"]["matched"],
+                "label_changes_by_period": {period: {key: item[key] for key in fields}
+                                            for period, item in report["label_changes"].items()},
+                "original_55_label_changes_by_period": {period: {key: item["at_original_55"][key]
+                                                                for key in (*fields, "original_direction_wins")}
+                                                         for period, item in report["label_changes"].items()},
+                "fixed_score_floor_by_scope": outcomes, "passes_both_samples": report["passes_both_samples"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_label_training_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_label_training_expansion.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"source": path.relative_to(root).as_posix(), "status": report["status"],
+                    "reserved_clocks": len(report["reserved_clocks"]), "sealed_contracts": len(report["sealed_orders"])}
+        if "label_coverage" in report:
+            snapshot["verified_training_labels"] = report["label_coverage"]["matched"]
+        if "heldout_results" in report:
+            snapshot.update({"passes_both_samples": report["passes_both_samples"],
+                             "earlier_rules_by_regime": {state: item["earlier_model_and_cut"] for state, item in report["prior_rules"].items()},
+                             "training": report["training"],
+                             "fixed_score_floor_by_scope": {scope: {
+                                 name: {key: item["selected"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                 for name, item in result["fixed"].items()}
+                                 for scope, result in report["heldout_results"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1110,7 +1160,9 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
                 "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report),
                 "top_trader_concentration": top_trader_concentration_snapshot(root, report),
-                "account_tail_gate": account_tail_gate_snapshot(root, report)}
+                "account_tail_gate": account_tail_gate_snapshot(root, report),
+                "label_transition": label_transition_snapshot(root, report),
+                "expanded_label_training": expanded_label_training_snapshot(root, report)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
