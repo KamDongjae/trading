@@ -26,14 +26,14 @@ PROTOCOL = ("Exclude all earlier settled clocks and the original proposal calend
             "Compare the same four-hour holding period and costs.")
 
 
-def rates(tape, settings, args):
+def opportunities(tape, settings, args, *, extra_exclusions=None, salt="binance-liquidity-payoff-unused-v1"):
     _, plan, source = PAIRS.inputs(args.paper_plan)
     observed = min(kst_now(), AUDIT.CASH.recent.movement.exchange_clock())
-    legacy, wide, coverage = TRANSFER.unused_clocks(args, tape, settings["references"], observed, per_regime=WIDE_PER_REGIME,
-                                                    salt="binance-liquidity-payoff-unused-v1")
+    excluded = tape if extra_exclusions is None else FRESH.past_ranges.merge_windows(pd.concat([tape, extra_exclusions]))
+    legacy, wide, coverage = TRANSFER.unused_clocks(args, excluded, settings["references"], observed, per_regime=WIDE_PER_REGIME, salt=salt)
     if wide.empty:
         raise ValueError("No unused calendar clocks remain after the original funding and candidate exclusions")
-    if not TRANSFER.DENSE.windows.separate_from(wide, tape).index.equals(wide.index):
+    if not TRANSFER.DENSE.windows.separate_from(wide, excluded).index.equals(wide.index):
         raise ValueError("The holdout must not reuse any earlier funded holding interval")
     print("Reserved never-priced signal clocks by regime", coverage["wide_slots_sampled"], flush=True)
     features = FRESH.score_features(legacy.iloc[:0], wide, supplemental=PAYOFF.tails, include_turnover=True)
@@ -54,15 +54,20 @@ def rates(tape, settings, args):
         if model is None:
             raise ValueError("Frozen gain and loss estimates require prior exact funded labels")
         baseline, challenger = (combined.estimates(rows, model, RULE) for rows in (highest, pd.DataFrame(liquid)))
-    arms = {}
-    for cutoff in PAYOFF.RETENTION:
-        arms[str(cutoff)] = {name: TRANSFER.settlement.records(PAYOFF.liquidity.matched_rank(rows, score, cutoff), FIELDS)
-                             for name, rows, score in (("incumbent", baseline, "probability"), ("combined", challenger, "payoff_estimate"))}
-    output = {**settings, **source, "status": "sealed_before_pricing", "observed_at_kst": observed.isoformat(), "score_floor": TARGET,
+    output = {**settings, **source, "observed_at_kst": observed.isoformat(), "score_floor": TARGET,
               "candidate_clocks": len(highest), "coverage": coverage, "training_clocks": before.signal_at.nunique(),
               "training_cutoff_kst": start.isoformat(), "latest_training_exit_kst": before.complete_at.max().isoformat(),
-              "score_margin": TRANSFER.LIQUIDITY_SCORE_BAND, "sealed_choices": arms, "sealed_choices_sha256": TRANSFER.proof_hash(arms),
-              "protocol": PROTOCOL}
+              "score_margin": TRANSFER.LIQUIDITY_SCORE_BAND}
+    return baseline, challenger, model, output
+
+
+def rates(tape, settings, args):
+    baseline, challenger, _, evidence = opportunities(tape, settings, args)
+    arms = {str(cutoff): {name: TRANSFER.settlement.records(PAYOFF.liquidity.matched_rank(rows, score, cutoff), FIELDS)
+                         for name, rows, score in (("incumbent", baseline, "probability"), ("combined", challenger, "payoff_estimate"))}
+            for cutoff in PAYOFF.RETENTION}
+    output = {**evidence, "status": "sealed_before_pricing", "sealed_choices": arms,
+              "sealed_choices_sha256": TRANSFER.proof_hash(arms), "protocol": PROTOCOL}
     write_json(OUT, output)
     return output
 
@@ -83,12 +88,12 @@ def compare(arms):
     return report
 
 
-def settle(report, path):
+def settle(report, path, output=OUT):
     arms = report["sealed_choices"]
     if TRANSFER.proof_hash(arms) != report["sealed_choices_sha256"]:
         raise ValueError("The holdout can settle only the sealed decisions")
     keys = ["signal_at", "contract"]
-    rows = pd.DataFrame([row for quotas in arms.values() for candidates in quotas.values() for row in candidates])
+    rows = pd.DataFrame([row for quotas in arms.values() for candidates in quotas.values() for row in candidates], columns=FIELDS)
     request = PAYOFF.CALIBRATION.history.intervals(rows).drop_duplicates(keys).assign(net_pct=np.nan)
     tape, evidence = TRANSFER.settlement.settle(request, pd.Timestamp(report["observed_at_kst"]), path)
     tape = tape.set_index(keys)
@@ -96,7 +101,8 @@ def settle(report, path):
     for rate, quotas in arms.items():
         matched = {}
         for name, selected in quotas.items():
-            orders = PAYOFF.CALIBRATION.history.intervals(pd.DataFrame(selected)).join(tape[list(PAID_FIELDS)], on=keys, validate="one_to_one")
+            orders = PAYOFF.CALIBRATION.history.intervals(pd.DataFrame(selected, columns=FIELDS)).join(tape[list(PAID_FIELDS)], on=keys,
+                                                                                                    validate="one_to_one")
             matched[name] = orders.assign(net_pct=orders.long_net_pct.where(orders.verdict.eq("LONG"), orders.short_net_pct))
         results[rate] = {"full": compare(matched), "regimes": {state: compare({name: orders.loc[orders.market_regime.eq(state)]
                                                                               for name, orders in matched.items()})
@@ -106,7 +112,7 @@ def settle(report, path):
         print(rate, core["selected"]["verified"]["n"], core["selected"]["verified"]["wins"], round(core["delta_net_pct"], 3),
               core["losing_trades_avoided"], flush=True)
     status = "settled" if evidence["exact_funding"] == evidence["planned_distinct_actions"] else "incomplete_funding_or_prices"
-    write_json(OUT, {**report, "status": status, "protocol": PROTOCOL, "funding_coverage": evidence, "results": results, "settled_choices": verified})
+    write_json(output, {**report, "status": status, "funding_coverage": evidence, "results": results, "settled_choices": verified})
 
 
 def run(args):
