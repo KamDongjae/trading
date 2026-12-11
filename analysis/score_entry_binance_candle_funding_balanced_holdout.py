@@ -31,17 +31,17 @@ def without_overlap(rows, used):
     return rows.loc[~blocked.any(axis=1)]
 
 
-def sample_clocks(proposals, used):
+def sample_clocks(proposals, used, *, per_state=CLOCKS_PER_STATE, salt="binance-2026-regime-validation"):
     fields = ["signal_at", "timestamp", "complete_at", "market_regime"]
     if proposals.groupby("signal_at")[fields[1:]].nunique().gt(1).any(axis=None):
         raise ValueError("Each original clock must have one regime and one modeled four-hour interval")
     clocks = without_overlap(proposals[fields].drop_duplicates("signal_at"), used)
-    order = clocks.signal_at.map(lambda t: sha256(f"binance-2026-regime-validation:{t.isoformat()}".encode()).hexdigest())
+    order = clocks.signal_at.map(lambda t: sha256(f"{salt}:{t.isoformat()}".encode()).hexdigest())
     ranked = clocks.assign(order=order).sort_values("order")
     groups = {state: iter(ranked.loc[ranked.market_regime.eq(state)].itertuples()) for state in STATES}
     selected = []
     intervals = []
-    for _ in range(CLOCKS_PER_STATE):
+    for _ in range(per_state):
         for candidates in groups.values():
             for row in candidates:
                 if any(row.timestamp < end and row.complete_at > start for start, end in intervals):
@@ -96,33 +96,45 @@ def evaluate(bank):
     }
 
 
-def main(args):
-    ledger, refs, old_coverage = audit.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
-    checksums = {key: refs[key] for key in ("funding_sha256", "spacing_sha256")}
+def exclusion_windows(ledger, checksums, rotation_panel):
     existing = ledger[["timestamp", "complete_at"]].drop_duplicates()
     overlap_sources = {"broader_funding": len(existing)}
-    if args.rotation_panel is not None:
-        rotation = joblib.load(args.rotation_panel)
+    if rotation_panel is not None:
+        rotation = joblib.load(rotation_panel)
         if rotation["references"] != checksums:
             raise ValueError("The rotation exclusions must come from the same underlying archive")
         windows = pd.concat(rotation["books"].values())[["timestamp", "complete_at"]].drop_duplicates()
         overlap_sources["rotation"] = len(windows)
         existing = pd.concat([existing, windows]).drop_duplicates()
-    proposals = paired.OVERLAP.cached_proposals(args.expanded_cache, HOLDOUT.year, checksums)["proposals"]
-    clocks, eligible = sample_clocks(proposals, existing)
-    if not clocks:
-        raise ValueError("No four-hour clock remains after excluding the existing validation cohorts")
-    rows = proposals.loc[proposals.signal_at.isin(clocks)]
+    return existing, overlap_sources
+
+
+def two_contract_tape(rows):
+    if rows.empty:
+        raise ValueError("No four-hour clock remains after exclusions")
     contracts = rows.groupby("signal_at").contract
     if contracts.nunique().ne(2).any() or contracts.size().ne(2).any():
         raise ValueError("The balanced audit requires two distinct original symbols per sampled clock")
     long = rows.verdict.eq("LONG")
     tape = rows.assign(p_long=rows.p_native.where(long, rows.p_reverse), p_short=rows.p_reverse.where(long, rows.p_native), verdict="LONG")
-    tape = tape.set_index(audit.ACTION, drop=False).rename_axis(["clock_key", "contract_key", "side_key"]).sort_index()
+    return tape.set_index(audit.ACTION, drop=False).rename_axis(["clock_key", "contract_key", "side_key"]).sort_index()
+
+
+def original_training_bank(ledger, expanded_cache, refs):
+    paired_ledger = paired.pair_outcomes(paired.original_quotes(ledger, expanded_cache, refs))
+    return competing.original_tape(audit.execute(paired_ledger, "probability"))
+
+
+def main(args):
+    ledger, refs, old_coverage = audit.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
+    checksums = {key: refs[key] for key in ("funding_sha256", "spacing_sha256")}
+    existing, overlap_sources = exclusion_windows(ledger, checksums, args.rotation_panel)
+    proposals = paired.OVERLAP.cached_proposals(args.expanded_cache, HOLDOUT.year, checksums)["proposals"]
+    clocks, eligible = sample_clocks(proposals, existing)
+    tape = two_contract_tape(proposals.loc[proposals.signal_at.isin(clocks)])
     observed = min(kst_now(), audit.CASH.recent.movement.exchange_clock())
     holdout, verified = competing.settle_alternatives(tape, observed, args.holdout_receipts)
-    paired_ledger = paired.pair_outcomes(paired.original_quotes(ledger, args.expanded_cache, refs))
-    training_bank = competing.original_tape(audit.execute(paired_ledger, "probability"))
+    training_bank = original_training_bank(ledger, args.expanded_cache, refs)
     for book in (holdout, training_bank):
         if (book.long_net.gt(0.) & book.short_net.gt(0.)).any():
             raise ValueError("Both sides of the same four-hour contract cannot be profitable after costs")
