@@ -1115,7 +1115,9 @@ def funded_entry_score_snapshot(root, paper, study):
     try:
         report = read_json(path)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
-        if any(report[key] != paper[key] for key in fields):
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded is not None and report.get("expanded_revision", expanded) != expanded)):
             return {"status": "source_mismatch"}
 
         snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(),
@@ -1124,7 +1126,7 @@ def funded_entry_score_snapshot(root, paper, study):
                     "by_scope": {
                         scope: {name: funded_score_outcome(item) for name, item in result["fixed"].items()}
                         for scope, result in report["heldout_results"].items()}}
-        for key in ("passes_both_samples", "passes_all_samples", "passes_all_samples_by_regime", "proposal_coverage"):
+        for key in ("passes_both_samples", "passes_all_samples", "passes_all_samples_by_regime", "proposal_coverage", "test_clocks_by_regime"):
             if key in report:
                 snapshot[key] = report[key]
         if "support" in report:
@@ -1425,6 +1427,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
                 "proposal_label_training": funded_entry_score_snapshot(root, report, "proposal_label_training"),
+                "2025_label_training": funded_entry_score_snapshot(root, report, "2025_label_training"),
                 "exact_payoff_bands": funded_entry_score_snapshot(root, report, "exact_payoff_bands"),
                 "exact_residual_score": funded_entry_score_snapshot(root, report, "exact_residual_score"),
                 "expanded_score_blend": expanded_score_blend_snapshot(root, report),

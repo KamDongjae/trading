@@ -16,7 +16,7 @@ OUT = selector.OUT.with_stem("score_entry_binance_candle_funded_enlarged_seed_th
 MODE = "enlarged_2025_seed"
 
 
-def additional_seed(settings, sources, timing):
+def additional_paid(settings, sources, timing):
     raw = earlier.OUT.read_bytes()
     report = json.loads(raw)
     if (report["status"] != "settled"
@@ -39,7 +39,7 @@ def additional_seed(settings, sources, timing):
     lag = selector.score.REPLAY.joint.AUDIT.SETTLEMENT_LAG
     if not (tape.signal_at.ge(start) & (tape.complete_at + lag).lt(end)).all():
         raise ValueError("The seed positions must be verifiable before the 2026 test")
-    rows = tape.rename(columns={"long_net_pct": "long_net", "short_net_pct": "short_net"})[selector.COLUMNS]
+    rows = tape.rename(columns={"long_net_pct": "long_net", "short_net_pct": "short_net"})
     if not np.isfinite(rows[["long_net", "short_net", *selector.blend.HEADS, *selector.blend.EXACT]]).all(axis=None):
         raise ValueError("Each added seed clock needs both paid outcomes and both scores")
     return rows, {"sha256": sha256(raw).hexdigest(), "positions": len(rows),
@@ -53,7 +53,8 @@ def run():
     if (baseline["status"] != "settled" or baseline["sources"] != sources or baseline["expanded_revision"] != revision
             or baseline["fit"] != timing or any(baseline[key] != settings[key] for key in ("revision", *selector.score.COSTS))):
         raise ValueError("Compare with the settled control on the same 2026 archives, model and costs")
-    additional, receipt = additional_seed(settings, sources, timing)
+    additional, receipt = additional_paid(settings, sources, timing)
+    additional = additional[selector.COLUMNS]
     enlarged = pd.concat([seed, additional], ignore_index=True).sort_values("timestamp")
     if not enlarged.signal_at.is_unique or enlarged.timestamp.shift(-1).lt(enlarged.complete_at).any():
         raise ValueError("The prior sample and added 2025 sample must have disjoint clocks and windows")
