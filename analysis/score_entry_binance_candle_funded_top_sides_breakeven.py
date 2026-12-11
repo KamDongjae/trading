@@ -51,19 +51,25 @@ def stress_factors(raw, cutoff):
         "losses": len(differences), "latest_2025_exit_kst": differences.complete_at.max()}
 
 
-def forecasts(tape, base, frozen, stress):
+def original_features(tape, base):
     candidate = tape[[*top.CLOCK, "contract", "ticker", "cohort", "verdict"]]
     window = STUDY.FRESH.score_features(candidate, candidate.iloc[:0], supplemental=MODEL.payoff.tails,
                                         include_turnover=True)
     inputs = window.assign(origin=STUDY.ORIGIN.LIQUID, long_net=np.nan, short_net=np.nan)
     with threadpool_limits(limits=1):
         probability = STUDY.fixed_calibration(STUDY.PAYOFF.predict_bands(base["payoff"], inputs), base["calibration"])
-        on_sealed_side = probability.p_calibrated_long.where(inputs.verdict.eq("LONG"), probability.p_calibrated_short)
-        probability = probability.assign(verdict=inputs.verdict, probability=on_sealed_side)
-        reference = tape.set_index(KEYS).reindex(pd.MultiIndex.from_frame(probability[KEYS]))
-        if not np.allclose(reference.probability, probability.probability, rtol=0., atol=1e-10):
-            raise ValueError("The original direction scores must reproduce before estimating the size of gains and losses")
-        covered, _ = MODEL.btc.attach(probability)
+    on_sealed_side = probability.p_calibrated_long.where(inputs.verdict.eq("LONG"), probability.p_calibrated_short)
+    probability = probability.assign(verdict=inputs.verdict, probability=on_sealed_side)
+    reference = tape.set_index(KEYS).reindex(pd.MultiIndex.from_frame(probability[KEYS]))
+    fields = ["probability", "p_calibrated_long", "p_calibrated_short"]
+    if not np.allclose(reference[fields], probability[fields], rtol=0., atol=1e-10):
+        raise ValueError("The original direction scores must reproduce before estimating the size of gains and losses")
+    return probability
+
+
+def forecasts(tape, base, frozen, stress):
+    covered, _ = MODEL.btc.attach(original_features(tape, base))
+    with threadpool_limits(limits=1):
         scores = pd.concat([MODEL.predict(rows, frozen["probability"], frozen["sizes"])[MODEL.SIZE_CONTROL]
                             for _, rows in covered.groupby("verdict")], ignore_index=True)
     keys = list(scores[["market_regime", "verdict"]].itertuples(index=False, name=None))
