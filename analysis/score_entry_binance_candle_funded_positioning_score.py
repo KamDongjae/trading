@@ -102,7 +102,7 @@ def consensus(first, second):
     return paired.assign(p_long=long, p_short=short, p_neither=1. - long - short)
 
 
-def main(args):
+def source_tapes(args):
     ledger, refs, funding = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
     pairs = PAIRED.pair_outcomes(PAIRED.original_quotes(ledger, args.expanded_cache, refs))
     separate_receipts = PAIRED.verify_shared_receipts(pairs)
@@ -112,6 +112,14 @@ def main(args):
     separate, proof = ordering.quote_holdout(args, ledger, refs)
     separate = separate.loc[separate.verdict.eq("LONG")].reset_index(drop=True)
     inputs, digests, failures = metrics.archived_metrics(pd.concat([original, separate], ignore_index=True), args.metrics_cache)
+    evidence = {"references": refs, "funding_coverage": funding, "independent_funding_coverage": proof,
+                "opposite_sides_with_separate_receipts": separate_receipts, "metrics_source": metrics.ARCHIVE,
+                "metrics_archive_sha256": digests, "metrics_archive_failures": failures}
+    return original, separate, inputs, evidence
+
+
+def main(args):
+    original, separate, inputs, evidence = source_tapes(args)
     results = {}
     ordinary_joint, independent_joint = [], []
     for lag in metrics.LAGS:
@@ -141,9 +149,7 @@ def main(args):
     for year, data in {**agreement["archive_by_year"], "independent_2026": agreement["independent_2026"]}.items():
         portfolio = data["fixed_55"]["portfolio"]
         print("Both lags", year, portfolio["n"], portfolio["wins"], round(portfolio["sum_net_pct"], 2), flush=True)
-    write_json(OUT, {"references": refs, "funding_coverage": funding, "independent_funding_coverage": proof,
-                     "opposite_sides_with_separate_receipts": separate_receipts, "metrics_source": metrics.ARCHIVE,
-                     "metrics_archive_sha256": digests, "metrics_archive_failures": failures,
+    write_json(OUT, {**evidence,
                      "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP, "entry_delay_minutes": 5,
                      "hold_minutes": 240, "win_floor": TARGET, "results": results, "both_delay_sensitivity": agreement,
                      "protocol": ("Compare frozen price, price recalibration, and USD-M open-interest and positioning features on the "
