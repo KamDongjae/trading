@@ -1158,10 +1158,12 @@ def expanded_pair_selection_snapshot(root, paper):
 def direction_comparison_snapshot(paired):
     def direction_results(item):
         fields = ("n", "wins", "win_pct", "mean_net_pct")
+        ordering = item["score_order"]
         return {**{key: item[key] for key in ("admitted", "also_admitted_by_original", "unverified", "awaiting_four_hours",
                                              "net_delta_pct", "passes_forward_validation")},
                 **{side: {key: item[side]["verified"][key] for key in fields} for side in ("original_direction", "expanded_direction")},
-                "expanded_win_score_order_pct": item["score_order"]["score_order_pct"]}
+                "expanded_win_score_order_pct": ordering["score_order_pct"],
+                "score_order_comparable_positions": ordering["comparable_positions"], "score_order_win_loss_pairs": ordering["win_loss_pairs"]}
 
     return {**{key: paired[key] for key in ("sealed_pairs", "changed_forecasts", "verified_pairs")},
             "all_admissions": direction_results(paired["all_admissions"]),
@@ -1201,6 +1203,23 @@ def extreme_direction_replay_snapshot(root, paper):
                 "remaining_extreme_hours": report["remaining_extreme_hours"], "passes_both_sources_by_regime": report["passes_both_sources_by_regime"],
                 "by_source": {name: {"known_clocks": item["known_clocks"], "direction_comparison": direction_comparison_snapshot(item["disagreements"])}
                               for name, item in report["results"]["by_source"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def disagreement_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_disagreement_calibration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "earlier_disagreements": report["earlier_disagreements"],
+                "latest_calibration_exit_kst": report["latest_calibration_exit_kst"], "pooled_raw_score_cut": report["pooled_raw_score_cut"],
+                "regime_side_cut": {state: {side: cell["cut"] for side, cell in rules.items()} for state, rules in report["regime_side_cut"].items()},
+                "passes_all_samples": report["passes_all_samples"], "passes_all_samples_by_regime": report["passes_all_samples_by_regime"],
+                "by_scope": {scope: {method: direction_comparison_snapshot(item)["changed_direction_admissions"]
+                                     for method, item in strategies.items()} for scope, strategies in report["results"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"status": "not_available"}
 
@@ -1328,6 +1347,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
+                "disagreement_calibration": disagreement_calibration_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
