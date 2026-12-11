@@ -56,16 +56,19 @@ def movement_fit(history, fields):
     y = history.can_pay.to_numpy(dtype=float)
     x = history[list(fields)].assign(intercept=1.).to_numpy()
     p = logit(history.predicted_movement.clip(.001, .999)).to_numpy()
+    weights = history.groupby("signal_at").signal_at.transform("size").rdiv(1.).to_numpy()
+    clocks = history.signal_at.nunique()
+    positive = float(weights @ y)
     coefficients = np.zeros(x.shape[1])
-    receipt = {"training_clocks": len(history), "profitable_side_present": int(y.sum()),
+    receipt = {"training_clocks": clocks, "training_candidates": len(history), "profitable_side_present": int(y.sum()),
                "latest_known_exit_kst": history.complete_at.max().isoformat() if len(history) else None}
-    if len(history) < 2 * MIN_CALIBRATION or min(y.sum(), len(y) - y.sum()) < 4:
+    if clocks < 2 * MIN_CALIBRATION or min(positive, clocks - positive) < 4:
         return coefficients, {**receipt, "fit": "prior"}
 
     def objective(terms):
         z = p + x @ terms
-        loss = (np.logaddexp(0., z) - y * z).sum() + 6. * np.dot(terms, terms)
-        gradient = x.T @ (expit(z) - y) + 12. * terms
+        loss = weights @ (np.logaddexp(0., z) - y * z) + 6. * np.dot(terms, terms)
+        gradient = x.T @ (weights * (expit(z) - y)) + 12. * terms
         return float(loss), gradient
 
     bounds = [(0., None) if name == FEATURES[0] else (None, None) for name in (*fields, "intercept")]
