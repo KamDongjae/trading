@@ -1,0 +1,32 @@
+{
+  "registered_at_kst": "2026-12-11T16:46:41.047917",
+  "historical_sha256": "65d78a3f52155fe460cb67b78c4af2e1d3de6b20f4cfd41ad07133b5b3a1ab74",
+  "calibration_boundary_kst": "2026-12-01T00:00:00",
+  "latest_calibration_exit_kst": "2026-11-28T12:05:00",
+  "short_cuts": {
+    "up": 0.6017054008756362,
+    "down": 0.6154421727886863,
+    "range": 0.6119758105609789,
+    "surge": 0.6119758105609789,
+    "crash": 0.6119758105609789
+  },
+  "prior_settled_by_regime": {
+    "up": 16,
+    "down": 58,
+    "range": 84,
+    "surge": 84,
+    "crash": 84
+  },
+  "recipe": {
+    "activate": 3.0,
+    "giveback": 2.0,
+    "initial_stop": 7.0
+  },
+  "raw_win_floor": 0.55,
+  "fee_per_side": 0.0004,
+  "slippage_per_side": 0.007,
+  "hold_minutes": 240,
+  "entry_delay_minutes": 5,
+  "historical_robustness_passed": false,
+  "revision": "afffc742159a546e84c5031a38459bce50db8688e5a404a018aa7e9c416c8680"
+}

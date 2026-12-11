@@ -72,7 +72,7 @@ def register(evidence, output=REGISTRATION, now=kst_now):
     return settings
 
 
-def settle(order, fetch, observed):
+def settle(order, fetch, observed, *, simulator=stop.simulate, policy=None):
     tape = fetch(order.contract, order.timestamp, PERIODS, observed, ranges=True)
     if len(tape) != PERIODS:
         raise ValueError("The exit comparison requires every closed minute in the unchanged position window")
@@ -89,7 +89,8 @@ def settle(order, fetch, observed):
             and np.isclose(stop.net_at_price(entry, order.exit_price, side), order.net_pct, atol=1e-10, rtol=0)):
         raise ValueError("The minute quotes do not reproduce the recorded four-hour trade")
     traded = np.flatnonzero(data[:, 4] > 0)
-    price, minute, reason, _ = stop.simulate(data[traded, :4], traded + 1, side, None, take=TAKE)
+    recipe = {"take": TAKE} if policy is None else policy
+    price, minute, reason, _ = simulator(data[traded, :4], traded + 1, side, None, **recipe)
     return (order.timestamp + minute * combined.MINUTE).isoformat(), float(price), float(stop.net_at_price(entry, price, side)), reason
 
 

@@ -19,28 +19,6 @@ POLICIES = {"hold_4h": {}, "lock_1_5_after_3": {"activate": 3., "lock": 1.5},
             "stop_7_trail_3_back_2": {"activate": 3., "giveback": 2., "initial_stop": 7.}}
 
 
-def simulate(bars, minutes, side, atr, *, activate, giveback=None, lock=None, initial_stop=None):
-    """Move the stop using only the previously completed traded minute's close."""
-    entry = bars[0, 0]
-    stop = EXITS.stop
-    closed = stop.net_at_price(entry, bars[:, 3], side)
-    previous_peak = np.r_[-np.inf, np.maximum.accumulate(closed[:-1])]
-    activated = previous_peak >= activate
-    start_floor = -initial_stop if initial_stop is not None else -np.inf
-    protected = previous_peak - giveback if giveback is not None else lock
-    visible_floor = np.where(activated, np.maximum(start_floor, protected), start_floor)
-    open_net = stop.net_at_price(entry, bars[:, 0], side)
-    worst_net = stop.net_at_price(entry, bars[:, 2] if side == 1 else bars[:, 1], side)
-    gaps = open_net <= visible_floor
-    hits = np.flatnonzero(gaps | (worst_net <= visible_floor))
-    if not len(hits):
-        return bars[-1, 3], int(minutes[-1]), "held_4h", False
-    first = hits[0]
-    source = "locked" if activated[first] and lock is not None else "trailed" if activated[first] else "initial_stop"
-    price = bars[first, 0] if gaps[first] else stop.level_for_net(entry, visible_floor[first], side)
-    return price, int(minutes[first]), f"{source}_gap" if gaps[first] else source, False
-
-
 def main(args):
     baseline_report = json.loads(tail.OUT.read_bytes())
     ledger, refs, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
@@ -51,7 +29,7 @@ def main(args):
     booked = confirmed.loc[confirmed.verdict.eq("SHORT") & confirmed.probability.ge(TARGET)]
     booked = booked.set_index(AUDIT.ACTION, drop=False).rename_axis(["clock_key", "contract_key", "side_key"])
     paths, coverage = TIMING.quote_paths(booked, include_ranges=True)
-    variants, failures = EXITS.price(booked, paths, entry_rules=(TIMING.FIXED,), exit_rules=POLICIES, simulator=simulate)
+    variants, failures = EXITS.price(booked, paths, entry_rules=(TIMING.FIXED,), exit_rules=POLICIES, simulator=EXITS.stop.simulate_trailing)
     base = variants[TIMING.FIXED]
     if failures or not base.index.equals(booked.index) or not np.allclose(base.net_pct, booked.net_pct, atol=1e-10, rtol=0.):
         raise ValueError(f"All {len(booked)} original funded positions must reconcile. Verified {len(base)}, failures {len(failures)}.")

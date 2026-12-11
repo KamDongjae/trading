@@ -51,6 +51,27 @@ def simulate(bars, minutes, side, atr, *, stop=None, take=None, checkpoint=None,
     return price, int(minutes[bar - 1]), reason, both
 
 
+def simulate_trailing(bars, minutes, side, atr, *, activate, giveback=None, lock=None, initial_stop=None):
+    """Move the stop using only the previously completed traded minute's close."""
+    entry = bars[0, 0]
+    closed = net_at_price(entry, bars[:, 3], side)
+    previous_peak = np.r_[-np.inf, np.maximum.accumulate(closed[:-1])]
+    activated = previous_peak >= activate
+    start_floor = -initial_stop if initial_stop is not None else -np.inf
+    protected = previous_peak - giveback if giveback is not None else lock
+    visible_floor = np.where(activated, np.maximum(start_floor, protected), start_floor)
+    open_net = net_at_price(entry, bars[:, 0], side)
+    worst_net = net_at_price(entry, bars[:, 2] if side == 1 else bars[:, 1], side)
+    gaps = open_net <= visible_floor
+    hits = np.flatnonzero(gaps | (worst_net <= visible_floor))
+    if not len(hits):
+        return bars[-1, 3], int(minutes[-1]), "held_4h", False
+    first = hits[0]
+    source = "locked" if activated[first] and lock is not None else "trailed" if activated[first] else "initial_stop"
+    price = bars[first, 0] if gaps[first] else level_for_net(entry, visible_floor[first], side)
+    return price, int(minutes[first]), f"{source}_gap" if gaps[first] else source, False
+
+
 def apply_exits(rows, paths, policy):
     records = []
     for index, row in rows.iterrows():

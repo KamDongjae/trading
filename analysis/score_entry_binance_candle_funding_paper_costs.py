@@ -16,6 +16,7 @@ import score_entry_binance_candle_funding_exit_forward as weekly_exit
 import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_observation as observation
 import score_entry_binance_candle_funding_single_forward as single
+import score_entry_binance_candle_funding_trailing_paper as trailing_paper
 from score_entry_binance_funding_payments import BOUNDARY, FUNDING_API, MAX_PRIOR_AGE, cashflows, fetch_events, parse_events
 from score_entry_context import entry_returns
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target, score_win_order
@@ -388,12 +389,17 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
     scores = {**plans, **bridges}
     books, audits = verified_books(control, plans, journals, observed, continuity_plans=bridges)
     payments = {}
+    trailing = {"status": "awaiting_verified_journals"}
     if books:
         journal.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(journal, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.execute(SCHEMA)
             payments = payment_windows(db, pd.concat(books.values()), observed, exchange_clock, fetch)
+            try:
+                trailing = trailing_paper.review(db, books, audits, payments, observed)
+            except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
+                trailing = {"status": "unavailable", "detail": str(failure)}
     try:
         monthly, expansion, previous = direction_calendars(books, audits, payments, control, scores, observed, now, journal)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
@@ -413,6 +419,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                         "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
                         "calibration_registration": calibration_paper.readiness(observed, plans),
                         "weekly_take_8_with_funding": weekly_take, "conditional_direction_calendar": expansion or monthly,
+                        "short_trailing_with_funding": trailing,
                         "conditional_direction_monthly": monthly, "previous_conditional_direction_calendar": previous,
                         "next_direction_month": direction_monthly.next_model_readiness(scores, observed),
                         "continuity_plan_audit": continuity_audit})
