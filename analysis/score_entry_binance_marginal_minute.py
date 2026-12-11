@@ -54,29 +54,31 @@ def day_prices(payload, *, ranges=False, flow=False):
     return result
 
 
-def recent_day_prices(symbol, day, *, ranges=False, flow=False):
+def recent_day_prices(symbol, day, *, ranges=False, flow=False, observed=None):
     started = pd.Timestamp(day, tz="UTC")
-    end = started + pd.Timedelta(days=1)
-    stop = pd.Timestamp.now(tz="UTC").normalize()
-    if end > stop or (stop - started).days > 3:
+    now = pd.Timestamp.now(tz="UTC")
+    stop = now.normalize() if observed is None else min(now, observed.tz_localize("Asia/Seoul").tz_convert("UTC")).floor("min")
+    end = min(started + pd.Timedelta(days=1), stop)
+    if end <= started or (stop - started).days > 3:
         return None
+    periods = (end - started) // pd.Timedelta(minutes=1)
     query = {"symbol": symbol, "interval": "1m", "startTime": int(started.timestamp() * 1000),
-             "endTime": int(end.timestamp() * 1000) - 1, "limit": 1440}
+             "endTime": int(end.timestamp() * 1000) - 1, "limit": int(periods)}
     response = WORKER.http.get(KLINES_API, params=query, timeout=(7, 15))
     response.raise_for_status()
     raw = pd.DataFrame(response.json())
-    expected = pd.date_range(started, periods=1440, freq="min").tz_localize(None)
+    expected = pd.date_range(started, periods=periods, freq="min").tz_localize(None)
     if len(raw) != len(expected) or raw.shape[1] < 7 or not np.array_equal(raw[6], raw[0] + 59_999):
         raise ValueError("The public USD-M API did not return a complete, closed minute archive")
-    observed = pd.DatetimeIndex(pd.to_datetime(raw[0], unit="ms"))
-    if not observed.equals(expected.as_unit(observed.unit)):
-        raise ValueError("The public USD-M API minute timestamps did not match the requested UTC day")
+    stamps = pd.DatetimeIndex(pd.to_datetime(raw[0], unit="ms"))
+    if not stamps.equals(expected.as_unit(stamps.unit)):
+        raise ValueError("The public USD-M API minute timestamps did not match the requested UTC window")
     fields = price_fields(ranges, flow)
     prices = raw[list(fields)].astype(float).rename(columns=fields)
-    return prices.set_axis(observed + KST)
+    return prices.set_axis(stamps + KST)
 
 
-def acquire_day(key, *, ranges=False, flow=False):
+def acquire_day(key, *, ranges=False, flow=False, observed=None):
     symbol, day = key
     filename = f"{symbol}-1m-{day}.zip"
     path = CACHE / f"{hashlib.sha256(filename.encode()).hexdigest()}.zip"
@@ -93,9 +95,10 @@ def acquire_day(key, *, ranges=False, flow=False):
     try:
         digest = WORKER.http.get(prefix + ".CHECKSUM", timeout=(7, 12))
         if digest.status_code == 404:
-            recent = recent_day_prices(symbol, day, ranges=ranges, flow=flow)
+            recent = recent_day_prices(symbol, day, ranges=ranges, flow=flow, observed=observed)
             if recent is not None:
-                return key, recent, None, "public_rest_klines"
+                source = "public_rest_klines" if len(recent) == 1440 else "public_rest_closed_minutes"
+                return key, recent, None, source
             return key, None, "archive_day_missing", None
         digest.raise_for_status()
         payload = WORKER.http.get(prefix, timeout=(7, 15))
@@ -194,7 +197,7 @@ def weekly_admissions():
     return pd.concat(selected), reference
 
 
-def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=False):
+def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=False, observed=None):
     symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
     symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
     rows = signals.assign(contract=signals.ticker.map(symbol_map))
@@ -209,11 +212,15 @@ def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=Fals
     print("Checking", len(needed), "symbol-days for", len(rows), "sealed historical admissions", flush=True)
     available, errors, live_source = {}, [], []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, (key, prices, error, source) in enumerate(pool.map(lambda key: acquire_day(key, ranges=ranges, flow=flow), needed), start=1):
+        fetch_day = lambda key: acquire_day(key, ranges=ranges, flow=flow, observed=observed)
+        for i, (key, prices, error, source) in enumerate(pool.map(fetch_day, needed), start=1):
             if prices is not None:
                 available[key] = prices
-                if source == "public_rest_klines":
-                    live_source.append({"symbol": key[0], "utc_day": key[1]})
+                if source in ("public_rest_klines", "public_rest_closed_minutes"):
+                    entry = {"symbol": key[0], "utc_day": key[1]}
+                    if source == "public_rest_closed_minutes":
+                        entry["closed_minutes"] = len(prices)
+                    live_source.append(entry)
             else:
                 errors.append({"symbol": key[0], "utc_day": key[1], "reason": error})
             if i % 50 == 0:

@@ -193,7 +193,7 @@ def settle(scored, clocks, observed, *, cache=None):
     frames = [frame.loc[frame.signal_at.isin(clocks)] for frame in scored.values()]
     union = pd.concat(frames).drop_duplicates(["signal_at", "contract", "verdict"])
     union = union.set_index(AUDIT.ACTION, drop=False).rename_axis(["clock_key", "contract_key", "side_key"]).sort_index()
-    paths, quotes = native.cash.archive.BRACKETS.minute_paths(union)
+    paths, quotes = native.cash.archive.BRACKETS.minute_paths(union, observed=observed)
     available = union.loc[union.index.isin(paths)]
     prices = {key: (path[0, 0], path[-1, 3]) for key, (path, _) in paths.items()}
     prices_frame = pd.DataFrame.from_dict(prices, orient="index", columns=["entry", "exit"]).reindex(available.index)

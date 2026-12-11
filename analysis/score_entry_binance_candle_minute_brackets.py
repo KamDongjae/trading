@@ -23,9 +23,9 @@ BRACKETS = {FIXED: (None, None), **{f"take_{v:g}": (v, None) for v in TAKES},
             **{f"take_{t:g}_stop_{s:g}": (t, s) for t in (2., 3., 5., 8.) for s in (1.5, 2., 3.)}}
 
 
-def minute_paths(scored):
+def minute_paths(scored, *, observed=None):
     source = regime.loss.direct.minute
-    rows, frames, keys, coverage = source.load_quote_windows(scored, ranges=True)
+    rows, frames, keys, coverage = source.load_quote_windows(scored, ranges=True, observed=observed)
     paths = {}
     for index, row in rows.iterrows():
         days = keys.get(index, ())
