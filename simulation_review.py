@@ -1155,6 +1155,41 @@ def expanded_pair_selection_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def direction_comparison_snapshot(paired):
+    def direction_results(item):
+        fields = ("n", "wins", "win_pct", "mean_net_pct")
+        return {**{key: item[key] for key in ("admitted", "also_admitted_by_original", "unverified", "awaiting_four_hours",
+                                             "net_delta_pct", "passes_forward_validation")},
+                **{side: {key: item[side]["verified"][key] for key in fields} for side in ("original_direction", "expanded_direction")},
+                "expanded_win_score_order_pct": item["score_order"]["score_order_pct"]}
+
+    return {**{key: paired[key] for key in ("sealed_pairs", "changed_forecasts", "verified_pairs")},
+            "all_admissions": direction_results(paired["all_admissions"]),
+            "changed_direction_admissions": direction_results(paired["changed_direction_admissions"]),
+            "changed_direction_by_regime": {state: direction_results(item) for state, item in paired["changed_direction_by_regime"].items()}}
+
+
+def unrecorded_direction_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_unrecorded_direction.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded_revision = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded_revision is not None and expanded_revision != report["expanded_revision"])):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "scored_clocks": report["scored_clocks"],
+                    "availability": report["calendar_availability"], "seal_sha256": report["seal_sha256"]}
+        if "all" in report:
+            snapshot.update({"qualified_regimes": report["qualified_regimes"], "coverage": report["funding_coverage"]["exact_funding"],
+                             "all": direction_comparison_snapshot(report["all"]),
+                             "half_years": {name: direction_comparison_snapshot(item)["changed_direction_admissions"]
+                                            for name, item in report["half_years"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1171,18 +1206,7 @@ def expanded_exit_paper_snapshot(observer):
         snapshot["by_regime"] = {state: outcomes(result) for state, result in observer["by_regime"].items()}
         paired = observer.get("direction_comparison")
         if paired:
-            def direction_results(item):
-                fields = ("n", "wins", "win_pct", "mean_net_pct")
-                return {**{key: item[key] for key in ("admitted", "also_admitted_by_original", "unverified", "awaiting_four_hours",
-                                                     "net_delta_pct", "passes_forward_validation")},
-                        **{side: {key: item[side]["verified"][key] for key in fields} for side in ("original_direction", "expanded_direction")},
-                        "expanded_win_score_order_pct": item["score_order"]["score_order_pct"]}
-
-            snapshot["direction_comparison"] = {**{key: paired[key] for key in ("sealed_pairs", "changed_forecasts", "verified_pairs")},
-                                                "all_admissions": direction_results(paired["all_admissions"]),
-                                                "changed_direction_admissions": direction_results(paired["changed_direction_admissions"]),
-                                                "changed_direction_by_regime": {state: direction_results(item)
-                                                                                for state, item in paired["changed_direction_by_regime"].items()}}
+            snapshot["direction_comparison"] = direction_comparison_snapshot(paired)
     return snapshot
 
 
@@ -1287,6 +1311,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
+                "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
