@@ -990,6 +990,33 @@ def top_trader_concentration_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def account_tail_gate_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_account_tail_gate.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        results = {}
+        for lag, reading in report["results"].items():
+            holdouts = {}
+            for scope, sample in reading["holdouts"].items():
+                fixed = sample["fixed_models"]["positions_and_accounts"]["fixed_positive_expectation"]
+                data = fixed["selected"]["verified"]
+                holdouts[scope] = {"original_55_positions": sample["at_original_55"]["verified"]["n"],
+                                   "earlier_rule_positions": sample["earlier_only_rule"]["selected"]["verified"]["n"],
+                                   "fixed_positive_expectation": {**{key: data[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                                                                  "severe_losses_avoided": fixed["severe_losses_avoided"]}}
+            results[lag] = {"earlier_rule_contexts": [key for key, item in reading["prior_rules"].items() if item["rule"]],
+                            "holdouts": holdouts}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "passes_all_cohorts_and_lags": report["passes_all_cohorts_and_lags"],
+                "passing_prior_quantile_caps": report["passing_prior_quantile_caps"],
+                "large_loss_pct": report["tail_threshold_pct"], "by_archive_delay": results}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1082,7 +1109,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
                 "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
                 "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report),
-                "top_trader_concentration": top_trader_concentration_snapshot(root, report)}
+                "top_trader_concentration": top_trader_concentration_snapshot(root, report),
+                "account_tail_gate": account_tail_gate_snapshot(root, report)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
