@@ -960,6 +960,33 @@ def extreme_liquid_calendar_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def top_trader_concentration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_top_trader_concentration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        comparisons = {}
+        for lag, holdout in report["results"].items():
+            comparisons[lag] = {}
+            for scope, record in holdout["results"].items():
+                item = record["accounts_vs_positions_only"]
+                accounts, baseline = (item[key]["verified"] for key in ("selected", "same_count_original"))
+                comparisons[lag][scope] = {"settled_trades": accounts["n"], "win_pct": accounts["win_pct"],
+                                           "net_pct": accounts["sum_net_pct"], "positions_only_win_pct": baseline["win_pct"],
+                                           "positions_only_net_pct": baseline["sum_net_pct"],
+                                           "passed": item["passes_score_win_and_profit"]}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "passes_all_scopes_and_lags": report["passes_all_scopes_and_lags"],
+                "passes_both_scopes_and_lags_by_regime": report["passes_both_scopes_and_lags_by_regime"],
+                "accounts_improve_on_positions_only": report["accounts_improve_on_positions_only"],
+                "account_improvement_by_regime": report["account_improvement_by_regime"],
+                "matched_account_comparison": comparisons}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1051,7 +1078,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
                 "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
-                "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report)}
+                "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report),
+                "top_trader_concentration": top_trader_concentration_snapshot(root, report)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

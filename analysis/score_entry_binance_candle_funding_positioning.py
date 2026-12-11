@@ -32,26 +32,26 @@ FIELDS = (OI, TOP, FLOW)
 POLICIES = ("verified_metrics", "avoid_crowded_build", "avoid_opposing_build", "require_aligned_build", "require_aligned_flow")
 
 
-def parse_zip(data, symbol, day):
+def parse_zip(data, symbol, day, *, fields=FIELDS):
     name = f"{symbol}-metrics-{day:%Y-%m-%d}.csv"
     with ZipFile(BytesIO(data)) as archive:
         with archive.open(name) as handle:
-            frame = pd.read_csv(handle, usecols=["create_time", "symbol", *FIELDS])
+            frame = pd.read_csv(handle, usecols=["create_time", "symbol", *fields])
     clock = pd.to_datetime(frame.create_time, format="ISO8601")
     if not (frame.symbol.eq(symbol).all() and clock.notna().all()
             and clock.between(day, day + pd.Timedelta(days=1)).all()):
         raise ValueError(f"Invalid symbol or archive dates in {name}")
-    payload = frame.loc[:, FIELDS].apply(pd.to_numeric, errors="coerce").set_axis(clock)
+    payload = frame.loc[:, list(fields)].apply(pd.to_numeric, errors="coerce").set_axis(clock)
     return payload.where(np.isfinite(payload) & payload.gt(0.))
 
 
-def read_day(cache, symbol, day):
+def read_day(cache, symbol, day, *, fields=FIELDS):
     stem = f"{symbol}-metrics-{day:%Y-%m-%d}.zip"
     path = cache / stem
     if path.is_file():
         try:
             data = path.read_bytes()
-            return parse_zip(data, symbol, day), sha256(data).hexdigest(), None
+            return parse_zip(data, symbol, day, fields=fields), sha256(data).hexdigest(), None
         except (BadZipFile, KeyError, ValueError):
             pass
     url = f"{ARCHIVE}/{symbol}/{stem}"
@@ -62,7 +62,7 @@ def read_day(cache, symbol, day):
                 return None, None, "archive_day_missing"
             response.raise_for_status()
             data = response.content
-            frame = parse_zip(data, symbol, day)
+            frame = parse_zip(data, symbol, day, fields=fields)
             with NamedTemporaryFile(dir=cache, suffix=".zip.tmp", delete=False) as stream:
                 stream.write(data)
                 temporary = Path(stream.name)
