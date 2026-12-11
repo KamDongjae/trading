@@ -34,13 +34,18 @@ def bars(path):
     return rows.where(valid)
 
 
-def features(rows, market_move):
-    move = 100. * np.log(rows.close).diff(4).where(rows.close.rolling(5).count().eq(5))
+def cost_covering_windows(rows):
     paid = rows.close.rolling(4).count().eq(4)
     fill = rows.open.shift(3).where(paid)
     _, long = entry_returns(pd.Series("LONG", index=rows.index), fill, rows.close)
     _, short = entry_returns(pd.Series("SHORT", index=rows.index), fill, rows.close)
     won = (long.gt(0.) | short.gt(0.)).astype(float).where(long.notna() & short.notna())
+    return paid, won
+
+
+def features(rows, market_move, *, windows=None):
+    move = 100. * np.log(rows.close).diff(4).where(rows.close.rolling(5).count().eq(5))
+    paid, won = cost_covering_windows(rows) if windows is None else windows
     historical = won.groupby(won.index.hour % 4).transform(
         lambda phase: (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).sum() + .5)
         / (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).count() + 1.))
@@ -59,7 +64,7 @@ def features(rows, market_move):
                          "proxy_close": rows.close.shift(-4).where(forward_contiguous)}, index=rows.index).loc[allowed]
 
 
-def candidates(*, signal_features=features, rank_by=("movement_prior", "typical_hourly_quote")):
+def candidates(*, signal_features=features, rank_by=("movement_prior", "typical_hourly_quote"), alternative_rank_by=()):
     path = ROTATION.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     state_bars = [BREADTH.hourly(ticker, path) for ticker in BREADTH.UNIVERSE]
@@ -77,10 +82,16 @@ def candidates(*, signal_features=features, rank_by=("movement_prior", "typical_
         scored = scored.loc[scored.market_regime.isin(HOLDOUT.STATES)]
         return scored.assign(signal_at=scored.index + HOUR, contract=contract, ticker=ticker)
 
-    def rank(frame):
-        ordered = frame.sort_values(["signal_at", *rank_by, "ticker"],
-                                    ascending=[True, *([False] * len(rank_by)), True])
+    def top(frame, fields):
+        ordered = frame.sort_values(["signal_at", *fields, "ticker"],
+                                    ascending=[True, *([False] * len(fields)), True])
         return ordered.loc[ordered.groupby("signal_at").cumcount().lt(TOP_CONTRACTS)]
+
+    def rank(frame):
+        primary = top(frame, rank_by)
+        if not alternative_rank_by:
+            return primary
+        return pd.concat([primary, top(frame, alternative_rank_by)]).drop_duplicates(["signal_at", "contract"])
 
     pending, ranked, scanned = [], pd.DataFrame(), 0
     for contract, row in sorted(symbols.items()):
