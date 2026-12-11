@@ -29,49 +29,49 @@ FIELDS = [*TOP.CLOCK, "cohort", "contract", "ticker", "original_side", "original
           "p_calibrated_long", "p_calibrated_short"]
 
 
-def korean_time(value):
-    if not isinstance(value, str) or not value.startswith("2026-") or len(value) < 16:
+def korean_time(value, year):
+    if not isinstance(value, str) or not value.startswith(f"{year}-") or len(value) < 16:
         return None
     stamp = pd.Timestamp(value)
     return stamp.tz_convert("Asia/Seoul").tz_localize(None) if stamp.tzinfo is not None else stamp
 
 
-def clock_values(value):
+def clock_values(value, year):
     if isinstance(value, str):
-        if (stamp := korean_time(value)) is not None:
+        if (stamp := korean_time(value, year)) is not None:
             yield stamp
     elif isinstance(value, list):
         for row in value:
-            yield from clock_values(row)
+            yield from clock_values(row, year)
     elif isinstance(value, dict) and not (value.keys() & (ACTION_FIELDS | ENTRY_FIELDS | {"timestamp", "complete_at"})):
         for row in value.values():
-            yield from clock_values(row)
+            yield from clock_values(row, year)
 
 
-def action_windows(value):
+def action_windows(value, year=2026):
     if isinstance(value, dict):
-        if ACTION_FIELDS.intersection(value) and (start := korean_time(value.get("timestamp"))) is not None:
-            end = korean_time(value.get("complete_at"))
+        if ACTION_FIELDS.intersection(value) and (start := korean_time(value.get("timestamp"), year)) is not None:
+            end = korean_time(value.get("complete_at"), year)
             yield start, end if end is not None and end > start else start + STUDY.ROTATION.HOLD
         for key, data in value.items():
             if key in SIGNAL_FIELDS or key in ENTRY_FIELDS:
                 delay = STUDY.ROTATION.ENTRY if key in SIGNAL_FIELDS else pd.Timedelta(0)
-                for stamp in clock_values(data):
+                for stamp in clock_values(data, year):
                     yield stamp + delay, stamp + delay + STUDY.ROTATION.HOLD
-            yield from action_windows(data)
+            yield from action_windows(data, year)
     elif isinstance(value, list):
         for data in value:
-            yield from action_windows(data)
+            yield from action_windows(data, year)
 
 
-def exclusions(archive, now):
+def exclusions(archive, now, *, year=2026, output=OUT):
     blocked, _, sources = prior.published_windows(archive, now)
     declared, references = set(), {}
     for path in sorted(OUT.parent.glob("score_entry_binance*.json")):
-        if path == OUT:
+        if path == output:
             continue
         raw = path.read_bytes()
-        windows = set(action_windows(json.loads(raw)))
+        windows = set(action_windows(json.loads(raw), year))
         if windows:
             declared.update(windows)
             references[path.name] = {"sha256": sha256(raw).hexdigest(), "action_windows": len(windows)}

@@ -1190,6 +1190,21 @@ def unrecorded_direction_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def extreme_direction_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_direction_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "cutoff_kst": report["cutoff_kst"],
+                "remaining_extreme_hours": report["remaining_extreme_hours"], "passes_both_sources_by_regime": report["passes_both_sources_by_regime"],
+                "by_source": {name: {"known_clocks": item["known_clocks"], "direction_comparison": direction_comparison_snapshot(item["disagreements"])}
+                              for name, item in report["results"]["by_source"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1312,6 +1327,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
+                "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
