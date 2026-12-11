@@ -1339,9 +1339,9 @@ class TradingClient:
     # 기존 자동진입 ON/OFF와 따로 켜고 끔(auto_entry 설정 파일의 cf_on). 켠 순간 떠 있던 신호는 건너뜀.
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
-    # 기존 단일 급등 확률 기준은 비활성화 상태이며, 진입에는 방향 합계도 별도로 적용한다.
-    CF_LONG_P = 1.01
+    # 개별 구간 확률과 방향별 합계를 모두 진입에 사용한다.
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
+    CF_SINGLE_P = 0.50
     CF_DIRECTION_P = 0.70
     CF_MAX_PER_HOUR = 3
     CF_AUTO_REFRESH_SEC = 15 * 60
@@ -1433,22 +1433,26 @@ class TradingClient:
         threading.Thread(target=work, daemon=True).start()
         self.root.after(1000, self._cf_poll)
 
-    def _cf_signals(self, probabilities, short_p):
+    def _cf_entry_signals(self, rows):
         signals = {}
-        for coin, (down, up) in probabilities.items():
-            if up >= self.CF_LONG_P:
-                signals[coin] = ('long', up)
-            elif down >= short_p:
-                signals[coin] = ('short', down)
-        return signals
-
-    def _cf_entry_signals(self, probabilities, direction_probabilities):
-        signals = self._cf_signals(probabilities, self.CF_SHORT_P)
-        for coin, (down, up) in direction_probabilities.items():
+        for row in rows:
+            coin = row['coin']
+            down = row['급락'] + row['하강']
+            up = row['상승'] + row['급등']
+            single_down = max(row['급락'], row['하강'])
+            single_up = max(row['상승'], row['급등'])
             if down > self.CF_DIRECTION_P:
                 signals[coin] = ('short', down)
             elif up > self.CF_DIRECTION_P:
                 signals[coin] = ('long', up)
+            elif single_down >= self.CF_SINGLE_P and single_up >= self.CF_SINGLE_P:
+                continue
+            elif single_down >= self.CF_SINGLE_P:
+                signals[coin] = ('short', single_down)
+            elif single_up >= self.CF_SINGLE_P:
+                signals[coin] = ('long', single_up)
+            elif row['급락'] >= self.CF_SHORT_P:
+                signals[coin] = ('short', row['급락'])
         return signals
 
     def _cf_poll(self):
@@ -1473,10 +1477,7 @@ class TradingClient:
             self._cfg(self._cf_info, text="진입용 예측 표를 사용할 수 없음 · 코드 버전 확인", fg="#e04040")
             return
         rows = R.to_dict('records')
-        entry_sig = self._cf_entry_signals(
-            {r['coin']: (r['급락'], r['급등']) for r in rows},
-            {r['coin']: (r['급락'] + r['하강'], r['급등'] + r['상승']) for r in rows},
-        )
+        entry_sig = self._cf_entry_signals(rows)
         decisions = self._cf_consider_signals(ts, entry_sig)
         t = self.cf_tree
         t.delete(*t.get_children())
