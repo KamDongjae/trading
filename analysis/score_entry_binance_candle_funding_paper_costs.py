@@ -173,6 +173,16 @@ def paper_sample(rows, complete):
             "passes_55_and_positive_net_with_funding": bool(passed)}
 
 
+def paper_position_sample(rows, observed, journal_verified):
+    due = rows.complete_at.le(observed)
+    priced = rows.settled_at.notna()
+    missing_price = int((due & ~priced).sum())
+    sample = paper_sample(rows.loc[due & priced], journal_verified and not missing_price)
+    return {"sealed_positions": len(rows), "awaiting_four_hour_close": int((~due).sum()),
+            "due_without_price_settlement": missing_price,
+            "awaiting_funding_verification": sample["settled_candidates"] - sample["verified_funding"], **sample}
+
+
 def settled_funding(book, payments):
     outcomes = []
     known = book.loc[book.settled_at.notna()]
@@ -254,8 +264,9 @@ def summarize(book, payments, proof, observed):
     available = proof["status"] == "passed"
     admission_columns = ("fixed_admitted", "wick_admitted", "monthly_admitted", "weekly_admitted",
                          "direction_raw_55", "direction_conditional")
-    arms = {"all": settled, "above_55": settled.loc[settled.probability.ge(TARGET)],
-            **{arm: settled.loc[settled[arm].eq(1)] for arm in admission_columns if arm in settled}}
+    reconciled = book.drop(columns="net_pct").join(settled[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
+    admitted = {arm: reconciled.loc[reconciled[arm].eq(1)] for arm in admission_columns if arm in reconciled}
+    arms = {"all": reconciled, "above_55": reconciled.loc[reconciled.probability.ge(TARGET)], **admitted}
     fields = ["ticker", "contract", "verdict", "regime", "signal_at", "timestamp", "complete_at", "settled_at",
               "probability", "price_net_pct", *columns]
     detail = settled.sort_values("signal_at").loc[:, fields].tail(funding.audit.RECENT).copy()
@@ -263,9 +274,12 @@ def summarize(book, payments, proof, observed):
         detail[name] = detail[name].map(pd.Timestamp.isoformat)
     detail = detail.astype(object)
     return {**proof, "waiting_for_price_settlement": len(book) - len(settled),
-            "groups": {name: paper_sample(group, available) for name, group in arms.items()},
-            "by_regime_and_direction": {f"{state}/{side}": paper_sample(group, available)
+            "groups": {name: paper_position_sample(group, observed, available) for name, group in arms.items()},
+            "by_regime_and_direction": {f"{state}/{side}": paper_position_sample(group, observed, available)
                                         for (state, side), group in arms["above_55"].groupby(["regime", "verdict"])},
+            "admitted_by_policy_and_regime": {
+                name: {state: paper_position_sample(group.loc[group.regime.eq(state)], observed, available)
+                       for state in funding.audit.REGIMES} for name, group in admitted.items()},
             "paired_direction_evidence": paired_direction_evidence(book, settled, payments),
             "score_floor_evidence": score_floor_evidence(book, settled, observed),
             "score_order_after_funding": score_win_order(settled, "probability", ("month", "regime", "verdict")),
@@ -410,8 +424,8 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
     audits.update({label: summarize(book, payments, audits[label], observed) for label, book in books.items()})
     official = audits.get("official", {}).get("groups", {}).get("all", {})
     count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
-    incomplete = any(book["status"] != "passed" or (book["groups"]["all"]["settled_candidates"]
-                                                   != book["groups"]["all"]["verified_funding"]) for book in audits.values())
+    incomplete = any(book["status"] != "passed" or book["groups"]["all"]["due_without_price_settlement"]
+                     or book["groups"]["all"]["awaiting_funding_verification"] for book in audits.values())
     summary = {"status": "partial" if incomplete else "verified" if count else "awaiting_settlement",
                "observed_at_kst": observed.isoformat(), "verified_paper_candidates": count,
                "verified_official_candidates": official.get("verified_funding", 0)}
