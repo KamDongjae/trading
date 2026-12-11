@@ -1,6 +1,7 @@
 """Compare two timings of 0.5% movement confirmation on the same paper forecasts."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import inspect
 import json
@@ -312,12 +313,27 @@ def exchange_clock():
 
 
 def refresh():
+    with ThreadPoolExecutor(max_workers=1) as observers:
+        return refresh_hour(observers)
+
+
+def calibrated_paper_review(signal, catalog, frames):
+    import score_entry_binance_candle_calibrated_paper as calibrated
+
+    try:
+        return calibrated.refresh(signal, catalog, frames, exchange_clock)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+        return {"status": "unavailable", "detail": str(error)}
+
+
+def refresh_hour(observers):
     plan = freeze()
     if not history.CACHE.is_file():
         history.build()
     DB.parent.mkdir(parents=True, exist_ok=True)
     cached = None
     combined_source = None
+    calibrated_source = (None, {}, {})
     errors = []
     with closing(sqlite3.connect(DB, timeout=15)) as db:
         db.row_factory = sqlite3.Row
@@ -341,6 +357,7 @@ def refresh():
                 policy_status = {"state": "unavailable", "detail": str(error)}
         try:
             signal, candidates, catalog, frames, info = history.scan()
+            calibrated_source = (signal, catalog, frames)
             cached = (frames, info["warm_cache_parity"])
             info["status"] = "source_incomplete"
             if candidates is not None:
@@ -357,6 +374,7 @@ def refresh():
                     info["qualified_clock_candidate"] = picked is not None
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException) as error:
             info = {"status": "source_unavailable", "failure": str(error)}
+        calibrated_review = observers.submit(calibrated_paper_review, *calibrated_source)
         latest = db.execute("""SELECT * FROM movement_signal WHERE revision=? AND published_at IS NULL AND fill_at>?
                             ORDER BY signal_at DESC LIMIT 1""", (plan["metadata"]["revision"], kst_now().isoformat())).fetchone()
         if latest is not None:
@@ -416,6 +434,9 @@ def refresh():
         report["funding_cashflow_paper"] = funding_costs.refresh(exchange_clock)
     except (KeyError, OSError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
         report["funding_cashflow_paper"] = {"status": "unavailable", "detail": str(error)}
+    calibrated = calibrated_review.result()
+    report["calibrated_liquid_universe_paper"] = {key: calibrated[key] for key in (
+        "status", "detail", "scan", "published_before_fill", "settled_with_funding") if key in calibrated}
     write_json(REPORT, report)
     if cached is not None:
         try:

@@ -23,7 +23,11 @@ HOUR = pd.Timedelta(hours=1)
 
 
 def hourly(ticker, path):
-    clean = rotation.clean_hours(rotation.breakout.reclaim.candles(ticker, path / "unused", path / f"binance_{ticker}_1h.csv"))
+    return hourly_features(rotation.breakout.reclaim.candles(ticker, path / "unused", path / f"binance_{ticker}_1h.csv"))
+
+
+def hourly_features(bars):
+    clean = rotation.clean_hours(bars)
     close = clean.close
     elapsed = close.rolling(25).count().eq(25)
     ema = [close.ewm(span=n, adjust=False, min_periods=n).mean() for n in (20, 60, 120)]

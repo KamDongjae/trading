@@ -1,0 +1,285 @@
+"""Observe the frozen liquid-universe Binance strategy before the five-minute paper fill."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import sqlite3
+from pathlib import Path
+from threading import local
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+from threadpoolctl import threadpool_limits
+
+import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_funded_calibrated_transfer as study
+import score_entry_binance_candle_funded_breadth_recovery as breadth
+import score_entry_binance_candle_funding_paper_costs as funding
+import score_entry_binance_candle_hourly_cache as hourly
+from score_entry_context import FEE, SLIP, entry_returns
+from score_entry_net_policy_audit import ROOT, TARGET, kst_now
+from score_entry_binance_candle_funded_score_order_gate import concordance
+from score_entry_binance_marginal_confirmation_shadow import fetch_closed
+from simulation_review import write_json
+
+
+PLAN = ROOT / "results/.cache/binance_calibrated_transfer_paper.joblib"
+DB = ROOT / "results/score_entry_binance_candle_calibrated_paper.sqlite"
+REPORT = DB.with_suffix(".json")
+HOUR = pd.Timedelta(hours=1)
+FLOW_HOURS = 26
+WORKER = local()
+ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, requests.RequestException, sqlite3.Error)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS calibrated_paper_signal (
+    revision TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    fill_at TEXT NOT NULL,
+    complete_at TEXT NOT NULL,
+    market_regime TEXT NOT NULL,
+    contract TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('LONG', 'SHORT')),
+    probability REAL NOT NULL CHECK (probability BETWEEN 0 AND 1),
+    p_long REAL NOT NULL CHECK (p_long BETWEEN 0 AND 1),
+    p_short REAL NOT NULL CHECK (p_short BETWEEN 0 AND 1),
+    sealed_at TEXT,
+    admitted INTEGER NOT NULL DEFAULT 0 CHECK (admitted IN (0, 1)),
+    attempted_at TEXT,
+    settled_at TEXT,
+    entry_price REAL,
+    net_pct REAL,
+    PRIMARY KEY (revision, signal_at),
+    CHECK (sealed_at IS NULL OR (sealed_at >= signal_at AND sealed_at < fill_at)),
+    CHECK (admitted = 0 OR sealed_at IS NOT NULL),
+    CHECK (settled_at IS NULL OR (sealed_at IS NOT NULL AND settled_at >= complete_at))
+);
+"""
+
+
+def register(args, path=PLAN):
+    if path.is_file():
+        return joblib.load(path)
+    _, original, costs, calibration, proof = study.registered_inputs(args)
+    archive = json.loads(study.OUT.read_bytes())
+    if archive["status"] != "settled" or archive["prior_model"] != proof or archive["score_floor"] != TARGET:
+        raise ValueError("The paper score must match the frozen and settled independent verification")
+    payoff, payoff_proof = study.frozen_payoff_fit(original)
+    if payoff_proof != archive["prior_payoff_fit"]:
+        raise ValueError("The paper model must reproduce the verified hourly payoff forecast")
+    metadata = {**{key: costs[key] for key in ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")},
+                "score_floor": TARGET, "prior_model": proof, "payoff_proof": payoff_proof,
+                "training_cutoff_kst": study.ORIGIN.BEFORE_2026.isoformat()}
+    metadata["revision"] = joblib.hash((metadata, calibration, payoff))
+    metadata["registered_at_kst"] = kst_now().isoformat()
+    return storage.save_once(path, {"metadata": metadata, "calibration": calibration, "payoff": payoff})
+
+
+def market_regime(frames, closed):
+    context = []
+    for coin in breadth.UNIVERSE:
+        bars = frames.get(coin)
+        if bars is None or closed not in bars.index:
+            continue
+        feature = breadth.hourly_features(bars.loc[:closed].asfreq("h")).iloc[[-1]]
+        if feature[["close", "atr_pct"]].notna().all(axis=None):
+            context.append(feature.assign(ts=closed, price_matches=True))
+    if len(context) < 18:
+        raise ValueError(f"only {len(context)} breadth contracts have the required closed hour")
+    return breadth.rotation.ARCHIVE.market_states(pd.concat(context)).at[closed, "market_regime"], len(context)
+
+
+def read_flow(symbol, signal):
+    if not hasattr(WORKER, "session"):
+        WORKER.session = requests.Session()
+    first = signal - FLOW_HOURS * HOUR
+    start = hourly.feed.milliseconds(first)
+    end = hourly.feed.milliseconds(signal)
+    records = hourly.feed.public(WORKER.session, "/fapi/v1/klines", {"symbol": symbol, "interval": "1h", "limit": FLOW_HOURS,
+                                                                    "startTime": start, "endTime": end - 1})
+    raw = pd.DataFrame(records)
+    expected = start + np.arange(FLOW_HOURS) * 3_600_000
+    if (raw.shape[1] < 11 or not np.array_equal(raw[0], expected)
+            or not np.array_equal(raw[6], expected + 3_599_999)):
+        raise ValueError("the requested public USD-M hours were incomplete")
+    fields = {1: "open", 2: "high", 3: "low", 4: "close", 5: "volume", 7: "value", 10: "taker_buy_value"}
+    bars = raw[list(fields)].astype(float).rename(columns=fields)
+    bars.index = pd.date_range(first, periods=FLOW_HOURS, freq="h")
+    return breadth.rotation.clean_hours(bars)
+
+
+def find_candidate(plan, signal, catalog, frames):
+    state, coverage = market_regime(frames, signal - HOUR)
+    if state not in study.CALIBRATION.STATES:
+        return None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
+    subtype_file = hourly.feed.history_source / "_subtypes.json"
+    types = json.loads(subtype_file.read_text(encoding="utf-8-sig")) if subtype_file.is_file() else {}
+    earliest = hourly.feed.milliseconds(signal - FLOW_HOURS * HOUR)
+    with requests.Session() as http:
+        contracts = hourly.feed.public(http, "/fapi/v1/exchangeInfo")["symbols"]
+    active = {item["symbol"] for item in contracts if item.get("contractType") == "PERPETUAL" and item.get("status") == "TRADING"
+              and item.get("quoteAsset") == "USDT" and int(item.get("onboardDate", earliest)) <= earliest}
+    symbols = {symbol: item["coin"] for symbol, item in catalog.items() if symbol in active and (types.get(item["coin"]) or ["COIN"])[-1] == "COIN"}
+
+    def pull(symbol):
+        try:
+            return symbol, study.DENSE.asset_features(read_flow(symbol, signal)).iloc[[-1]].set_axis([signal]), None
+        except ERRORS as error:
+            return symbol, None, str(error)
+
+    latest, failed = {}, {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for names in (sorted(symbols), None):
+            for symbol, features, error in pool.map(pull, names if names is not None else tuple(failed)):
+                if error is None:
+                    latest[symbol] = features
+                    failed.pop(symbol, None)
+                else:
+                    failed[symbol] = error
+    info = {"status": "incomplete_contract_scan", "market_regime": state, "breadth_contracts": coverage,
+            "contracts": len(symbols), "closed_histories": len(latest), "failed_contracts": len(failed),
+            "failure_examples": dict(list(failed.items())[:4])}
+    if failed or "BTCUSDT" not in latest:
+        return None, info
+    btc = latest["BTCUSDT"][["r4", "r24"]].rename(columns={"r4": "btc_r4", "r24": "btc_r24"})
+    liquid = [features.assign(signal_at=signal, market_regime=state, contract=symbol, ticker=symbols[symbol],
+                              origin=study.ORIGIN.LIQUID, long_net=np.nan, short_net=np.nan)
+              for symbol, features in latest.items() if features.typical.iat[0] >= study.DENSE.market.MIN_QUOTE]
+    if not liquid:
+        return None, {**info, "status": "no_liquid_candidates"}
+    rows = study.DENSE.market_inputs(pd.concat(liquid, ignore_index=True), btc).dropna(subset=study.DENSE.FEATURES)
+    if rows.empty:
+        return None, {**info, "status": "no_complete_features"}
+    with threadpool_limits(limits=1):
+        scores = study.fixed_calibration(study.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
+    choice = scores.sort_values(["probability", "contract"], ascending=[False, True]).iloc[0]
+    return choice, {**info, "status": "scored", "scored_candidates": len(scores), "unmapped_active_contracts": len(active - catalog.keys())}
+
+
+def publish(db, plan, row, signal, now, exchange_clock):
+    timing = plan["metadata"]
+    fill = signal + pd.Timedelta(minutes=timing["entry_delay_minutes"])
+    close = fill + pd.Timedelta(minutes=timing["hold_minutes"])
+    key = timing["revision"], signal.isoformat()
+    if not pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < fill:
+        return "outside_publication_window"
+    with db:
+        db.execute("""INSERT OR IGNORE INTO calibrated_paper_signal
+                    (revision, signal_at, fill_at, complete_at, market_regime, contract, ticker, verdict, probability, p_long, p_short)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (*key, fill.isoformat(), close.isoformat(), row.market_regime, row.contract, row.ticker, row.verdict,
+                    float(row.probability), float(row.p_calibrated_long), float(row.p_calibrated_short)))
+    previous = db.execute("SELECT sealed_at FROM calibrated_paper_signal WHERE revision=? AND signal_at=?", key).fetchone()
+    if previous[0] is not None:
+        return "sealed_before_fill"
+    sealed = max(now(), exchange_clock())
+    if sealed >= fill:
+        return "missed_paper_fill"
+    with db:
+        db.execute("""UPDATE calibrated_paper_signal SET sealed_at=?, admitted=CASE WHEN probability>=? AND NOT EXISTS (
+                    SELECT 1 FROM calibrated_paper_signal AS earlier WHERE earlier.revision=? AND earlier.signal_at<?
+                    AND earlier.admitted=1 AND earlier.complete_at>?) THEN 1 ELSE 0 END
+                    WHERE revision=? AND signal_at=? AND sealed_at IS NULL""",
+                   (sealed.isoformat(), timing["score_floor"], *key, fill.isoformat(), *key))
+    return "sealed_before_fill"
+
+
+def settle(db, revision, observed, now, fetch):
+    rows = db.execute("""SELECT * FROM calibrated_paper_signal WHERE revision=? AND sealed_at IS NOT NULL
+                      AND complete_at<=? AND settled_at IS NULL ORDER BY attempted_at, complete_at LIMIT 12""",
+                      (revision, observed.isoformat())).fetchall()
+    errors = []
+    for row in rows:
+        key = revision, row["signal_at"]
+        with db:
+            db.execute("UPDATE calibrated_paper_signal SET attempted_at=? WHERE revision=? AND signal_at=?", (observed.isoformat(), *key))
+        start, end = pd.Timestamp(row["fill_at"]), pd.Timestamp(row["complete_at"])
+        try:
+            tape = fetch(row["contract"], start, int((end - start) / pd.Timedelta(minutes=1)), observed)
+            prices = tape[["open", "close", "volume"]].to_numpy(dtype=float)
+            if not (np.isfinite(prices).all() and (prices[:, :2] > 0).all() and (prices[:, 2] >= 0).all()
+                    and min(prices[0, 2], prices[-1, 2]) > 0):
+                raise ValueError("the paper interval has no verified traded entry or exit")
+            entry = float(prices[0, 0])
+            _, net = entry_returns(pd.Series([row["verdict"]]), entry, float(prices[-1, 1]))
+            with db:
+                db.execute("""UPDATE calibrated_paper_signal SET settled_at=?, entry_price=?, net_pct=?
+                            WHERE revision=? AND signal_at=? AND settled_at IS NULL""", (now().isoformat(), entry, float(net.iat[0]), *key))
+        except ERRORS as error:
+            errors.append({"signal_at": row["signal_at"], "detail": str(error)})
+    return errors
+
+
+def summarize(db, revision, observed, exchange_clock):
+    book = pd.read_sql_query("""SELECT *, fill_at AS timestamp FROM calibrated_paper_signal
+                             WHERE revision=? AND sealed_at IS NOT NULL ORDER BY signal_at""", db, params=(revision,))
+    for key in ("signal_at", "timestamp", "complete_at", "sealed_at", "settled_at"):
+        book[key] = pd.to_datetime(book[key], format="ISO8601")
+    windows = funding.payment_windows(db, book, observed, exchange_clock, funding.fetch_events)
+    verified = funding.settled_funding(book, windows)
+    paid = book.drop(columns="net_pct").join(verified[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
+    paid["block_start"] = paid.signal_at.dt.to_period("M").dt.start_time
+    states = {}
+    for regime in study.CALIBRATION.STATES:
+        rows = paid.loc[paid.market_regime.eq(regime)]
+        accepted = rows.loc[rows.admitted.eq(1)]
+        ranking = study.AUDIT.BOOK(rows, score="probability").dropna(subset=["net_pct"])
+        states[regime] = {"admitted": funding.paper_position_sample(accepted, observed, True),
+                          "score_order": concordance(ranking, ("verdict",)),
+                          "published_signals": len(rows)}
+    return {"published_before_fill": len(paid), "settled_with_funding": int(paid.net_pct.notna().sum()), "market_regimes": states}
+
+
+def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT):
+    if not path.is_file():
+        return {"status": "not_registered"}
+    plan = joblib.load(path)
+    timing = plan["metadata"]
+    if (timing["fee_per_side"], timing["slippage_per_side"]) != (FEE, SLIP):
+        raise ValueError("The paper journal costs differ from the registered research costs")
+    status = {"status": "outside_publication_window"}
+    with closing(sqlite3.connect(journal, timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(SCHEMA + funding.SCHEMA)
+        if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
+            try:
+                choice, status = find_candidate(plan, signal, catalog, frames)
+                if choice is not None:
+                    status["status"] = publish(db, plan, choice, signal, now, exchange_clock)
+            except ERRORS as error:
+                status = {"status": "source_unavailable", "detail": str(error)}
+        observed = min(now(), exchange_clock())
+        errors = settle(db, timing["revision"], observed, now, quote)
+        result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
+                  **summarize(db, timing["revision"], observed, exchange_clock)}
+    write_json(output, result)
+    return result
+
+
+def registration_cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--register", action="store_true")
+    mode.add_argument("--scan-only", action="store_true")
+    for name in ("proposal-cache", "expanded-cache", "funding-cache", "receipts"):
+        parser.add_argument(f"--{name}", type=Path)
+    args = parser.parse_args()
+    if args.scan_only:
+        saved = joblib.load(hourly.CACHE)
+        signal = saved["frames"]["BTC"].index.max() + HOUR
+        catalog, _, _ = hourly.feed.metadata()
+        choice, status = find_candidate(joblib.load(PLAN), signal, catalog, saved["frames"])
+        print(json.dumps({"signal_at": signal.isoformat(), **status, "choice": choice.contract if choice is not None else None,
+                          "score": float(choice.probability) if choice is not None else None}), flush=True)
+        return
+    if any(getattr(args, key) is None for key in ("proposal_cache", "expanded_cache", "funding_cache", "receipts")):
+        parser.error("registration requires the earlier proposal, funding, and settlement archives")
+    plan = register(args)
+    detail = plan["metadata"]
+    print("Registered", detail["revision"], detail["registered_at_kst"], flush=True)
+
+
+if __name__ == "__main__":
+    registration_cli()

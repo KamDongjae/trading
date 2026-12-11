@@ -82,7 +82,7 @@ def unused_clocks(args, tape, refs, observed):
                           "wide_slots_available": wide_counts, "wide_slots_sampled": wide.market_regime.value_counts().to_dict()}
 
 
-def frozen_payoff_scores(source, features):
+def frozen_payoff_fit(source):
     before = ORIGIN.BEFORE_2026
     historic, archived = DENSE.closed_features(source)
     training = historic.loc[historic.signal_at.ge(before - pd.DateOffset(years=1)) & historic.complete_at.lt(before)]
@@ -94,7 +94,6 @@ def frozen_payoff_scores(source, features):
     with threadpool_limits(limits=2):
         fitted, replay = PAYOFF.fit_bands(training)
         scores = PAYOFF.predict_bands(fitted, archived.loc[archived.signal_at.ge(before)])
-        forecast = PAYOFF.predict_bands(fitted, features)
     previous = pd.DataFrame(report["predictions"])
     previous["signal_at"] = pd.to_datetime(previous.signal_at, format="ISO8601")
     expected = previous.loc[previous.signal_at.ge(before)].set_index(frontier.KEYS).sort_index()
@@ -102,7 +101,17 @@ def frozen_payoff_scores(source, features):
     cols = ["p_long", "p_short", "expected_long", "expected_short"]
     if not current.index.equals(expected.index) or not np.allclose(current[cols], expected[cols], atol=1e-10, rtol=0.):
         raise ValueError("The hourly payoff score must reproduce the original 2026 forecasts")
-    return forecast, {"report_sha256": sha256(raw).hexdigest(), "matched_payoff_scores": len(current), **replay}
+    return fitted, {"report_sha256": sha256(raw).hexdigest(), "matched_payoff_scores": len(current), **replay}
+
+
+def registered_inputs(args):
+    exact, settings, hashes = ORIGIN.inputs()
+    original, refs, digest, _ = PAYOFF.independent_book(args)
+    payoff = json.loads(PAYOFF.OUT.read_bytes())
+    if refs != settings["references"] or digest != payoff["admission_report_sha256"]:
+        raise ValueError("Both pricing routes must come from the original trading archive")
+    fit, calibration_proof = earlier_calibration(exact, settings, hashes)
+    return exact, original, settings, fit, calibration_proof
 
 
 def seal(rated):
@@ -121,17 +130,14 @@ def seal(rated):
 
 
 def prepare(args):
-    exact, settings, hashes = ORIGIN.inputs()
-    original, refs, digest, _ = PAYOFF.independent_book(args)
-    payoff = json.loads(PAYOFF.OUT.read_bytes())
-    if refs != settings["references"] or digest != payoff["admission_report_sha256"]:
-        raise ValueError("Both pricing routes must come from the original trading archive")
-    fit, calibration_proof = earlier_calibration(exact, settings, hashes)
+    exact, original, settings, fit, calibration_proof = registered_inputs(args)
     observed = min(kst_now(), AUDIT.CASH.recent.movement.exchange_clock())
-    legacy, wide, availability = unused_clocks(args, exact, refs, observed)
+    legacy, wide, availability = unused_clocks(args, exact, settings["references"], observed)
     print("Unused settlement candidates", availability["original_slots_available"], availability["wide_slots_sampled"], flush=True)
     features = FRESH.score_features(legacy, wide)
-    forecast, payoff_proof = frozen_payoff_scores(original, features)
+    fitted, payoff_proof = frozen_payoff_fit(original)
+    with threadpool_limits(limits=2):
+        forecast = PAYOFF.predict_bands(fitted, features)
     forecast = forecast.assign(origin=forecast.cohort.map({FRESH.LEGACY: ORIGIN.ORIGINAL, FRESH.WIDE: ORIGIN.LIQUID}),
                                original_side=forecast.verdict, long_net=np.nan, short_net=np.nan)
     locked, coverage = seal(fixed_calibration(forecast, fit))

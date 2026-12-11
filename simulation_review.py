@@ -82,6 +82,7 @@ RETURN_REVIEW_FOCUS = (
     "데이터와 비용 조건에서 비교하고, 순손익·거래당 수익률·거래 수·낙폭이 어떻게 달라지는지 확인하세요. "
     "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
     "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
+    "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
 )
@@ -761,12 +762,14 @@ def funded_four_hour_snapshot(root, slot):
     policies = official.get("admitted_by_policy_and_regime", {})
     score = official.get("score_order_after_funding", {})
     observer_scores = observer.get("score_order_after_funding", {})
+    calibrated = calibrated_four_hour_snapshot(root, slot, outcome)
     return {"source": source, "status": report.get("status"), "observed_at_kst": observed.isoformat(),
             "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
             "hold_hours": 4, "win_floor": report.get("win_floor"), "fee_per_side": report.get("fee_per_side"),
             "slippage_per_side": report.get("slippage_per_side"), "journal_status": official.get("status"),
             "all_official_observations": outcome(official.get("groups", {}).get("all", {})),
             "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
+            "calibrated_liquid_universe": calibrated,
             "paired_observation": {"journal_status": observer.get("status"),
                                    "all": outcome(observer.get("groups", {}).get("all", {})),
                                    "above_floor": outcome(observer.get("groups", {}).get("above_55", {})),
@@ -775,6 +778,25 @@ def funded_four_hour_snapshot(root, slot):
             "admitted_by_policy_and_regime": {
                 policy: {regime: outcome(group) for regime, group in regimes.items()}
                 for policy, regimes in policies.items()}}
+
+
+def calibrated_four_hour_snapshot(root, slot, outcome):
+    path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        observed = datetime.fromisoformat(report["observed_at_kst"])
+        observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
+        regimes = {state: {**outcome(item["admitted"]), "published_signals": item["published_signals"],
+                           "win_loss_pairs": item["score_order"]["win_loss_pairs"],
+                           "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+                   for state, item in report["market_regimes"].items()}
+        return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
+                "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
+                "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
+                "published_before_fill": report["published_before_fill"], "by_regime": regimes}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
 
 def run(root, now, simulate_only):
@@ -824,7 +846,8 @@ def run(root, now, simulate_only):
     result = daily["runs"][run_id]
     snapshot = funded_four_hour_snapshot(root, slot)
     previous_snapshot = result.get("binance_funded_four_hour_paper")
-    if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or snapshot.get("same_review_slot"))):
+    fresh_paper = snapshot.get("same_review_slot") or snapshot.get("calibrated_liquid_universe", {}).get("same_review_slot")
+    if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or fresh_paper)):
         result["binance_funded_four_hour_paper"] = snapshot
         write_json(result_path, daily)
     if not simulate_only and not publish_deferred:
