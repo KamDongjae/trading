@@ -14,6 +14,7 @@ from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET
 MODELS = {"original": ("original_direction", "original_probability", "original_net_pct"),
           "expanded": ("verdict", "probability", "net_pct")}
 STATES = ordering.holdout.STATES
+MIN_CONFIRMATION_MONTHS = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_expanded_policy_receipt (
     revision TEXT NOT NULL,
@@ -112,7 +113,7 @@ def confirm(offers, rule, selected_at):
     months = paid.block_start.nunique()
     score = ordering.concordance(audit.BOOK(ranked).dropna(subset=["net_pct"]), ("verdict",))
     status = "awaiting_confirmation"
-    if len(held) == len(paid) and len(paid) >= MIN_CALIBRATION and months >= 3:
+    if len(held) == len(paid) and len(paid) >= MIN_CALIBRATION and months >= MIN_CONFIRMATION_MONTHS:
         status = "confirmed" if realized_gate(paid, rule["model"]) and score["ordering_supported"] else "confirmation_failed"
     return {"status": status, "candidate_selected_at_kst": selected_at, "settled_positions": len(paid), "months": months,
             "latest_verified_at_kst": paid.verified_at.max().isoformat() if len(paid) else None,
@@ -175,15 +176,64 @@ def seal(db, timing, signal, now, exchange_clock):
     return {"status": "sealed_before_fill", "admitted": bool(receipt["admitted"]), **json.loads(receipt["evidence"])}
 
 
-def summarize(db, timing, fixed, pairs, observed):
-    decisions = pd.read_sql_query("""SELECT d.signal_at,d.decided_at,d.admitted AS selected,d.market_regime,d.model,d.floor,d.evidence,
-               pair.paired_at FROM paper_expanded_adaptive_decision d
-               JOIN paper_expanded_direction_pair pair ON pair.revision=d.revision AND pair.signal_at=d.signal_at
-               WHERE d.revision=? ORDER BY d.signal_at""", db, params=(timing["revision"],))
-    for key in ("signal_at", "decided_at", "paired_at"):
+def pair_receipts(db, revision):
+    stamps = pd.read_sql_query("""SELECT pair.signal_at,pair.paired_at,receipt.verified_at
+                                    FROM paper_expanded_direction_pair pair
+                                    LEFT JOIN paper_expanded_policy_receipt receipt ON receipt.revision=pair.revision
+                                         AND receipt.signal_at=pair.signal_at
+                                    WHERE pair.revision=?""", db, params=(revision,))
+    for key in ("signal_at", "paired_at", "verified_at"):
+        stamps[key] = pd.to_datetime(stamps[key], format="ISO8601")
+    return stamps
+
+
+def verified_pairs(stamps, fixed, pairs, observed, as_of):
+    paired = fixed.loc[fixed.signal_at.isin(pairs.index)].join(pairs, on="signal_at", validate="one_to_one")
+    paired = paired.merge(stamps, on="signal_at", validate="one_to_one")
+    if len(paired) != len(pairs) or not paired.paired_at.lt(paired.timestamp).all():
+        raise ValueError("Prospective outcomes require a matched pair sealed before the modeled fill")
+    paired = paired.loc[paired.paired_at.le(as_of)].assign(block_start=lambda rows: rows.signal_at.dt.to_period("M").dt.start_time)
+    paid = paired.complete_at.le(observed) & paired.verified_at.ge(paired.complete_at) & paired.verified_at.le(as_of)
+    if not paired.loc[paid, ["net_pct", "original_net_pct"]].notna().all(axis=None):
+        raise ValueError("A verification receipt needs both funded outcomes")
+    return paired.assign(net_pct=paired.net_pct.where(paid), original_net_pct=paired.original_net_pct.where(paid),
+                         verified_at=paired.verified_at.where(paid))
+
+
+def verification_progress(paired, floor, observed, decision):
+    due = paired.complete_at.le(observed)
+    paid = paired.verified_at.notna()
+    by_model = {}
+    for model in MODELS:
+        ranked = ranked_book(paired, model)
+        eligible = audit.BOOK(ranked.loc[ranked.probability.ge(floor)])
+        mature = eligible.loc[eligible.complete_at.le(observed)]
+        settled = mature.dropna(subset=["net_pct"])
+        proof = ordering.concordance(audit.BOOK(ranked).dropna(subset=["net_pct"]), ("verdict",))
+        by_model[model] = {"eligible_positions": len(eligible),
+                           "awaiting_four_hours": int(eligible.complete_at.gt(observed).sum()),
+                           "unverified_positions": len(mature) - len(settled),
+                           "settled_months": settled.block_start.nunique(), "paid": audit.quality(settled)["verified"],
+                           "score_order": proof, "passes_forward_validation": bool(realized_gate(mature, model) and proof["ordering_supported"])}
+    phase = (decision or {}).get("confirmation")
+    if phase and phase["status"] != "confirmation_failed":
+        phase = confirm(audit.recent(paired.loc[due], observed), decision["rule"], phase["candidate_selected_at_kst"])
+    return {"paired_forecasts": len(paired), "awaiting_four_hours": int((~due).sum()), "unverified_pairs": int((due & ~paid).sum()),
+            "verified_pairs": int(paid.sum()), "latest_verified_at_kst": paired.verified_at.max().isoformat() if paid.any() else None,
+            "fixed_score_floor": floor, "fixed_floor_models": by_model, "candidate_confirmation": phase}
+
+
+def summarize(db, timing, fixed, pairs, observed, *, as_of=None, receipts=None):
+    as_of = observed if as_of is None else as_of
+    stamps = pair_receipts(db, timing["revision"]) if receipts is None else receipts
+    paired = verified_pairs(stamps, fixed, pairs, observed, as_of)
+    decisions = pd.read_sql_query("""SELECT signal_at,decided_at,admitted AS selected,market_regime,model,floor,evidence
+                                    FROM paper_expanded_adaptive_decision WHERE revision=? ORDER BY signal_at""",
+                                  db, params=(timing["revision"],))
+    for key in ("signal_at", "decided_at"):
         decisions[key] = pd.to_datetime(decisions[key], format="ISO8601")
-    decisions = decisions.loc[decisions.signal_at.isin(fixed.signal_at)]
-    rows = fixed.join(pairs, on="signal_at", validate="one_to_one").merge(decisions, on=["signal_at", "market_regime"], validate="one_to_one")
+    decisions = decisions.loc[decisions.signal_at.isin(paired.signal_at) & decisions.decided_at.le(as_of)]
+    rows = paired.merge(decisions, on=["signal_at", "market_regime"], validate="one_to_one")
     if len(rows) != len(decisions) or not (rows.decided_at.ge(rows.paired_at) & rows.decided_at.lt(rows.timestamp)).all():
         raise ValueError("All regime decisions must precede their paired paper fill")
     booked = rows.loc[rows.selected.eq(1)]
@@ -207,7 +257,10 @@ def summarize(db, timing, fixed, pairs, observed):
                 "passes_forward_validation": (len(exact) == len(due) and frontier.robust_at_cost(exact) and proof["ordering_supported"]
                                               and (alternate.empty or better_than_original(alternate)))}
 
-    by_state = decisions.drop_duplicates("market_regime", keep="last").set_index("market_regime")
-    return {"status": "observing", "decisions_before_fill": len(decisions), "overall": outcome(booked), "by_regime": {
-        state: {"last_decision": json.loads(by_state.at[state, "evidence"]) if state in by_state.index else None,
-                **outcome(booked.loc[booked.market_regime.eq(state)])} for state in STATES}}
+    latest = decisions.drop_duplicates("market_regime", keep="last").set_index("market_regime").evidence.map(json.loads).to_dict()
+    return {"status": "observing", "decisions_before_fill": len(decisions), "verification_as_of_kst": as_of.isoformat(),
+            "minimum_confirmation_positions": MIN_CALIBRATION, "minimum_confirmation_months": MIN_CONFIRMATION_MONTHS,
+            "overall": outcome(booked), "by_regime": {state: {
+                "last_decision": latest.get(state), **outcome(booked.loc[booked.market_regime.eq(state)]),
+                "verification_progress": verification_progress(paired.loc[paired.market_regime.eq(state)], timing["score_floor"], observed, latest.get(state))}
+                for state in STATES}}

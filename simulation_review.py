@@ -1334,10 +1334,23 @@ def expanded_exit_paper_snapshot(observer):
                         "paid": {key: item["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
                         "score_order_pct": item["score_order"]["score_order_pct"]}
 
+            def regime_outcome(item):
+                result = {"last_decision": item["last_decision"], **adaptive_outcome(item)}
+                if "verification_progress" in item:
+                    progress = item["verification_progress"]
+                    result["verification_progress"] = {**progress, "fixed_floor_models": {
+                        name: {**{key: model[key] for key in ("eligible_positions", "awaiting_four_hours", "unverified_positions", "settled_months",
+                                                              "passes_forward_validation")},
+                               "paid": {key: model["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                               "score_order_pct": model["score_order"]["score_order_pct"]}
+                        for name, model in progress["fixed_floor_models"].items()}}
+                return result
+
+            verification = {key: adaptive[key] for key in ("verification_as_of_kst", "minimum_confirmation_positions", "minimum_confirmation_months")
+                            if key in adaptive}
             snapshot["adaptive_thresholds"] = {"status": "observing", "decisions_before_fill": adaptive["decisions_before_fill"],
-                                                "overall": adaptive_outcome(adaptive["overall"]), "by_regime": {
-                                                    state: {"last_decision": item["last_decision"], **adaptive_outcome(item)}
-                                                    for state, item in adaptive["by_regime"].items()}}
+                                                **verification, "overall": adaptive_outcome(adaptive["overall"]),
+                                                "by_regime": {state: regime_outcome(item) for state, item in adaptive["by_regime"].items()}}
         elif adaptive:
             snapshot["adaptive_thresholds"] = adaptive
     return snapshot

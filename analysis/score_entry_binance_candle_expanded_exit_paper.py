@@ -185,6 +185,8 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
         sealed = pd.read_sql_query("""SELECT signal_at,contract,policy,exit_at,exit_reason,net_pct,optimistic_net_pct,ambiguous_funding
                                       FROM paper_expanded_exit_outcome WHERE revision=?""", db, params=(revision_key,))
         pairs = direction.paired_signals(db, timing)
+        receipts = adaptive.pair_receipts(db, revision_key)
+        verification_as_of = max(now(), observed)
     finally:
         db.execute("RELEASE read_expanded_settlement")
     pairs = pairs.loc[pairs.index.isin(book.signal_at)]
@@ -222,7 +224,7 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
         sample[label or "all"] = {"by_policy": statistics,
                                   "fixed_four_hour_score_order": ordering.concordance(forecasts.loc[forecasts.net_pct.notna()], ("market_regime", "verdict"))}
     try:
-        adaptive_report = adaptive.summarize(db, timing, fixed, pairs, observed)
+        adaptive_report = adaptive.summarize(db, timing, fixed, pairs, observed, as_of=verification_as_of, receipts=receipts)
     except (*funding.ERRORS, sqlite3.Error, pd.errors.DatabaseError) as error:
         adaptive_report = {"status": "unavailable", "detail": str(error)}
     return {"status": "collecting_outcomes" if len(book) else "awaiting_candidates", "revision": revision_key,
