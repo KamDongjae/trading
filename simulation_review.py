@@ -865,6 +865,29 @@ def liquid_direction_replay_snapshot(root, paper):
         return {"status": "unavailable", "detail": type(error).__name__}
 
 
+def break_even_error_snapshot(root, btc):
+    path = root / "results" / "score_entry_binance_candle_funded_breakeven_recalibration.json"
+    try:
+        report = read_json(path)
+        if (report["original_model_revision"] != btc.get("revision")
+                or any(report[key] != btc[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side"))):
+            return {"status": "different_model_or_costs"}
+        scopes = {}
+        for name, models in report["results"].items():
+            original = models["registered"]["down/SHORT"]
+            corrected = models["original_score_gain_and_loss"]["down/SHORT"]
+            selected = corrected["selected"]["verified"]
+            scopes[name] = {"original_prediction_error": original["prediction_error"],
+                            "recalibrated_positions": selected["n"], "recalibrated_win_pct": selected["win_pct"],
+                            "recalibrated_mean_net_pct": selected["mean_net_pct"],
+                            "recalibrated_passed": corrected["passes_55_profit_and_omissions"]}
+        return {"status": "evaluated", "source": path.relative_to(root).as_posix(), "down_short": scopes}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -930,6 +953,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
             break_even_comparison.update({key: break_even[key] for key in ("qualified_parent_clocks", "sealed_break_even_clocks")})
             break_even_comparison["scan"] = break_even["scan"]
             break_even_comparison["disjoint_archive_passed"] = break_even.get("disjoint_archive_passed")
+            break_even_comparison["historical_error"] = break_even_error_snapshot(root, btc)
             for name in ("original_55", "positive_expectancy"):
                 break_even_comparison[name] = outcome(break_even[name])
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
