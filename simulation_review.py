@@ -887,11 +887,22 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 btc_comparison["adaptive"].update({key: adaptive[key] for key in (
                     "decisions_before_fill", "admitted", "latest_by_regime_and_side")})
                 btc_comparison["adaptive"]["by_regime"] = {state: outcome(item) for state, item in adaptive["by_regime"].items()}
+        directional = report.get("liquid_direction_comparison", {})
+        side_comparison = {"status": directional.get("status", "not_available")}
+        if side_comparison["status"] == "observing":
+            side_comparison["scan"] = directional["scan"]["status"]
+            side_comparison["by_regime"] = {state: {**{key: item[key] for key in (
+                "sealed_same_clock", "disjoint_same_clock", "funded_same_clock", "different_contract_same_clock",
+                "both_above_floor_funded_clocks", "long_minus_short_funded_net_pct", "long_minus_short_both_above_floor_net_pct")},
+                "arms": {side: {name: outcome(arm[name]) for name in ("all", "matched", "above_floor")} | {"score_order": arm["score_order"]}
+                         for side, arm in item["arms"].items()}}
+                for state, item in directional["by_regime"].items()}
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
-                "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison}
+                "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
+                "liquid_direction_comparison": side_comparison}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

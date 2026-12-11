@@ -18,6 +18,7 @@ import score_entry_binance_candle_forward as storage
 import score_entry_binance_candle_btc_adaptive_paper as btc_adaptive
 import score_entry_binance_candle_btc_payoff_paper as btc_payoff
 import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
+import score_entry_binance_candle_calibrated_sides_paper as sides
 import score_entry_binance_candle_funded_calibrated_transfer as study
 import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
@@ -162,7 +163,8 @@ def find_candidate(plan, signal, catalog, frames, *, paired=False):
         scores = study.fixed_calibration(study.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
     choice = scores.sort_values(["probability", "contract"], ascending=[False, True]).iloc[0]
     contender = study.rank_liquidity(study.near_score_pool(scores, choice)) if paired and choice.probability >= TARGET else None
-    return choice, contender, {**info, "status": "scored", "scored_candidates": len(scores), "unmapped_active_contracts": len(active - catalog.keys())}
+    return choice, contender, {**info, "status": "scored", "scored_candidates": len(scores),
+                              "direction_candidates": sides.best_offers(scores), "unmapped_active_contracts": len(active - catalog.keys())}
 
 
 def publish(db, plan, row, signal, now, exchange_clock, *, comparison=None, contender=None):
@@ -279,6 +281,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     btc_result = {"status": "not_registered"}
     btc_scan = {"status": "outside_publication_window"}
     adaptive_scan = {"status": "outside_publication_window"}
+    side_scan = {"status": "outside_publication_window"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -298,6 +301,11 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None)
                 if choice is not None:
                     status["status"] = publish(db, plan, choice, signal, now, exchange_clock, comparison=comparison, contender=contender)
+                    if status["status"] == "sealed_before_fill" and "direction_candidates" in status:
+                        try:
+                            side_scan = {"status": sides.publish(db, timing, status["direction_candidates"], signal, now, exchange_clock)}
+                        except ERRORS as error:
+                            side_scan = {"status": "unavailable", "detail": str(error)}
                     if btc_plan is not None and status["status"] == "sealed_before_fill":
                         try:
                             btc_scan = btc_payoff.publish(db, btc_plan, choice, signal, now, exchange_clock,
@@ -335,8 +343,18 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 comparison_result = liquidity.summarize(comparison, baseline, alternative)
             except ERRORS as error:
                 comparison_result = {"status": "unavailable", "detail": str(error)}
+        try:
+            side_books = {}
+            for side in sides.SIDES:
+                trial = sides.revision(timing["revision"], side)
+                errors.extend(settle(db, trial, observed, now, cached_quote))
+                side_books[side] = funded_book(db, trial, observed, exchange_clock)
+            side_result = sides.summarize(side_books, timing, observed, side_scan)
+        except ERRORS as error:
+            side_result = {"status": "unavailable", "detail": str(error), "scan": side_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
-                  **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result}
+                  **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
+                  "liquid_direction_comparison": side_result}
     write_json(output, result)
     return result
 
