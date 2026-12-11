@@ -709,7 +709,6 @@ class TradingClient:
         self.amount_entry.grid(row=0, column=3, padx=(0, 8))
         tk.Label(inp, text="배율(x):", font=("Arial", FONT_INPUT)).grid(row=0, column=4, padx=(0, 2))
         self.leverage_entry = tk.Entry(inp, width=ENTRY_W_LEV, font=("Arial", FONT_INPUT))
-        self.leverage_entry.insert(0, str(DEFAULT_LEVERAGE))
         self.leverage_entry.grid(row=0, column=5, padx=(0, 2))
 
         # [2026-07-25 추가] 포지션 탭 정렬 바 — 이름순/수익률순. 코인탭 정렬바(sortbar)랑
@@ -844,6 +843,8 @@ class TradingClient:
         # 켜져 있으면 판정 롱/숏이 새로 뜰 때마다 바로 진입. 클라이언트가 켜져 있을 때만 동작.
         # 켠 순간 이미 떠 있던 신호는 건너뛰고, 그 뒤 새로 뜨는 신호만 산다.
         self.auto_cfg = self._load_auto_entry()
+        self._order_field_defaults = ("", "")
+        self._fill_order_defaults()
         self.btn_auto_entry = tk.Button(exchange_bar, font=("Arial", self.FONT_SMALL, "bold"),
                                         fg="white", padx=8, pady=2, command=self.open_auto_entry_dialog)
         self.btn_auto_entry.pack(side="left", padx=(6, 2))
@@ -2354,6 +2355,8 @@ class TradingClient:
         acc = read_account_snapshot()
         if acc:
             self._account = acc
+            if self._order_defaults_need_account:
+                self._fill_order_defaults()
             self._update_account_labels()
             try:
                 self._auto_close_check()
@@ -3652,6 +3655,45 @@ class TradingClient:
         except Exception as e:
             print(f"자동진입 설정 저장 실패: {e}")
 
+    def _auto_entry_leverage(self):
+        lev = int(self.auto_cfg.get('lev', AUTO_ENTRY_LEVERAGE))
+        return min(lev, AUTO_ENTRY_LEV_MAX) if AUTO_ENTRY_LEV_MAX else lev
+
+    def _auto_entry_amount(self, cash, equity, n_open, lev, *, short=False, strong=False):
+        cfg = self.auto_cfg
+        mode = cfg.get('amt_mode')
+        if mode == 'pct':
+            return round(cash * float(cfg.get('pct', AUTO_ENTRY_PCT)) / 100, 2)
+        if mode == 'rule':
+            start_seed = float(cfg.get('start_seed') or 0) or float(bank_total_deposit or 0) or cash
+            return sizing_rule.run(cfg.get('rule', ''), start_seed, equity, n_open,
+                                   int(short), int(strong), lev, cash=cash)
+        return float(cfg.get('usd', AUTO_ENTRY_USD))
+
+    def _fill_order_defaults(self):
+        """Prefill the base amount before a manual order's ticker and side are chosen."""
+        lev = self._auto_entry_leverage()
+        cash, account_time, positions = self._account
+        mode = self.auto_cfg.get('amt_mode')
+        dynamic = mode in ('pct', 'rule')
+        self._order_defaults_need_account = dynamic and not account_time
+        amount_text = ""
+        if not self._order_defaults_need_account:
+            equity = cash + sum(float(p.get('amount') or 0) + float(p.get('pnl') or 0) for p in positions)
+            try:
+                amount = self._auto_entry_amount(cash, equity, len(positions), lev)
+            except Exception as e:
+                print(f"주문 기본 금액 계산 실패: {e}")
+                amount = 0
+            if isfinite(amount) and (amount >= 1 if dynamic else amount > 0):
+                amount_text = f"{amount:.2f}".rstrip('0').rstrip('.')
+        defaults = (amount_text, str(lev))
+        for field, old, new in zip((self.amount_entry, self.leverage_entry), self._order_field_defaults, defaults):
+            if field.get() in ("", old):
+                field.delete(0, tk.END)
+                field.insert(0, new)
+        self._order_field_defaults = defaults
+
     def _highlight_auto_entry_button(self):
         c = self.auto_cfg
         if c.get('on') or c.get('cf_on'):
@@ -3802,6 +3844,7 @@ class TradingClient:
             self.auto_cfg['lev_migrated_20261205'] = True
             self.auto_cfg['lev_migrated_20261207'] = True  # [2026-12-05] 설정 창에서 저장한 레버리지는 재시작 때 덮어쓰지 않음
             self._save_auto_entry()
+            self._fill_order_defaults()
             if self.auto_cfg['on'] and not was_on:
                 self._auto_primed = set()   # 켤 때 이미 떠 있던 신호는 사지 않음
                 self._cfg(self.auto_entry_status, text="켜짐 — 새 신호부터 진입", fg="#2f7fbf")
@@ -3967,9 +4010,7 @@ class TradingClient:
                 decisions.update((ticker, "포지션 초기화 대기") for ticker, _ in new_signals)
             return
         c = self.auto_cfg
-        usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), int(c.get('lev', AUTO_ENTRY_LEVERAGE))
-        if AUTO_ENTRY_LEV_MAX and lev > AUTO_ENTRY_LEV_MAX:
-            lev = AUTO_ENTRY_LEV_MAX  # [2026-12-07 사용자 요청] 자동진입 배율 상한 3배
+        usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), self._auto_entry_leverage()
         action = 'open_force' if c.get('force') else 'open'
 
         held = {p['ticker']: p.get('position_type', '') for p in (self._account[2] if self._account else [])}
@@ -4031,33 +4072,26 @@ class TradingClient:
                 log(t, ptype, "skip", "반대 방향 포지션 보유 중")
                 continue
             # [2026-11-22 수동, 사용자 요청] 강한 숏(4h예상 ≤ -1.0%)은 진입 금액 2배
-            amt = usd
             e4 = row_t.get('exp4')
             try:
                 e4 = float(e4) if e4 not in (None, '') else None
             except Exception:
                 e4 = None
             strong = ptype == 'short' and e4 is not None and e4 <= AUTO_ENTRY_STRONG_SHORT_EXP4
-            if pct_mode:
-                amt = round(cash * pct / 100.0, 2)
-                if amt < 1:
-                    log(t, ptype, "skip", f"현금 ${cash:,.2f}의 {pct:g}% = ${amt:g} (1달러 미만)")
-                    continue
-            elif rule_mode:
-                # [2026-11-22] 사용자 정의 규칙: start_seed=설정값, current_seed=지금 현금
-                if not sizing_rule:
-                    log(t, ptype, "fail", "sizing_rule.py 없음 — 사용자 정의 계산 불가")
-                    continue
-                sd = float(c.get('start_seed') or 0) or float(bank_total_deposit or 0) or cash
-                try:
-                    amt = sizing_rule.run(c.get('rule', ''), sd, equity, n_open, 1 if ptype == 'short' else 0,
-                                          1 if strong else 0, lev, cash=cash)
-                except Exception as e:
-                    log(t, ptype, "fail", f"사용자 정의 규칙 오류: {e}")
-                    continue
-                if amt < 1:
-                    log(t, ptype, "skip", f"사용자 정의 결과 ${amt:g} (start ${sd:,.0f} / current ${equity:,.2f})")
-                    continue
+            if rule_mode and not sizing_rule:
+                log(t, ptype, "fail", "sizing_rule.py 없음 — 사용자 정의 계산 불가")
+                continue
+            try:
+                amt = self._auto_entry_amount(cash, equity, n_open, lev, short=ptype == 'short', strong=strong)
+            except Exception as e:
+                log(t, ptype, "fail", f"진입 금액 계산 오류: {e}")
+                continue
+            if pct_mode and amt < 1:
+                log(t, ptype, "skip", f"현금 ${cash:,.2f}의 {pct:g}% = ${amt:g} (1달러 미만)")
+                continue
+            if rule_mode and amt < 1:
+                log(t, ptype, "skip", f"사용자 정의 결과 ${amt:g} (총자산 ${equity:,.2f})")
+                continue
             if strong and c.get('strong_x2', True):
                 amt = amt * AUTO_ENTRY_STRONG_MULT
             try:
