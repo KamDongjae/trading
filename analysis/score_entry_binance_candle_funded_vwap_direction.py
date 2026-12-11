@@ -47,7 +47,7 @@ def load_book(args):
             raise ValueError("The sealed high-score baseline changed")
     high["cohort"] = np.where(high.signal_at.lt(BOUNDARY), downside.NATIVE_TRAIN, downside.NATIVE_TEST)
     fields = ["signal_at", "timestamp", "complete_at", "block_start", "contract", "ticker", "market_regime", "verdict",
-              "probability", "net_pct", "price_net_pct", "funding_pct", "cohort"]
+              "probability", "net_pct", "price_net_pct", "funding_pct", "payments_while_open", "cohort"]
     combined = pd.concat([session[fields], high[fields]], ignore_index=True).sort_values("signal_at", ignore_index=True)
     if (combined.timestamp.shift(-1).lt(combined.complete_at).any()
             or combined[["net_pct", "price_net_pct", "funding_pct"]].isna().any(axis=None)):
