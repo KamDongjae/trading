@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 
 import joblib
@@ -12,6 +13,7 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_expanded_adaptive_paper as adaptive
 import score_entry_binance_candle_expanded_direction_paper as direction
 import score_entry_binance_candle_funded_calibrated_exits as exits
 import score_entry_binance_candle_funded_score_order_gate as ordering
@@ -38,7 +40,7 @@ CREATE TABLE IF NOT EXISTS paper_expanded_exit_outcome (
     PRIMARY KEY (revision, signal_at, policy),
     CHECK (optimistic_net_pct >= net_pct)
 );
-""" + direction.SCHEMA
+""" + direction.SCHEMA + adaptive.SCHEMA
 
 
 def revision(metadata, model):
@@ -146,7 +148,7 @@ def close_position(row, events, observed, fetch, original_direction):
     return result, original_net
 
 
-def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=None):
+def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=None, now=kst_now):
     revision_key = timing["revision"]
     pairs = direction.paired_signals(db, timing)
     original_sides = pairs.original_direction.to_dict()
@@ -176,6 +178,8 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
             if original_net is not None:
                 db.execute("""UPDATE paper_expanded_direction_pair SET original_net_pct=?
                               WHERE revision=? AND signal_at=? AND original_net_pct IS NULL""", (original_net, revision_key, key[1]))
+                db.execute("INSERT OR IGNORE INTO paper_expanded_policy_receipt VALUES (?,?,?)",
+                           (revision_key, key[1], max(now(), observed).isoformat()))
     db.execute("SAVEPOINT read_expanded_settlement")
     try:
         sealed = pd.read_sql_query("""SELECT signal_at,contract,policy,exit_at,exit_reason,net_pct,optimistic_net_pct,ambiguous_funding
@@ -217,13 +221,18 @@ def review(db, timing, book, observed, exchange_clock, fetch, *, funding_fetch=N
             statistics[name] = result
         sample[label or "all"] = {"by_policy": statistics,
                                   "fixed_four_hour_score_order": ordering.concordance(forecasts.loc[forecasts.net_pct.notna()], ("market_regime", "verdict"))}
+    try:
+        adaptive_report = adaptive.summarize(db, timing, fixed, pairs, observed)
+    except (*funding.ERRORS, sqlite3.Error, pd.errors.DatabaseError) as error:
+        adaptive_report = {"status": "unavailable", "detail": str(error)}
     return {"status": "collecting_outcomes" if len(book) else "awaiting_candidates", "revision": revision_key,
             "registered_at_kst": timing["registered_at_kst"], "sealed_forecasts": len(book), "reserved_positions": len(admitted),
             "earlier_exit_recipe_passed": timing["earlier_exit_recipe_passed"], "policies": timing["policies"],
             "awaiting_four_hours": len(admitted) - len(completed), "verified_candidates": int(matched.sum()),
             "verified_reserved_positions": int(matched.loc[completed.index].sum()), "quote_errors": errors,
             "awaiting_verified_funding": len(pending_funding), "funding_status_examples": pending_funding[:8],
-            "direction_comparison": direction.report(fixed, pairs, observed), "all": sample.pop("all"), "by_regime": sample}
+            "direction_comparison": direction.report(fixed, pairs, observed),
+            "adaptive_thresholds": adaptive_report, "all": sample.pop("all"), "by_regime": sample}
 
 
 if __name__ == "__main__":

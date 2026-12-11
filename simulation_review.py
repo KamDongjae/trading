@@ -1262,6 +1262,19 @@ def expanded_exit_paper_snapshot(observer):
         paired = observer.get("direction_comparison")
         if paired:
             snapshot["direction_comparison"] = direction_comparison_snapshot(paired)
+        adaptive = observer.get("adaptive_thresholds")
+        if adaptive and adaptive.get("status") == "observing":
+            def adaptive_outcome(item):
+                return {**{key: item[key] for key in ("admitted", "awaiting_four_hours", "unverified", "passes_forward_validation")},
+                        "paid": {key: item["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                        "score_order_pct": item["score_order"]["score_order_pct"]}
+
+            snapshot["adaptive_thresholds"] = {"status": "observing", "decisions_before_fill": adaptive["decisions_before_fill"],
+                                                "overall": adaptive_outcome(adaptive["overall"]), "by_regime": {
+                                                    state: {"last_decision": item["last_decision"], **adaptive_outcome(item)}
+                                                    for state, item in adaptive["by_regime"].items()}}
+        elif adaptive:
+            snapshot["adaptive_thresholds"] = adaptive
     return snapshot
 
 

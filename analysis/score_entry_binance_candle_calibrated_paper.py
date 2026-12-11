@@ -362,6 +362,11 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                                  "probability": float(expanded_choice.probability)}
                                 if state == "sealed_before_fill":
                                     expanded_scan["direction_pair"] = expanded.direction.seal(db, expanded_plan["metadata"], signal, now, exchange_clock)
+                                    if expanded_scan["direction_pair"] == "paired_before_fill":
+                                        try:
+                                            expanded_scan["adaptive_threshold"] = expanded.adaptive.seal(db, expanded_plan["metadata"], signal, now, exchange_clock)
+                                        except (*ERRORS, pd.errors.DatabaseError) as error:
+                                            expanded_scan["adaptive_threshold"] = {"status": "unavailable", "detail": str(error)}
                         except ERRORS as error:
                             expanded_scan = {"status": "unavailable", "detail": str(error)}
                     if side_scan["status"] == "sealed_before_fill":
@@ -451,7 +456,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 expanded_timing = expanded_plan["metadata"]
                 expanded_errors = settle(db, expanded_timing["revision"], observed, now, ranged_quotes)
                 expanded_book = position_book(db, expanded_timing["revision"])
-                expanded_result = {**expanded.review(db, expanded_timing, expanded_book, observed, exchange_clock, exit_quotes),
+                expanded_result = {**expanded.review(db, expanded_timing, expanded_book, observed, exchange_clock, exit_quotes, now=now),
                                    "scan": expanded_scan, "retryable_pricing_errors": expanded_errors}
             except (*ERRORS, AttributeError) as error:
                 expanded_result = {"status": "unavailable", "detail": str(error), "scan": expanded_scan}
