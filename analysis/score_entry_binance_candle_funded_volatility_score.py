@@ -110,8 +110,8 @@ def choose_cut(earlier):
     return max(eligible, default=None, key=lambda result: (result["worst_month_out_net_pct"], result["n"]))
 
 
-def adaptive(scored, dates, *, freeze_at=None):
-    calibrated = scored.loc[scored.cohort.isin(payoff.direction.TRAIN_COHORTS)]
+def adaptive(scored, dates, *, freeze_at=None, training_cohorts=payoff.direction.TRAIN_COHORTS):
+    calibrated = scored.loc[scored.cohort.isin(training_cohorts)]
     trace, applied = [], []
     for month, offers in dates.groupby("block_start", sort=True):
         boundary = month if freeze_at is None else freeze_at
