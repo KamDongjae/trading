@@ -65,7 +65,7 @@ def calendar(*, gate_builder=breadth_gates, require_bull=True):
     for ticker, raw in tapes.items():
         if ticker in ("BTC", "ETH"):
             continue
-        frame = raw.join(context[["market_regime", "leader_return"]])
+        frame = raw.join(context[["market_regime", "leader_return", "breadth", "median1", "market_r4"]])
         strength = (.6 * (frame.r24 - frame.leader_return) + .4 * frame.r4) / frame.atr_pct
         eligible = frame.r4.gt(0.) & frame.atr_pct.gt(0.) & frame.liquidity.ge(500_000.) & strength.gt(0.)
         if require_bull:
@@ -77,8 +77,9 @@ def calendar(*, gate_builder=breadth_gates, require_bull=True):
     rows = pd.concat(offers, ignore_index=True)
     chosen = rows.sort_values(["signal_at", "strength", "ticker"], ascending=[True, False, True], kind="stable").drop_duplicates("signal_at")
     _, proxy_net = entry_returns(chosen.verdict, chosen.proxy_open, chosen.proxy_close)
+    _, proxy_short = entry_returns(pd.Series("SHORT", index=chosen.index), chosen.proxy_open, chosen.proxy_close)
     chosen = chosen.assign(timestamp=chosen.signal_at + rotation.ENTRY, complete_at=chosen.signal_at + rotation.ENTRY + rotation.HOLD,
-                           block_start=chosen.signal_at.dt.to_period("M").dt.start_time, proxy_net=proxy_net,
+                           block_start=chosen.signal_at.dt.to_period("M").dt.start_time, proxy_net=proxy_net, proxy_short_net=proxy_short,
                            prior=.5 + .5 * np.tanh(chosen.strength / 4.)).reset_index(drop=True)
     return chosen, {name: int(gate.sum()) for name, gate in gates.items()}
 
