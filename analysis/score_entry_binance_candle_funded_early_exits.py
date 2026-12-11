@@ -74,12 +74,12 @@ def replay_funding_bounds(row, amounts):
     return exit_funding_bounds(amounts, row.timestamp + row.exit_minute * MINUTE)
 
 
-def funded_exits(positions, paths, events):
+def funded_exits(positions, paths, events, *, policies=POLICIES, simulator=stop.simulate):
     audited = positions.loc[positions.index.isin(paths) & positions.net_pct.notna()].copy()
     prices = audited.assign(net_pct=audited.price_net_pct, atr_pct=np.exp(audited.log_atr))
     alternatives = {}
-    for name, parameters in POLICIES.items():
-        replay = stop.apply_exits(prices, paths, parameters)
+    for name, parameters in policies.items():
+        replay = stop.apply_exits(prices, paths, parameters, simulator=simulator)
         if not (replay.index.equals(audited.index) and replay.timestamp.equals(audited.timestamp)
                 and replay.complete_at.equals(audited.complete_at) and replay.exit_minute.between(1, 240).all()):
             raise ValueError("An early exit must preserve the quoted entry and its four-hour booking slot")

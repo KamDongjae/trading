@@ -36,10 +36,14 @@ def level_for_net(entry, target, side):
     return result
 
 
+def atr_stop_pct(entry, side, atr, multiplier):
+    return float(np.clip(multiplier * atr - net_at_price(entry, entry, side), 3., 7.))
+
+
 def simulate(bars, minutes, side, atr, *, stop=None, take=None, checkpoint=None, atr_multiplier=None):
     entry = bars[0, 0]
     if atr_multiplier is not None:
-        stop = float(np.clip(atr_multiplier * atr - net_at_price(entry, entry, side), 3., 7.))
+        stop = atr_stop_pct(entry, side, atr, atr_multiplier)
     raw_stop = None if stop is None else 100 * side * (1 - level_for_net(entry, -stop, side) / entry)
     raw_take = None if take is None else 100 * side * (level_for_net(entry, take, side) / entry - 1)
     price, bar, reason, both = exit_price(bars, side, raw_take, raw_stop)
@@ -72,12 +76,12 @@ def simulate_trailing(bars, minutes, side, atr, *, activate, giveback=None, lock
     return price, int(minutes[first]), f"{source}_gap" if gaps[first] else source, False
 
 
-def apply_exits(rows, paths, policy):
+def apply_exits(rows, paths, policy, *, simulator=simulate):
     records = []
     for index, row in rows.iterrows():
         bars, minutes = paths[index]
         side = 1 if row.verdict == "LONG" else -1
-        records.append((bars[0, 0], *simulate(bars, minutes, side, row.atr_pct, **policy)))
+        records.append((bars[0, 0], *simulator(bars, minutes, side, row.atr_pct, **policy)))
     data = pd.DataFrame(records, index=rows.index, columns=["entry", "exit", "exit_minute", "exit_reason", "both_barriers"])
     _, pnl = entry_returns(rows.verdict, data.entry, data.exit)
     return rows.assign(net_pct=pnl, exit_minute=data.exit_minute, exit_reason=data.exit_reason, both_barriers=data.both_barriers)
