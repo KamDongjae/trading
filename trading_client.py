@@ -2136,7 +2136,7 @@ class TradingClient:
                 card = tk.Frame(self.pos_inner, bg=DARK_BG, bd=1, relief="solid",
                                  highlightbackground="#2b2f36", highlightthickness=1)
 
-                # --- 헤더: 배지 + 티커 + Perp/Cross 태그 + 경고 ---
+                # --- 헤더: 배지 + 티커 + Perp/Cross 태그 + 진입 시각 ---
                 hdr = tk.Frame(card, bg=DARK_BG, cursor="hand2")
                 hdr.pack(fill="x", padx=8, pady=(8, 4))
                 card._badge = tk.Label(hdr, font=("Arial", fs, "bold"), width=2, fg="white", cursor="hand2")
@@ -2165,8 +2165,10 @@ class TradingClient:
                 card._tag_src.pack(side="left", padx=(4, 0))
                 card._trend_light = tk.Label(hdr, font=("Arial", fs_small, "bold"), bg=DARK_BG, fg=DIM)
                 card._trend_light.pack(side="left", padx=(5, 0))
+                card._entry_time = tk.Label(hdr, font=("Arial", fs_small), bg=DARK_BG, fg=DIM, anchor="e")
+                card._entry_time.pack(side="right")
                 card._warn = tk.Label(hdr, font=("Arial", fs_small, "bold"), bg=DARK_BG, fg="#f6465a")
-                card._warn.pack(side="right")
+                card._warn.pack(side="right", padx=(0, 6))
 
                 tk.Frame(card, bg="#2b2f36", height=1).pack(fill="x", padx=8)
 
@@ -2237,7 +2239,7 @@ class TradingClient:
                     self.ticker_entry.delete(0, tk.END)
                     self.ticker_entry.insert(0, tk_)
                 for wdg in (card, hdr, card._badge, card._tag_perp, card._tag_cross,
-                            card._trend_light, pnl_row, pnl_col, card._pnl, roi_col, card._roe, row2, row3):
+                            card._trend_light, card._entry_time, pnl_row, pnl_col, card._pnl, roi_col, card._roe, row2, row3):
                     wdg.bind("<ButtonPress-1>", self._pos_press, add="+")
                     wdg.bind("<B1-Motion>", self._pos_motion, add="+")
                     wdg.bind("<ButtonRelease-1>", _fill, add="+")
@@ -2258,6 +2260,8 @@ class TradingClient:
             self._cfg(card._trend_light, text=f"P{pred['score']}{arrow}", fg=pred['tier_color'])
             warn_txt = "!!!!" if risk >= 70 else ("PRED⚠" if pred['risk'] == 'HIGH' else "")
             self._cfg(card._warn, text=warn_txt)
+            entry_time = str(p.get('entry_time') or '').replace('T', ' ', 1)[:19]
+            self._cfg(card._entry_time, text=f"진입 {entry_time}" if entry_time else "")
             # [2026-07-26 추가] 바이낸스 미상장 코인(price_currency=='krw')은 포지션 탭에서
             # 손익을 원화로 보여준다 — 실제 정산(잔고 반영)은 청산 시점 환율로 서버가
             # 달러 환산해서 처리하고, 여기 표시는 어디까지나 "지금 원화로 얼마 벌었는지" 참고용.
