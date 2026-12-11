@@ -21,6 +21,7 @@ import score_entry_binance_candle_btc_adaptive_paper as btc_adaptive
 import score_entry_binance_candle_btc_payoff_paper as btc_payoff
 import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
 import score_entry_binance_candle_calibrated_sides_paper as sides
+import score_entry_binance_candle_expanded_exit_paper as expanded
 import score_entry_binance_candle_funded_calibrated_transfer as study
 import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
@@ -168,6 +169,7 @@ def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_det
     contender = study.rank_liquidity(study.near_score_pool(scores, choice)) if paired and choice.probability >= TARGET else None
     offers = sides.best_offers(scores)
     if candidate_details is not None:
+        candidate_details["closed_candidate"] = rows.loc[rows.contract.eq(choice.contract)]
         short = scores.loc[scores.contract.eq(offers["SHORT"]["contract"])].iloc[0]
         candidate_details["SHORT"] = short.copy()
         candidate_details["SHORT"].loc[["verdict", "probability"]] = ["SHORT", offers["SHORT"]["probability"]]
@@ -250,16 +252,19 @@ def settle(db, revision, observed, now, fetch):
     return errors
 
 
-def funded_book(db, revision, observed, exchange_clock):
+def position_book(db, revision):
     book = pd.read_sql_query("""SELECT *, fill_at AS timestamp FROM calibrated_paper_signal
                              WHERE revision=? AND sealed_at IS NOT NULL ORDER BY signal_at""", db, params=(revision,))
     for key in ("signal_at", "timestamp", "complete_at", "sealed_at", "settled_at"):
         book[key] = pd.to_datetime(book[key], format="ISO8601")
+    return book.assign(block_start=book.signal_at.dt.to_period("M").dt.start_time)
+
+
+def funded_book(db, revision, observed, exchange_clock):
+    book = position_book(db, revision)
     windows = funding.payment_windows(db, book, observed, exchange_clock, funding.fetch_events)
     verified = funding.settled_funding(book, windows)
-    paid = book.drop(columns="net_pct").join(verified[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
-    paid["block_start"] = paid.signal_at.dt.to_period("M").dt.start_time
-    return paid
+    return book.drop(columns="net_pct").join(verified[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
 
 
 def summarize(paid, observed):
@@ -276,7 +281,7 @@ def summarize(paid, observed):
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
             comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
-            book_quote=book_depth.fetch):
+            book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -296,6 +301,9 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     break_even_scan = {"status": "outside_publication_window"}
     break_even_result = {"status": "not_registered"}
     break_even_evidence = None
+    expanded_plan = None
+    expanded_scan = {"status": "outside_publication_window"}
+    expanded_result = {"status": "not_registered"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -303,6 +311,13 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     with closing(sqlite3.connect(journal, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA + funding.SCHEMA + pressure.SCHEMA + book_depth.SCHEMA)
+        try:
+            expanded_plan = expanded.load(timing, expanded_path)
+            if expanded_plan is not None:
+                db.executescript(expanded.SCHEMA)
+        except (*ERRORS, EOFError) as error:
+            expanded_result = {"status": "unavailable", "detail": str(error)}
+            expanded_plan = None
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -319,7 +334,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             break_even_evidence = None
         if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
             try:
-                candidates = {} if break_even_evidence is not None else None
+                candidates = {} if break_even_evidence is not None or expanded_plan is not None else None
                 choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None,
                                                            candidate_details=candidates)
                 if choice is not None:
@@ -332,6 +347,21 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                             side_scan = {"status": sides.publish(db, timing, status["direction_candidates"], signal, now, exchange_clock)}
                         except ERRORS as error:
                             side_scan = {"status": "unavailable", "detail": str(error)}
+                    if expanded_plan is not None and status["status"] == "sealed_before_fill" and "closed_candidate" in candidates:
+                        try:
+                            original = db.execute("""SELECT contract,market_regime,sealed_at FROM calibrated_paper_signal
+                                                     WHERE revision=? AND signal_at=? AND sealed_at IS NOT NULL""",
+                                                  (timing["revision"], signal.isoformat())).fetchone()
+                            expanded_choice = expanded.candidate(expanded_plan, candidates["closed_candidate"])
+                            if original is None or (expanded_choice.contract, expanded_choice.market_regime) != (original[0], original[1]):
+                                expanded_scan = {"status": "different_parent_forecast"}
+                            else:
+                                root_seal = pd.Timestamp(original["sealed_at"])
+                                state = publish(db, expanded_plan, expanded_choice, signal, lambda: max(now(), root_seal), exchange_clock)
+                                expanded_scan = {"status": state, "contract": expanded_choice.contract, "direction": expanded_choice.verdict,
+                                                 "probability": float(expanded_choice.probability)}
+                        except ERRORS as error:
+                            expanded_scan = {"status": "unavailable", "detail": str(error)}
                     if side_scan["status"] == "sealed_before_fill":
                         try:
                             reading = pressure.read_closed(frames, signal)
@@ -348,7 +378,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                 adaptive_scan = btc_adaptive.publish(db, btc_plan, signal, now, exchange_clock)
                             except ERRORS as error:
                                 adaptive_scan = {"status": "unavailable", "detail": str(error)}
-                    if candidates is not None and side_scan["status"] == "sealed_before_fill":
+                    if break_even_evidence is not None and side_scan["status"] == "sealed_before_fill":
                         try:
                             break_even_scan = breakeven.publish(db, btc_plan, break_even_evidence["sha256"], candidates.get("SHORT"), signal,
                                                                now, exchange_clock, read_hours)
@@ -407,10 +437,27 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             book_result = book_depth.summarize(db, timing, side_books, observed, book_scan)
         except ERRORS as error:
             book_result = {"status": "unavailable", "detail": str(error), "scan": book_scan}
+        if expanded_plan is not None:
+            @cache
+            def ranged_quotes(contract, start, periods, time):
+                return expanded_quote(contract, start, periods, time, ranges=True)
+
+            def exit_quotes(contract, start, periods, time, *, ranges=True):
+                return ranged_quotes(contract, start, periods, time)
+
+            try:
+                expanded_timing = expanded_plan["metadata"]
+                expanded_errors = settle(db, expanded_timing["revision"], observed, now, ranged_quotes)
+                expanded_book = position_book(db, expanded_timing["revision"])
+                expanded_result = {**expanded.review(db, expanded_timing, expanded_book, observed, exchange_clock, exit_quotes),
+                                   "scan": expanded_scan, "retryable_pricing_errors": expanded_errors}
+            except (*ERRORS, AttributeError) as error:
+                expanded_result = {"status": "unavailable", "detail": str(error), "scan": expanded_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
                   "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result,
-                  "market_pressure_comparison": pressure_result, "order_book_comparison": book_result}
+                  "market_pressure_comparison": pressure_result, "order_book_comparison": book_result,
+                  "expanded_exit_paper": expanded_result}
     write_json(output, result)
     return result
 

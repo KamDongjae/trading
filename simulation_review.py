@@ -1101,6 +1101,23 @@ def expanded_entry_exits_snapshot(root, paper, *, monthly=False):
         return {"status": "not_available"}
 
 
+def expanded_exit_paper_snapshot(observer):
+    snapshot = {"status": observer.get("status", "not_registered")}
+    if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
+        fields = ("revision", "registered_at_kst", "sealed_forecasts", "reserved_positions", "scan", "awaiting_four_hours",
+                  "verified_candidates", "verified_reserved_positions", "awaiting_verified_funding", "earlier_exit_recipe_passed", "policies")
+        snapshot.update({key: observer[key] for key in fields})
+
+        def outcomes(item):
+            return {name: {**{key: report["pessimistic_funding"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "passes_forward_validation": report["passes_forward_validation"], "early_closes": report["earlier_exits"]}
+                    for name, report in item["by_policy"].items()}
+
+        snapshot["all"] = outcomes(observer["all"])
+        snapshot["by_regime"] = {state: outcomes(result) for state, result in observer["by_regime"].items()}
+    return snapshot
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1198,7 +1215,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "label_transition": label_transition_snapshot(root, report),
                 "expanded_label_training": expanded_label_training_snapshot(root, report),
                 "expanded_entry_exits": expanded_entry_exits_snapshot(root, report),
-                "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True)}
+                "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
+                "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

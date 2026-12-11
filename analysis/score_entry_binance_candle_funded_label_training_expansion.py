@@ -119,17 +119,23 @@ def paired_history(existing, labels):
                         on=["signal_at", "contract", "scope"], validate="one_to_one")
 
 
+def fit_label_model(train, label):
+    if set(train[label]) != {0, 1, 2}:
+        raise ValueError("Every fitting stage needs examples of both paid directions and neither")
+    model = make_pipeline(StandardScaler(), LogisticRegression(C=.18, max_iter=300))
+    with threadpool_limits(limits=1):
+        model.fit(train[FEATURES], train[label], logisticregression__sample_weight=weighted_windows(train))
+    return model
+
+
 def forecast(prior, held, extra):
     data = pd.concat([prior, extra])
     models = {"original": held}
     fits = {}
     for name, label in zip(MODELS[1:], (*audit.LABELS, "funded_label"), strict=True):
         train = prior if name == "funded_without_extra" else data
-        if set(train[label]) != {0, 1, 2}:
-            raise ValueError("Every fitting stage needs examples of both paid directions and neither")
-        model = make_pipeline(StandardScaler(), LogisticRegression(C=.18, max_iter=300))
+        model = fit_label_model(train, label)
         with threadpool_limits(limits=1):
-            model.fit(train[FEATURES], train[label], logisticregression__sample_weight=weighted_windows(train))
             heads = model.predict_proba(held[FEATURES])
         models[name] = audit.revised(held, heads)
         fits[name] = {"positions": len(train), "distinct_clocks": train.signal_at.nunique(),
