@@ -17,7 +17,7 @@ from simulation_review import write_json
 PAYOFF, AUDIT, DENSE = fresh.payoff, fresh.AUDIT, fresh.DENSE
 ROTATION, HOLDOUT = fresh.ROTATION, fresh.HOLDOUT
 OUT = fresh.OUT.with_stem("score_entry_binance_candle_funded_regime_payoff_2024")
-START, FIT_END, TEST, END = (pd.Timestamp(d) for d in ("2023-01-01", "2023-10-01", "2024-01-01", "2025-01-01"))
+START, FIT_END, TEST = (pd.Timestamp(d) for d in ("2023-01-01", "2023-10-01", "2024-01-01"))
 FIXED_CUTS = (.45, TARGET)
 SAMPLE_LIMITS = {fresh.LEGACY: 18, fresh.WIDE: 36}
 CALIBRATION = "earlier_exact_archive"
@@ -38,23 +38,24 @@ def earlier_quotes(archive):
                        short_net=reversed_net.where(long, rows.net_pct))
 
 
-def calendars(args, used, refs, market, observed):
-    blocked, exclusions = fresh.prior_windows(args, used, refs, observed, since=TEST - ROTATION.HOLD)
-    proposals, original = fresh.archived_calendar(args, refs, 2024)
-    original = original.loc[original.signal_at.ge(TEST) & original.complete_at.lt(END)]
+def calendars(args, used, refs, market, observed, *, year=2024, limits=SAMPLE_LIMITS):
+    start, end = pd.Timestamp(year, 1, 1), pd.Timestamp(year + 1, 1, 1)
+    blocked, exclusions = fresh.prior_windows(args, used, refs, observed, since=start - ROTATION.HOLD)
+    proposals, original = fresh.archived_calendar(args, refs, year)
+    original = original.loc[original.signal_at.ge(start) & original.complete_at.lt(end)]
     unused = DENSE.windows.separate_from(original, blocked)
-    clocks, legacy_counts = HOLDOUT.sample_clocks(unused, blocked, per_state=SAMPLE_LIMITS[fresh.LEGACY],
-                                                  salt="prior-payoff-2024-original-v1")
+    clocks, legacy_counts = HOLDOUT.sample_clocks(unused, blocked, per_state=limits[fresh.LEGACY],
+                                                  salt=f"prior-payoff-{year}-original-v1")
     legacy = unused.loc[unused.signal_at.isin(clocks), [*fresh.FIELDS, "probability"]].reset_index(drop=True).assign(cohort=fresh.LEGACY)
-    known = market.loc[(market.index >= TEST) & (market.index < END), "market_state"].dropna()
+    known = market.loc[(market.index >= start) & (market.index < end), "market_state"].dropna()
     timeline = known.rename("market_regime").rename_axis("signal_at").reset_index()
     timeline = timeline.assign(timestamp=timeline.signal_at + ROTATION.ENTRY)
     timeline["complete_at"] = timeline.timestamp + ROTATION.HOLD
-    timeline = timeline.loc[timeline.complete_at.lt(END)]
+    timeline = timeline.loc[timeline.complete_at.lt(end)]
     blocked_wide = fresh.past_ranges.merge_windows(pd.concat([blocked, proposals], ignore_index=True))
     wide = DENSE.windows.separate_from(timeline, blocked_wide)
-    clocks, wide_counts = HOLDOUT.sample_clocks(wide, blocked_wide, per_state=SAMPLE_LIMITS[fresh.WIDE],
-                                                salt="prior-payoff-2024-liquid-v1")
+    clocks, wide_counts = HOLDOUT.sample_clocks(wide, blocked_wide, per_state=limits[fresh.WIDE],
+                                                salt=f"prior-payoff-{year}-liquid-v1")
     wide = wide.loc[wide.signal_at.isin(clocks)].copy()
     wide["block_start"] = wide.signal_at.dt.to_period("M").dt.start_time
     return legacy, wide, {**exclusions, "unused_original": legacy_counts, "unused_wide": wide_counts,
