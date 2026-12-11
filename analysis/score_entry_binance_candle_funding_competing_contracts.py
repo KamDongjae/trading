@@ -41,7 +41,7 @@ def alternatives(reference, directory, refs):
 
 
 def settle_alternatives(rows, observed, cache):
-    paths, coverage = audit.CASH.archive.BRACKETS.minute_paths(rows)
+    paths, coverage = audit.CASH.archive.BRACKETS.minute_paths(rows, observed=observed)
     quoted = rows.loc[rows.index.isin(paths)]
     prices = {key: (path[0, 0], path[-1, 3]) for key, (path, _) in paths.items()}
     endpoints = pd.DataFrame.from_dict(prices, orient="index", columns=["entry", "exit"]).reindex(quoted.index)
