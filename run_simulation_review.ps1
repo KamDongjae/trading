@@ -25,5 +25,8 @@ if (!$env:SIM_REVIEW_CODEX -and !(Get-Command codex.exe -ErrorAction SilentlyCon
 }
 New-Item -ItemType Directory -Path results -Force | Out-Null
 $log = Join-Path $PSScriptRoot "results\review-$(Get-Date -Format yyyy-MM-dd).log"
-& python.exe simulation_review.py @args *>> $log
+$python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+# Windows PowerShell may turn a native stderr message into a terminating error.
+$ErrorActionPreference = 'Continue'
+& $python simulation_review.py @args *>> $log
 exit $LASTEXITCODE
