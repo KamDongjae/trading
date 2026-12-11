@@ -1067,6 +1067,40 @@ def expanded_label_training_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def expanded_entry_exits_snapshot(root, paper, *, monthly=False):
+    name = "score_entry_binance_candle_funded_expanded_entry_exits"
+    if monthly:
+        name += "_monthly_prior"
+    path = root / "results" / f"{name}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "sealed_entries": len(report["entries"])}
+        if report["status"] == "settled":
+            by_scope = {}
+            for scope, data in report["holdouts"].items():
+                policy = data["earlier_policy"]
+                by_scope[scope] = {name: {key: policy[name]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                   for name in ("fixed_4h", "pessimistic_funding")}
+                by_scope[scope]["earlier_exits"] = policy["earlier_exits"]
+                grid = report.get("retrospective_take_profit_sensitivity", {}).get(scope, {})
+                by_scope[scope]["take_profit_grid"] = {name: {key: item["pessimistic_funding"]["verified"][key]
+                                                               for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                                       for name, item in grid.items()}
+            snapshot.update({"verified_entries": report["verified_positions"],
+                             "earlier_pooled_recipe": report["pooled_earlier_policy"]["rule"],
+                             "fixed_rules_repeating_both_holdouts": report["fixed_rules_repeating_both_holdouts"],
+                             "earlier_recipe_passes_both_holdouts": report["earlier_recipe_passes_both_holdouts"],
+                             "by_scope": by_scope})
+            if "take_only_chronological_check" in report:
+                snapshot["earlier_take_only_recipe"] = report["take_only_chronological_check"]["pooled_earlier_policy"]["rule"]
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1162,7 +1196,9 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "top_trader_concentration": top_trader_concentration_snapshot(root, report),
                 "account_tail_gate": account_tail_gate_snapshot(root, report),
                 "label_transition": label_transition_snapshot(root, report),
-                "expanded_label_training": expanded_label_training_snapshot(root, report)}
+                "expanded_label_training": expanded_label_training_snapshot(root, report),
+                "expanded_entry_exits": expanded_entry_exits_snapshot(root, report),
+                "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
