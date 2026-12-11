@@ -147,7 +147,7 @@ def paper_sample(rows, complete):
             "passes_55_and_positive_net_with_funding": bool(passed)}
 
 
-def summarize(book, payments, proof):
+def settled_funding(book, payments):
     outcomes = []
     known = book.loc[book.settled_at.notna()]
     for row in known.itertuples():
@@ -159,7 +159,12 @@ def summarize(book, payments, proof):
     columns = ("net_pct", "funding_pct", "payments_while_open", "funding_status")
     settled = known.rename(columns={"net_pct": "price_net_pct"}).join(
         pd.DataFrame(outcomes, index=known.index, columns=columns), validate="one_to_one")
-    settled = settled.assign(month=settled.signal_at.dt.to_period("M").dt.to_timestamp())
+    return settled.assign(month=settled.signal_at.dt.to_period("M").dt.to_timestamp())
+
+
+def summarize(book, payments, proof):
+    settled = settled_funding(book, payments)
+    columns = ("net_pct", "funding_pct", "payments_while_open", "funding_status")
     available = proof["status"] == "passed"
     admission_columns = ("fixed_admitted", "wick_admitted", "monthly_admitted", "weekly_admitted",
                          "direction_raw_55", "direction_conditional")
@@ -179,6 +184,43 @@ def summarize(book, payments, proof):
             "recent": detail.where(detail.notna(), None).to_dict("records")}
 
 
+def compare_direction_calendar(books, audits, payments, control, plans, observed, journal):
+    labels = ("official", "paired_observation")
+    if any(audits.get(label, {}).get("status") != "passed" for label in labels):
+        return {"status": "awaiting_verified_journals"}
+    groups, trial = direction.calendar_trial(*(books[label] for label in labels), control, plans, observed, journal=journal)
+    if not groups:
+        return trial
+    funded, summary = {}, {}
+    for name, booked in groups.items():
+        due = booked.loc[booked.complete_at.le(observed)]
+        settled = settled_funding(due, payments)
+        compared = settled.loc[settled.net_pct.notna()]
+        funded[name] = compared.assign(week=compared.signal_at.dt.to_period("W-SUN").dt.start_time)
+        summary[name] = {"positions": len(booked), "awaiting_four_hour_close": len(booked) - len(due),
+                         "due_without_verified_funding": len(due) - len(compared), **paper_sample(settled, len(due) == len(compared))}
+    before, after = (funded[name] for name in ("official_conditional", "expanded_conditional"))
+    added = funded["added_conditional"]
+    complete = not any(summary[name]["due_without_verified_funding"] for name in ("official_conditional", "expanded_conditional"))
+    delta = float(after.net_pct.sum() - before.net_pct.sum()) if complete and len(after) else None
+    omissions = {}
+    if delta is not None:
+        for week in sorted(set(before.week) | set(after.week)):
+            kept_before = before.loc[before.week.ne(week)]
+            kept_after = after.loc[after.week.ne(week)]
+            kept_added = added.loc[added.week.ne(week)]
+            omissions[week.isoformat()] = {"net_delta_vs_official_pct": float(kept_after.net_pct.sum() - kept_before.net_pct.sum()),
+                                          "added_only": observed_target(kept_added.net_pct)}
+    supported = (len(added) >= MIN_CALIBRATION and added.week.nunique() >= 3 and delta is not None and delta > 0.
+                 and not len(groups["displaced_official"])
+                 and summary["expanded_conditional"]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
+                 and summary["added_conditional"]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
+                 and all(item["net_delta_vs_official_pct"] > 0. and item["added_only"]["meets_55_and_positive_net_in_this_sample"]
+                         for item in omissions.values()))
+    return {**trial, "groups": summary, "matured_net_delta_vs_official_pct": delta,
+            "omitting_each_traded_week_from_booked_positions": omissions, "passes_forward_comparison": bool(supported)}
+
+
 def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNALS, journal=DB, output=REPORT):
     control = funding.combined.load()
     if control is None:
@@ -188,13 +230,18 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
         return {"status": "funding_plan_not_registered"}
     observed = now()
     books, audits = verified_books(control, plans, journals, observed)
+    payments = {}
     if books:
         journal.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(journal, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.execute(SCHEMA)
             payments = payment_windows(db, pd.concat(books.values()), observed, exchange_clock, fetch)
-        audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
+    try:
+        expansion = compare_direction_calendar(books, audits, payments, control, plans, observed, journal)
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
+        expansion = {"status": "unavailable", "detail": str(failure)}
+    audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
     official = audits.get("official", {}).get("groups", {}).get("all", {})
     count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
     incomplete = any(book["status"] != "passed" or (book["groups"]["all"]["settled_candidates"]
@@ -203,5 +250,6 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                "observed_at_kst": observed.isoformat(), "verified_paper_candidates": count,
                "verified_official_candidates": official.get("verified_funding", 0)}
     write_json(output, {**summary, "funding_source": FUNDING_API, "win_floor": TARGET,
-                        "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits})
+                        "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
+                        "conditional_direction_calendar": expansion})
     return summary

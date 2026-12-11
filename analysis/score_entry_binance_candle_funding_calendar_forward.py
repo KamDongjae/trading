@@ -34,11 +34,13 @@ def calendar(path, revision, observed):
     return [(pd.Timestamp(week), pd.Timestamp(frozen), json.loads(evidence)["decisions"]) for week, frozen, evidence in rows]
 
 
-def registered_at(journal, revision, observed):
+def registered_at(journal, revision, observed, *, before=None):
     with closing(sqlite3.connect(journal, timeout=5)) as db, db:
         db.execute(SCHEMA)
-        db.execute("INSERT OR IGNORE INTO funding_calendar_paper_trial VALUES(?,?)", (revision, observed.isoformat()))
-        return pd.Timestamp(db.execute("SELECT started_at FROM funding_calendar_paper_trial WHERE revision=?", (revision,)).fetchone()[0])
+        if before is None or observed < before:
+            db.execute("INSERT OR IGNORE INTO funding_calendar_paper_trial VALUES(?,?)", (revision, observed.isoformat()))
+        recorded = db.execute("SELECT started_at FROM funding_calendar_paper_trial WHERE revision=?", (revision,)).fetchone()
+        return pd.Timestamp(recorded[0]) if recorded is not None else None
 
 
 def score_quality(offered):
