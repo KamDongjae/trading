@@ -89,7 +89,7 @@ def local_rates(coin):
     return rates.loc[~rates.index.duplicated(keep="last") & np.isfinite(rates)].sort_index()
 
 
-def load_funding(candidates, cache):
+def load_funding(candidates, cache, lookback=MAX_AGE):
     symbol_file = ARCHIVE.ROOT / "history_binance/_symbols.json"
     catalog = json.loads(symbol_file.read_text(encoding="utf-8-sig"))
     contracts = {value["coin"]: key for key, value in catalog.items()}
@@ -103,9 +103,9 @@ def load_funding(candidates, cache):
         if contract not in local:
             local[contract] = local_rates(coin)
         incumbent = local[contract]
-        old = signals if incumbent.empty else signals.loc[signals.lt(incumbent.index.min() + MAX_AGE)]
+        old = signals if incumbent.empty else signals.loc[signals.lt(incumbent.index.min() + lookback)]
         utc = old - KST
-        months = pd.concat([utc, utc - MAX_AGE]).dt.to_period("M").astype(str).unique()
+        months = pd.concat([utc, utc - lookback]).dt.to_period("M").astype(str).unique()
         needed.update((contract, month) for month in months)
     cache.mkdir(parents=True, exist_ok=True)
     fragments = {contract: {} for contract in local}
