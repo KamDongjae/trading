@@ -143,9 +143,9 @@ def choose(weekly, extra, rules=MARKET_RULES, *, filter_rule=apply_rule):
     return max(results, key=lambda outcome: (outcome["worst_month_out_net_pct"], outcome["past_additions"]), default=None)
 
 
-def adaptive(weekly, extra, rules=MARKET_RULES, *, filter_rule=apply_rule):
+def adaptive(weekly, extra, rules=MARKET_RULES, *, filter_rule=apply_rule, holdout=AUDIT.HOLDOUT):
     pieces, receipts = [], []
-    for month, offered in extra.loc[extra.signal_at.ge(AUDIT.HOLDOUT)].groupby("block_start", sort=True):
+    for month, offered in extra.loc[extra.signal_at.ge(holdout)].groupby("block_start", sort=True):
         past_base = AUDIT.recent(weekly, month)
         past_extra = AUDIT.recent(extra, month)
         latest = max((data.complete_at.max() for data in (past_base, past_extra) if len(data)), default=None)
