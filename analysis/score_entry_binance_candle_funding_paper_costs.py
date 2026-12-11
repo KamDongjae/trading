@@ -8,6 +8,7 @@ from zipfile import BadZipFile
 import pandas as pd
 import requests
 
+import score_entry_binance_candle_funding_calibration_paper as calibration_paper
 import score_entry_binance_candle_funding_continuity as continuity
 import score_entry_binance_candle_funding_direction_forward as direction
 import score_entry_binance_candle_funding_direction_monthly as direction_monthly
@@ -54,8 +55,10 @@ def verified_books(control, plans, journals, observed, *, continuity_plans=None)
                 proof = funding.audit_report(source, journal_plans, control, observed, active=None, origin_count=origin_count,
                                              include_opposite_scores=True)
                 valid = funding.audit.verified_rows(source, proof["violations"]).loc[lambda rows: rows.sealed_at.notna()]
-                valid = valid.assign(opposite_probability=valid.id.map(proof["opposite_scores"]))
-                audits[label] = {"status": proof["status"], "violations": proof["violations"]}
+                valid = valid.assign(opposite_probability=valid.id.map(proof["opposite_scores"]),
+                                     calibration_receipt=valid.id.map(proof["calibration_scores"]))
+                audits[label] = {"status": proof["status"], "violations": proof["violations"],
+                                 "calibration_audit": proof["calibration_audit"]}
                 if label == "official":
                     valid, audits[label]["weekly_calendar"] = weekly_selection(journal, valid, control, observed)
                     try:
@@ -236,9 +239,12 @@ def paired_direction_evidence(book, settled, payments):
               "opposite_side", "opposite_probability", "opposite_net_pct"]
     recent = pairs.sort_values("signal_at").loc[:, fields].tail(funding.audit.RECENT)
     recent = recent.assign(signal_at=recent.signal_at.map(pd.Timestamp.isoformat))
-    return {"replayed_sealed_signals": int(book.opposite_probability.notna().sum()), "funded_pairs": len(pairs),
-            "all": outcomes(pairs), "by_regime": {state: outcomes(rows) for state, rows in pairs.groupby("regime")},
-            "recent": recent.to_dict("records")}
+    summary = {"replayed_sealed_signals": int(book.opposite_probability.notna().sum()), "funded_pairs": len(pairs),
+               "all": outcomes(pairs), "by_regime": {state: outcomes(rows) for state, rows in pairs.groupby("regime")},
+               "recent": recent.to_dict("records")}
+    if "calibration_receipt" in book:
+        summary["calibration_trial"] = calibration_paper.summarize(book, pairs, funding.combined.pair.EXECUTION.DISJOINT)
+    return summary
 
 
 def summarize(book, payments, proof, observed):
@@ -394,6 +400,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                "verified_official_candidates": official.get("verified_funding", 0)}
     write_json(output, {**summary, "funding_source": FUNDING_API, "win_floor": TARGET,
                         "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
+                        "calibration_registration": calibration_paper.readiness(observed, plans),
                         "weekly_take_8_with_funding": weekly_take, "conditional_direction_calendar": expansion or monthly,
                         "conditional_direction_monthly": monthly, "previous_conditional_direction_calendar": previous,
                         "next_direction_month": direction_monthly.next_model_readiness(scores, observed),

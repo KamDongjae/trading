@@ -9,6 +9,8 @@ import pandas as pd
 import requests
 from threadpoolctl import threadpool_limits
 
+import score_entry_binance_candle_funding_calibration_paper as calibration_paper
+
 import score_entry_binance_candle_combined_forward as combined
 import score_entry_binance_candle_funding as funding
 import score_entry_binance_candle_funding_paper_plan as plan_store
@@ -164,6 +166,12 @@ def record(db, plan, control, row, tapes, exchange_clock, now, fetch_funding=rec
                   (meta["revision"], row["signal_at"], row["regime"])).fetchone():
         return "already_sealed"
     choice, weight, receipts = paper_action(plan, control, row, tapes, fetch_funding)
+    try:
+        trial = calibration_paper.capture(choice, meta, signal, row["regime"])
+        if trial is not None:
+            receipts["calibration_trial"] = trial
+    except (KeyError, OSError, TypeError, ValueError) as failure:
+        receipts["calibration_error"] = str(failure)
     if "observation_reason" in row.keys():
         receipts["observation_reason"] = row["observation_reason"]
     scored = now()
@@ -209,6 +217,7 @@ def audit_report(book, plans, control, observed, active, *, origin_count=2, incl
     probes = {}
     observation_reasons = {}
     opposite_scores = {}
+    calibration_scores, calibration_errors = {}, []
     if len(book):
         monthly_positions = []
         receipt_by_id = {str(row["signal_at_kst"]): row for row in check["recent_signals"]}
@@ -260,6 +269,15 @@ def audit_report(book, plans, control, observed, active, *, origin_count=2, incl
                         check["violations"].append({"signal_id": int(row.id), "reason": "invalid_opposite_side_probability"})
                     else:
                         opposite_scores[row.id] = opposite
+                try:
+                    expected_trial = calibration_paper.capture(replay, metadata, signal, row.regime)
+                    trial = receipt.get("calibration_trial")
+                    if "calibration_error" in receipt or not calibration_paper.same_receipt(trial, expected_trial):
+                        raise ValueError("Calibration receipt does not reproduce the frozen pre-entry score")
+                    if trial is not None:
+                        calibration_scores[row.id] = trial
+                except (KeyError, OSError, TypeError, ValueError) as failure:
+                    calibration_errors.append({"signal_id": int(row.id), "detail": str(failure)})
                 strength_check = probe_strength(plans[row.revision], control, inputs, row.requested_weight)
                 probes[row.id] = strength_check
                 if any(result["native_decreased"] or result["reverse_increased"] for result in strength_check.values()):
@@ -277,8 +295,11 @@ def audit_report(book, plans, control, observed, active, *, origin_count=2, incl
                     "admitted" if passed and not busy else "position_slot_occupied" if passed else "monthly_rule_declined")
     check["status"] = "failed" if check["violations"] else "passed"
     valid = audit.verified_rows(book, check["violations"])
+    calibration_scores = {int(signal_id): calibration_scores[signal_id] for signal_id in valid.id if signal_id in calibration_scores}
+    check["calibration_audit"] = {"sealed_candidates": len(calibration_scores), "errors": calibration_errors}
     if include_opposite_scores:
         check["opposite_scores"] = {int(signal_id): opposite_scores[signal_id] for signal_id in valid.id if signal_id in opposite_scores}
+        check["calibration_scores"] = calibration_scores
     check["monthly_paper_outcomes"] = audit.context_stats(valid.loc[valid.monthly_admitted.eq(1)])
     if observation_reasons:
         from score_entry_binance_candle_funding_observation import short_trigger_review
