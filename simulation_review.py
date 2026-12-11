@@ -888,6 +888,23 @@ def break_even_error_snapshot(root, btc):
         return {"status": "unavailable", "detail": type(error).__name__}
 
 
+def order_book_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_order_book.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"],
+                "passes_both_samples": report["passes_both_samples"],
+                "passes_both_samples_by_regime_side": report["passes_both_samples_by_regime_side"],
+                "coverage": {scope: {band: {"covered": item["covered"], "eligible": item["eligible"]}
+                                     for band, item in data["coverage"].items()} for scope, data in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -963,7 +980,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                                       "by_regime_side": {context: {name: outcome(record) for name, record in policies.items()}
                                                          for context, policies in pressure["by_regime_side"].items()}})
         book = report.get("order_book_comparison", {})
-        book_observer = {"status": book.get("status", "not_available")}
+        book_observer = {"status": book.get("status", "not_available"), "historical_replay": order_book_replay_snapshot(root, report)}
         if book_observer["status"] == "observing":
             book_observer.update({key: book[key] for key in ("scan", "levels_per_side", "mid_band_bps_per_side",
                                                             "snapshots", "signal_clocks")})

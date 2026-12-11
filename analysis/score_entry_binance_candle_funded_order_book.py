@@ -30,6 +30,7 @@ def read_day(contract, day, offers):
     raw = response.content
     rows = pd.read_csv(BytesIO(raw), compression="zip", usecols=["timestamp", "percentage", "notional"], parse_dates=["timestamp"])
     readings = rows.loc[rows.percentage.abs().isin(BANDS)].pivot(index="timestamp", columns="percentage", values="notional")
+    readings = readings.sort_index()
     snapshots = []
     for offer in offers.itertuples():
         window = readings.loc[offer.read_at - MAX_AGE:offer.read_at]
@@ -46,6 +47,14 @@ def read_day(contract, day, offers):
             snapshots.append({"position": offer.position, "band_pct_per_side": band, "snapshot_utc": selected.name,
                               "bid_notional": bid, "ask_notional": ask})
     return sha256(raw).hexdigest(), snapshots
+
+
+def measure(selected, base):
+    evidence = liquidity.contrast(selected, base)
+    evidence["passes_55_profit_and_omissions"] = (
+        evidence["passes_profit_win_floor_and_month_omissions"] and STUDY.frontier.robust_at_cost(selected)
+        and all(month["net_delta_pct"] > 0 for month in evidence["omit_each_month"].values()))
+    return evidence
 
 
 def compare(pool, snapshots):
@@ -65,10 +74,8 @@ def compare(pool, snapshots):
         for cut in CUTS:
             selected = matched.loc[matched.depth_imbalance.ge(cut)]
             base = liquidity.original_at_selected_counts(matched, selected)
-            pair = liquidity.contrast(selected, base)
-            pair["passes_55_profit_and_omissions"] = (pair["passes_profit_win_floor_and_month_omissions"]
-                                                     and STUDY.frontier.robust_at_cost(selected))
-            pair["by_regime_side"] = {f"{state}/{side}": liquidity.contrast(
+            pair = measure(selected, base)
+            pair["by_regime_side"] = {f"{state}/{side}": measure(
                 rows, base.loc[base.market_regime.eq(state) & base.verdict.eq(side)])
                 for (state, side), rows in selected.groupby(["market_regime", "verdict"])}
             results[band_key]["cuts"][str(cut)] = pair
@@ -79,10 +86,13 @@ def run():
     raw_top, raw_transfer = (path.read_bytes() for path in (top.OUT, STUDY.OUT))
     orig, separate = map(json.loads, (raw_top, raw_transfer))
     costs = {key: orig[key] for key in ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")}
+    kept_top = {side: [{key: row[key] for key in top.FIELDS} for row in rows] for side, rows in orig["settled_arms"].items()}
+    kept_transfer = [{key: row[key] for key in STUDY.FIELDS} for row in separate["settled_orders"]]
     if (orig["status"] != "settled" or separate["status"] != "settled" or costs["score_floor"] != TARGET
             or any(separate[key] != value for key, value in costs.items())
-            or STUDY.proof_hash(orig["sealed_arms"]) != orig["seal_sha256"]):
-        raise ValueError("The two independent calendars must use the same sealed forecasts, paid outcomes and costs")
+            or STUDY.proof_hash(kept_top) != orig["seal_sha256"]
+            or STUDY.proof_hash(kept_transfer) != separate["sealed_plan_sha256"]):
+        raise ValueError("The two independent calendars must preserve their sealed forecasts, paid outcomes and common costs")
     source = pd.DataFrame([row for side in orig["settled_arms"].values() for row in side])
     transfer = pd.DataFrame(separate["settled_orders"])
     intervals = STUDY.CALIBRATION.history.intervals
@@ -91,7 +101,8 @@ def run():
             "disjoint_archive": top.balanced.without_overlap(intervals(transfer), reserved)}
     offers = pd.concat({name: STUDY.AUDIT.BOOK(rows.loc[rows.probability.ge(TARGET)]) for name, rows in arms.items()},
                        names=["scope"]).reset_index(level="scope").reset_index(drop=True).rename_axis("position").reset_index()
-    if offers.net_pct.isna().any() or offers.duplicated(["signal_at", "contract"]).any():
+    if (offers.net_pct.isna().any() or offers.duplicated(["signal_at", "contract"]).any()
+            or set(offers.scope) != set(arms)):
         raise ValueError("Every tested candidate needs a nonoverlapping forecast and a verified four-hour outcome")
     if not (offers.signal_at + READ_AT).lt(offers.timestamp).all():
         raise ValueError("Each order book read must be earlier than the modeled entry")
@@ -105,17 +116,30 @@ def run():
             try:
                 downloads[key], found = future.result()
                 snapshots.extend(found)
+            except requests.HTTPError as error:
+                failed[key] = f"HTTP {error.response.status_code}"
             except (requests.RequestException, OSError, ValueError, KeyError, BadZipFile) as error:
                 failed[key] = type(error).__name__
     observed = pd.DataFrame(snapshots, columns=["position", "band_pct_per_side", "snapshot_utc", "bid_notional", "ask_notional"])
     report = {name: compare(rows, observed) for name, rows in offers.groupby("scope")}
     repeated = [f"{band}/{cut}" for band in map(str, BANDS) for cut in map(str, CUTS)
                 if all(result["results"][band]["cuts"][cut]["passes_55_profit_and_omissions"] for result in report.values())]
+    contexts = {}
+    for band in map(str, BANDS):
+        for cut in map(str, CUTS):
+            first, second = (result["results"][band]["cuts"][cut]["by_regime_side"] for result in report.values())
+            for context in sorted(first.keys() & second.keys()):
+                if first[context]["passes_55_profit_and_omissions"] and second[context]["passes_55_profit_and_omissions"]:
+                    contexts.setdefault(context, []).append(f"{band}/{cut}")
+    fields = ["position", "scope", "signal_at", "timestamp", "contract", "verdict"]
+    receipts = observed.merge(offers[fields], on="position", validate="many_to_one").drop(columns="position")
+    for column in ("signal_at", "timestamp", "snapshot_utc"):
+        receipts[column] = receipts[column].map(lambda stamp: stamp.isoformat())
     write_json(OUT, {**costs, "observed_at_kst": kst_now().isoformat(), "revision": orig["revision"],
                      "sources": {"top_sides": sha256(raw_top).hexdigest(), "transfer": sha256(raw_transfer).hexdigest()},
                      "archive_url": ARCHIVE, "day_sha256": downloads, "unavailable_days": failed,
-                     "readings": [{**row, "snapshot_utc": row["snapshot_utc"].isoformat()} for row in snapshots],
-                     "results": report, "passes_both_samples": repeated,
+                     "readings": receipts.to_dict("records"),
+                     "results": report, "passes_both_samples": repeated, "passes_both_samples_by_regime_side": contexts,
                      "protocol": "Use the latest exchange snapshot at or before the second minute after each previously sealed signal and at most 30 seconds old. "
                                  "Test fixed directional imbalance on either side of the midpoint. Prices and funding are unchanged. "
                                  "Controls use the highest original probability at identical cohort, month, regime, side and count among observed candidates. "
