@@ -16,23 +16,23 @@ OUT = holdout.OUT.with_stem("score_entry_binance_candle_funded_combination_causa
 KEEP_PRIOR_FRACTION = .75
 
 
-def earlier_cutoffs(scored):
+def prior_context_quantiles(scored, field, quantile):
     cuts = {}
     for state in PAYOFF.CALIBRATION.STATES:
         for side in ("LONG", "SHORT"):
             local = scored.verdict.eq(side) & scored.market_regime.eq(state)
             same_side = scored.verdict.eq(side) & ~local
-            own = scored.loc[local, "payoff_estimate"].to_numpy()
-            reference = scored.loc[same_side, "payoff_estimate"].to_numpy()
+            own = scored.loc[local, field].to_numpy()
+            reference = scored.loc[same_side, field].to_numpy()
             if not len(reference):
-                reference = scored.loc[~local, "payoff_estimate"].to_numpy()
+                reference = scored.loc[~local, field].to_numpy()
             samples = np.r_[own, reference]
             weight = np.r_[np.ones(len(own)), np.full(len(reference), MIN_CALIBRATION / max(1, len(reference)))]
             if not len(samples) or not np.isfinite(samples).all():
                 raise ValueError("A historical payoff cutoff needs finite earlier model scores")
             order = np.argsort(samples, kind="stable")
             cumulative = weight[order].cumsum()
-            boundary = np.searchsorted(cumulative, (1. - KEEP_PRIOR_FRACTION) * cumulative[-1])
+            boundary = np.searchsorted(cumulative, quantile * cumulative[-1])
             cuts[state, side] = {"cutoff": float(samples[order[boundary]]), "local_clocks": len(own), "peer_clocks": len(reference)}
     return cuts
 
@@ -50,7 +50,7 @@ def candidates(tape, settings, args):
     before = PAYOFF.ORIGIN.BEFORE_2026
     earlier = AUDIT.recent(tape.loc[tape.cohort.isin(PAYOFF.ORIGIN.TRAIN) & tape.probability.ge(TARGET)], before)
     estimated = holdout.combined.estimates(earlier, model, holdout.RULE)
-    cutoffs = earlier_cutoffs(estimated)
+    cutoffs = prior_context_quantiles(estimated, "payoff_estimate", 1. - KEEP_PRIOR_FRACTION)
     thresholds = pd.Series([cutoffs[key]["cutoff"] for key in challenger[["market_regime", "verdict"]].itertuples(index=False, name=None)],
                            index=challenger.index)
     kept = {"positive_expected_payoff": challenger.loc[challenger.payoff_estimate.gt(0.)],
