@@ -34,7 +34,7 @@ def price_fields(ranges=False, flow=False):
     if ranges:
         fields.update({2: "high", 3: "low"})
     if flow:
-        fields.update({7: "quote_volume", 8: "trades", 10: "taker_buy_quote"})
+        fields.update({7: "quote_volume", 8: "trades", 9: "taker_buy_volume", 10: "taker_buy_quote"})
     return dict(sorted(fields.items()))
 
 
