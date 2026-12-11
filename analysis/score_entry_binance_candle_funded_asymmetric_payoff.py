@@ -64,10 +64,10 @@ def design(rows, use_tails):
     return np.column_stack([common, adverse, favorable, turnover])
 
 
-def fit(previous, mode):
+def fit(previous, mode, *, design_fn=design):
     if len(previous) < MIN_CALIBRATION or not previous.payout.gt(0.).any() or not previous.payout.le(0.).any():
         return None
-    matrix = design(previous, mode == "side_specific_tails")
+    matrix = design_fn(previous, mode == "side_specific_tails")
     magnitude = (previous.payout.abs() / previous.scale).clip(.01, 24.)
     weight = weighted_windows(previous).to_numpy()
     wins = previous.payout.gt(0.).to_numpy()
