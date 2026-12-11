@@ -14,6 +14,10 @@ import chart_forecast as cf
 from score_entry_context import entry_returns
 
 HOUR = pd.Timedelta(hours=1)
+FOUR_HOUR_POLICIES = (
+    "legacy", "direction_only", "direction_70", "separate_50", "separate_50_with_65",
+    "legacy_plus_70", "legacy_plus_70_and_50", "current",
+)
 
 
 def walk_forward():
@@ -48,21 +52,31 @@ def walk_forward():
 
 def signal_rows(rows, policy):
     down, up = rows.p0 + rows.p1, rows.p2 + rows.p3
-    long = up.gt(.75) & (policy != "legacy")
-    combined_short = down.gt(.75) & (policy != "legacy")
-    legacy_short = rows.p0.ge(.48) & (policy != "direction_only")
-    direction = np.select([combined_short | legacy_short, long], ["SHORT", "LONG"], default="")
-    strength = np.select([combined_short, legacy_short, long], [down, rows.p0, up], default=0.)
+    cutoff = {"direction_only": .75, "combined": .75, "direction_70": .70, "legacy_plus_70": .70,
+              "legacy_plus_70_and_50": .70, "current": .70}.get(policy, 1.)
+    single_floor = {"separate_50": 0., "legacy_plus_70_and_50": 0.,
+                    "separate_50_with_65": .65, "current": .65}.get(policy)
+    down_single = rows[["p0", "p1"]].max(axis=1)
+    up_single = rows[["p2", "p3"]].max(axis=1)
+    down_hit = down_single.ge(.5)
+    up_hit = up_single.ge(.5)
+    tie = down_hit & up_hit & (single_floor is not None)
+    down_single_hit = down_hit & down.ge(single_floor) if single_floor is not None else down_hit & False
+    up_single_hit = up_hit & up.ge(single_floor) if single_floor is not None else up_hit & False
+    legacy = rows.p0.ge(.48) & (policy in ("legacy", "combined", "legacy_plus_70",
+                                          "legacy_plus_70_and_50", "current"))
+    conditions = [down.gt(cutoff), up.gt(cutoff), tie, down_single_hit, up_single_hit, legacy]
+    direction = np.select(conditions, ["SHORT", "LONG", "", "SHORT", "LONG", "SHORT"], default="")
+    strength = np.select(conditions, [down, up, 0., down_single, up_single, rows.p0], default=0.)
     return rows.assign(side=direction, strength=strength).loc[direction != ""]
 
 
-def replay(predictions, bars, policy, all_24h):
-    signals = signal_rows(predictions, policy)
+def replay(hours, bars, signals, hold_hours=None, stop_pct=.20):
     groups = dict(iter(signals.groupby("ts", sort=False)))
     seen, exits, prev, records = {}, {}, None, []
     previous = set()
     missing = 0
-    for time in sorted(predictions.ts.unique()):
+    for time in hours:
         group = groups.get(time)
         current = set() if group is None else set(zip(group.ticker, group.side))
         if group is not None and prev == time - HOUR:
@@ -72,15 +86,15 @@ def replay(predictions, bars, policy, all_24h):
             for row in chosen.itertuples():
                 if exits.get(row.ticker, time) > time:
                     continue
-                hold = 24 if all_24h else 12 if row.side == "LONG" else 48
+                hold = hold_hours if hold_hours is not None else 12 if row.side == "LONG" else 48
                 path = bars[row.ticker].loc[time + HOUR: time + hold * HOUR]
                 if len(path) != hold:
                     missing += 1
                     continue
                 entry = path.open.iat[0]
-                stop = entry * (.8 if row.side == "LONG" else 1.2)
+                stop = entry * (1 - stop_pct if row.side == "LONG" else 1 + stop_pct)
                 crossed = path.low.le(stop) if row.side == "LONG" else path.high.ge(stop)
-                stopped = crossed.any()
+                stopped = bool(stop_pct and crossed.any())
                 if stopped:
                     candle = path.loc[crossed].iloc[0]
                     close = min(candle.open, stop) if row.side == "LONG" else max(candle.open, stop)
@@ -103,28 +117,35 @@ def summary(rows):
         "trades": len(rows), "wins": int(rows.net.gt(0).sum()), "stops": int(rows.stop.sum()),
         "win_pct": float(100 * rows.net.gt(0).mean()) if len(rows) else None,
         "mean_net_pct": float(rows.net.mean()) if len(rows) else None,
+        "median_net_pct": float(rows.net.median()) if len(rows) else None,
         "mean_low_cost_pct": float(rows.low_cost_net.mean()) if len(rows) else None,
     }
 
 
-def audit(predictions):
+def audit(predictions, four_hour=False):
     history = Path(cf.pm.BINANCE_HISTORY_DIR)
-    active = signal_rows(predictions, "combined").ticker.unique()
+    names = FOUR_HOUR_POLICIES if four_hour else ("legacy", "direction_only", "combined")
+    signals_by_policy = {name: signal_rows(predictions, name) for name in names}
+    active = pd.unique(pd.concat([rows.ticker for rows in signals_by_policy.values()]))
+    hours = sorted(predictions.ts.unique())
     bars = {}
     for ticker in active:
         frame = pd.read_csv(history / f"binance_{ticker}_1h.csv",
                             usecols=["ts_kst", "open", "high", "low", "close"], parse_dates=["ts_kst"])
         bars[ticker] = frame.drop_duplicates("ts_kst", keep="last").set_index("ts_kst").sort_index()
     report = {}
-    for all_24h in (False, True):
+    settings = (("4h", 4, 0), ("4h_stop20", 4, .20)) if four_hour else (
+        ("long12h_short48h", None, .20), ("24h", 24, .20),
+    )
+    for label, hold, stop in settings:
         policies = {}
-        for policy in ("legacy", "direction_only", "combined"):
-            trades, signals, missing = replay(predictions, bars, policy, all_24h)
+        for policy, candidates in signals_by_policy.items():
+            trades, signals, missing = replay(hours, bars, candidates, hold, stop)
             policies[policy] = {**summary(trades), "signals": signals, "missing": missing,
                                 "by_side": {str(key): summary(g) for key, g in trades.groupby("side")},
                                 "by_year": {str(key): summary(g) for key, g in trades.groupby(trades.ts.dt.year)}
                                 if not trades.empty else {}}
-        report["24h" if all_24h else "long12h_short48h"] = policies
+        report[label] = policies
     return {"validation_start_kst": str(predictions.ts.min()), "validation_end_kst": str(predictions.ts.max()),
             "sampled_hours": int(predictions.ts.nunique()), "results": report}
 
@@ -133,7 +154,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cached", type=Path, help="Existing out-of-sample four-class predictions")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--four-hour", action="store_true")
     args = parser.parse_args()
     predictions, history = (pd.read_pickle(args.cached), {}) if args.cached else walk_forward()
-    result = {**history, **audit(predictions)}
+    result = {**history, **audit(predictions, four_hour=args.four_hour)}
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
