@@ -80,8 +80,8 @@ def design(rows, head, context):
     return matrix
 
 
-def fit(history, head, context):
-    matrix = design(history, head, context)
+def fit(history, head, context, *, design_fn=design, nonnegative_fields=()):
+    matrix = design_fn(history, head, context)
     x = matrix.to_numpy()
     labels = history[head].to_numpy(dtype=float)
     clock_weight = (1 / history.groupby("signal_at").signal_at.transform("size")).to_numpy()
@@ -102,7 +102,8 @@ def fit(history, head, context):
         return float(loss), gradient
 
     # Increasing the corresponding historical evidence may not lower its component probability.
-    bounds = [(.05, 3.) if name == "prior_logit" else (0., None) if name == "log_atr" else (None, None)
+    bounded = {"log_atr", *nonnegative_fields}
+    bounds = [(.05, 3.) if name == "prior_logit" else (0., None) if name in bounded else (None, None)
               for name in matrix.columns]
     model = minimize(objective, default, jac=True, method="L-BFGS-B", bounds=bounds)
     if not model.success or not np.isfinite(model.x).all():
