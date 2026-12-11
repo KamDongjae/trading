@@ -119,13 +119,13 @@ def net_additions(weekly, extra):
     return combined, added, displaced
 
 
-def choose(weekly, extra, rules=MARKET_RULES):
+def choose(weekly, extra, rules=MARKET_RULES, *, filter_rule=apply_rule):
     if len(extra) < MIN_CALIBRATION or extra.block_start.nunique() < 3:
         return None
     months = sorted(extra.block_start.unique())
     results = []
     for name in rules:
-        picked = apply_rule(extra, name)
+        picked = filter_rule(extra, name)
         _, added, lost = net_additions(weekly, picked)
         stats = AUDIT.quality(added)
         if len(added) < MIN_CALIBRATION or added.block_start.nunique() < 3 or len(lost) or not AUDIT.qualifies(stats):
@@ -143,7 +143,7 @@ def choose(weekly, extra, rules=MARKET_RULES):
     return max(results, key=lambda outcome: (outcome["worst_month_out_net_pct"], outcome["past_additions"]), default=None)
 
 
-def adaptive(weekly, extra, rules=MARKET_RULES):
+def adaptive(weekly, extra, rules=MARKET_RULES, *, filter_rule=apply_rule):
     pieces, receipts = [], []
     for month, offered in extra.loc[extra.signal_at.ge(AUDIT.HOLDOUT)].groupby("block_start", sort=True):
         past_base = AUDIT.recent(weekly, month)
@@ -152,12 +152,12 @@ def adaptive(weekly, extra, rules=MARKET_RULES):
         decisions = {}
         for side, batch in offered.groupby("verdict"):
             same_side = past_extra.loc[past_extra.verdict.eq(side)]
-            fallback = choose(past_base, same_side, rules)
+            fallback = choose(past_base, same_side, rules, filter_rule=filter_rule)
             for state, candidates in batch.groupby("market_regime"):
                 earlier = same_side.loc[same_side.market_regime.eq(state)]
                 enough = len(earlier) >= MIN_CALIBRATION and earlier.block_start.nunique() >= 3
-                rule = choose(past_base, earlier, rules) if enough else fallback
-                picked = candidates.iloc[:0] if rule is None else apply_rule(candidates, rule["rule"])
+                rule = choose(past_base, earlier, rules, filter_rule=filter_rule) if enough else fallback
+                picked = candidates.iloc[:0] if rule is None else filter_rule(candidates, rule["rule"])
                 pieces.append(picked)
                 decisions[f"{state}/{side}"] = {"scope": "regime_and_side" if enough else "side", "prior_local_offers": len(earlier),
                                                  "rule": rule, "offered": len(candidates), "admitted": len(picked)}
@@ -183,8 +183,8 @@ def assessment(weekly, offers):
             "passed_incremental_validation": bool(ready)}
 
 
-def same_count(added, rule):
-    selected = apply_rule(added, rule)
+def same_count(added, rule, *, filter_rule=apply_rule):
+    selected = filter_rule(added, rule)
     reference = matched_count(added, selected, payoff.BASE)
     def difference(chosen, benchmark):
         return {"net_delta_pct": float(chosen.sum() - benchmark.sum()),
