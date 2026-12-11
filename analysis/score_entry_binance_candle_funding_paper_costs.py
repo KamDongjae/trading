@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 
 import score_entry_binance_candle_funding_direction_forward as direction
+import score_entry_binance_candle_funding_direction_monthly as direction_monthly
 import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_observation as observation
 import score_entry_binance_candle_funding_single_forward as single
@@ -184,11 +185,11 @@ def summarize(book, payments, proof):
             "recent": detail.where(detail.notna(), None).to_dict("records")}
 
 
-def compare_direction_calendar(books, audits, payments, control, plans, observed, journal):
+def compare_direction_calendar(books, audits, payments, control, plans, observed, journal, *, trial=None):
     labels = ("official", "paired_observation")
     if any(audits.get(label, {}).get("status") != "passed" for label in labels):
         return {"status": "awaiting_verified_journals"}
-    groups, trial = direction.calendar_trial(*(books[label] for label in labels), control, plans, observed, journal=journal)
+    groups, trial = direction.calendar_trial(*(books[label] for label in labels), control, plans, observed, journal=journal, trial=trial)
     if not groups:
         return trial
     funded, summary = {}, {}
@@ -221,6 +222,38 @@ def compare_direction_calendar(books, audits, payments, control, plans, observed
             "omitting_each_traded_week_from_booked_positions": omissions, "passes_forward_comparison": bool(supported)}
 
 
+def direction_calendars(books, audits, payments, control, plans, observed, now, journal):
+    seed = direction.load_trial(control, plans, direction.PLAN)
+    if seed is None or observed < pd.Timestamp(seed["registered_at_kst"]):
+        return {"status": "not_registered"}, None, None
+    month = observed.to_period("M").start_time
+    if month == pd.Timestamp(seed["month_kst"]):
+        current = compare_direction_calendar(books, audits, payments, control, plans, observed, journal, trial=seed)
+        archive = {"status": "verified", "research_sha256": seed["research_sha256"]}
+        try:
+            with closing(sqlite3.connect(journal, timeout=5)) as db:
+                direction_monthly.pin_archive(db, seed)
+        except (OSError, ValueError, sqlite3.Error) as failure:
+            archive = {"status": "unavailable", "detail": str(failure)}
+        return {"status": "seed_month", "month_kst": seed["month_kst"], "trial_revision": seed["trial_revision"],
+                "historical_archive": archive}, current, None
+    if any(audits.get(label, {}).get("status") != "passed" for label in ("official", "paired_observation")):
+        return {"status": "awaiting_verified_journals", "month_kst": month.isoformat()}, None, None
+    with closing(sqlite3.connect(journal, timeout=5)) as db:
+        prior = direction_monthly.previous(db, seed, month, control, plans)
+        previous = compare_direction_calendar(books, audits, payments, control, plans, observed, journal, trial=prior)
+        groups = previous.get("groups", {})
+        active = any(group["awaiting_four_hour_close"] for group in groups.values())
+        if active:
+            return {"status": "awaiting_previous_paper_close", "month_kst": month.isoformat()}, None, previous
+        trial, status = direction_monthly.snapshot(db, seed, control, plans, books["official"], observed, now)
+    if trial is None:
+        return status, None, previous
+    revised_at = max(observed, pd.Timestamp(trial["registered_at_kst"]))
+    current = compare_direction_calendar(books, audits, payments, control, plans, revised_at, journal, trial=trial)
+    return status, current, previous
+
+
 def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNALS, journal=DB, output=REPORT):
     control = funding.combined.load()
     if control is None:
@@ -238,9 +271,9 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
             db.execute(SCHEMA)
             payments = payment_windows(db, pd.concat(books.values()), observed, exchange_clock, fetch)
     try:
-        expansion = compare_direction_calendar(books, audits, payments, control, plans, observed, journal)
+        monthly, expansion, previous = direction_calendars(books, audits, payments, control, plans, observed, now, journal)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
-        expansion = {"status": "unavailable", "detail": str(failure)}
+        monthly, expansion, previous = {"status": "unavailable", "detail": str(failure)}, None, None
     audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
     official = audits.get("official", {}).get("groups", {}).get("all", {})
     count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
@@ -251,5 +284,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                "verified_official_candidates": official.get("verified_funding", 0)}
     write_json(output, {**summary, "funding_source": FUNDING_API, "win_floor": TARGET,
                         "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
-                        "conditional_direction_calendar": expansion})
+                        "conditional_direction_calendar": expansion or monthly,
+                        "conditional_direction_monthly": monthly, "previous_conditional_direction_calendar": previous,
+                        "next_direction_month": direction_monthly.next_model_readiness(plans, observed)})
     return summary

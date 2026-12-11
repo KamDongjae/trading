@@ -28,7 +28,10 @@ def probability_components(choice):
 def load_trial(control, plans, path):
     if not path.is_file():
         return None
-    trial = json.loads(path.read_bytes())
+    return validate_trial(json.loads(path.read_bytes()), control, plans)
+
+
+def validate_trial(trial, control, plans):
     if (trial["trial_revision"] != signature(trial) or trial["raw_win_floor"] != TARGET
             or trial["fee_per_side"] != funding.audit.FEE or trial["slippage_per_side"] != funding.audit.SLIP
             or trial["entry_delay_minutes"] != int(funding.combined.ENTRY / funding.combined.MINUTE)
@@ -50,15 +53,19 @@ def candidate_window(rows, trial, start):
                     & rows.revision.eq(trial["funding_revision"])]
 
 
+def replay_probability(row, control, current):
+    features = pd.DataFrame(json.loads(row.funding_receipt)["score_inputs"])
+    replay = funding.rank_actions(current, control, features, row.requested_weight)
+    if (row.contract != replay.contract or row.verdict != replay.verdict
+            or not isclose(row.probability, replay.probability, abs_tol=1e-12, rel_tol=0.)):
+        raise ValueError("The conditional probability must reproduce the sealed direction and instrument")
+    return probability_components(replay)[1]
+
+
 def qualified(available, trial, control, current):
     accepted, evidence = [], []
     for row in available.itertuples():
-        features = pd.DataFrame(json.loads(row.funding_receipt)["score_inputs"])
-        replay = funding.rank_actions(current, control, features, row.requested_weight)
-        if (row.contract != replay.contract or row.verdict != replay.verdict
-                or not isclose(row.probability, replay.probability, abs_tol=1e-12, rel_tol=0.)):
-            raise ValueError("The conditional probability must reproduce the sealed direction and instrument")
-        _, probability = probability_components(replay)
+        probability = replay_probability(row, control, current)
         rule = trial["decisions"].get(f"{row.market_regime}/{row.verdict}", {}).get("rule")
         qualifies = rule is not None and probability >= rule["cut"]
         if qualifies:
@@ -91,9 +98,9 @@ def select(book, control, plans, observed, *, path=PLAN):
         "recent": evidence[-funding.audit.RECENT:]}
 
 
-def calendar_trial(official, paired, control, plans, observed, *, journal, path=PLAN):
+def calendar_trial(official, paired, control, plans, observed, *, journal, path=PLAN, trial=None):
     """Book the same direction rule across independently sealed sources after enrollment."""
-    trial = load_trial(control, plans, path)
+    trial = load_trial(control, plans, path) if trial is None else validate_trial(trial, control, plans)
     if trial is None:
         return {}, {"status": "not_registered"}
     registered, month = (pd.Timestamp(trial[key]) for key in ("registered_at_kst", "month_kst"))
