@@ -79,11 +79,34 @@ def stake_choices(rows, cutoffs):
                        relative_gain_to_loss=clip(rows.gain_to_loss / reference["gain_to_loss"]))
 
 
+def deferred_downside_budget(rows, keys):
+    """Release cash saved on an earlier trade only to a lower-risk subsequent signal."""
+    ordered = rows.sort_values("timestamp").assign(stake=sizing.BASE, equal_stake=sizing.BASE, paired=False)
+    ordered["budget_pair"] = ordered.index.map(str)
+    for _, block in ordered.groupby(keys, sort=False):
+        donor = None
+        for row in block.itertuples():
+            if donor is None:
+                if row.inverse_downside < sizing.BASE:
+                    ordered.at[row.Index, "stake"] = row.inverse_downside
+                    donor = row
+            elif row.loss_risk < donor.loss_risk:
+                ordered.at[row.Index, "stake"] = 2 * sizing.BASE - donor.inverse_downside
+                ordered.at[row.Index, "budget_pair"] = str(donor.Index)
+                ordered.loc[[donor.Index, row.Index], "paired"] = True
+                donor = None
+        if donor is not None:
+            ordered.at[donor.Index, "equal_stake"] = donor.inverse_downside
+    return ordered
+
+
 def condition(rows, score, keys):
-    sized = sizing.budget(rows, score, keys)
-    ordered = sized.sort_values("timestamp").copy()
-    state = ordered.groupby(keys, sort=False)
-    ordered["budget_pair"] = state.ngroup().astype(str) + "/" + (state.cumcount() // 2).astype(str)
+    if score == "deferred_inverse_downside":
+        ordered = deferred_downside_budget(rows, keys)
+    else:
+        ordered = sizing.budget(rows, score, keys).sort_values("timestamp").copy()
+        state = ordered.groupby(keys, sort=False)
+        ordered["budget_pair"] = state.ngroup().astype(str) + "/" + (state.cumcount() // 2).astype(str)
     result = sizing.evaluate(ordered)
     pnl = ordered.net_pct * ordered.stake
     difference = ordered.net_pct * (ordered.stake - ordered.equal_stake)
@@ -112,7 +135,7 @@ def run():
         results[scope], records[scope] = {}, {}
         for calendar, keys in GRIDS.items():
             measures, trades = {}, {}
-            for rule in ("equal", "probability_size", "inverse_downside", "relative_gain_to_loss"):
+            for rule in ("equal", "probability_size", "inverse_downside", "relative_gain_to_loss", "deferred_inverse_downside"):
                 measures[rule], tape = condition(book, rule, keys)
                 trades[rule] = payoff.JOINT.transfer.settlement.records(tape, TAPE_FIELDS)
             results[scope][calendar], records[scope][calendar] = measures, trades
@@ -128,7 +151,8 @@ def run():
                      "protocol": ("Lock every funded BTC-score entry, direction, fee, slippage and hold. Use pre-2026 scores to "
                                   "normalize each sizing input. Allocate the first stake when the first signal arrives and the remainder "
                                   "when the next arrives in the same budget group. Treat an unmatched last stake identically in the "
-                                  "benchmark. Compare equal notional, preserving the original unweighted wins. Check omitted months "
+                                  "benchmark. The deferred rule only releases that remainder on a lower expected-downside signal in the "
+                                  "same group. Compare equal notional, preserving the original unweighted wins. Check omitted months "
                                   "and omit the full budget pair when testing dependence on a large trade or improvement.")})
 
 
