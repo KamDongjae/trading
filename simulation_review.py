@@ -1367,6 +1367,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
                 "proposal_label_training": funded_entry_score_snapshot(root, report, "proposal_label_training"),
                 "exact_payoff_bands": funded_entry_score_snapshot(root, report, "exact_payoff_bands"),
+                "exact_residual_score": funded_entry_score_snapshot(root, report, "exact_residual_score"),
                 "expanded_score_blend": expanded_score_blend_snapshot(root, report),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),

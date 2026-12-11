@@ -59,10 +59,10 @@ def project(earlier, additional, future, cutoff, *, registered_model=None):
     return forecasts, receipts
 
 
-def evaluate(rows, scored, rules, baseline):
+def evaluate(rows, scored, rules, baseline, *, baseline_method="registered_training"):
     evidence = REPLAY.evaluate(rows, scored, rules)
     if baseline is not None:
-        actual = evidence["fixed"]["registered_training"]["selected"]["verified"]
+        actual = evidence["fixed"][baseline_method]["selected"]["verified"]
         expected = baseline["fixed"]["funded_training"]["selected"]["verified"]
         if not all(np.isclose(actual[key], expected[key], rtol=0., atol=1e-10) for key in ("n", "wins", "sum_net_pct")):
             raise ValueError("The registered model must reproduce the exact earlier outcomes unchanged")
