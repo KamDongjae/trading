@@ -3,10 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import sqlite3
+from zipfile import BadZipFile
 
 import pandas as pd
 import requests
 
+import score_entry_binance_candle_funding_continuity as continuity
 import score_entry_binance_candle_funding_direction_forward as direction
 import score_entry_binance_candle_funding_direction_monthly as direction_monthly
 import score_entry_binance_candle_funding_forward as funding
@@ -19,7 +21,8 @@ from simulation_review import write_json
 
 DB = funding.DB.with_name("score_entry_binance_candle_funding_paper_costs.sqlite")
 REPORT = DB.with_suffix(".json")
-JOURNALS = {"official": (funding.DB, 2), "paired_observation": (observation.DB, 2), "single_origin": (single.DB, 1)}
+JOURNALS = {"official": (funding.DB, 2), "paired_observation": (observation.DB, 2), "single_origin": (single.DB, 1),
+            "continuity": (continuity.DB, 2)}
 READY_LAG = 2 * BOUNDARY
 POLL_LIMIT = 12
 ERRORS = (KeyError, TypeError, ValueError, requests.RequestException)
@@ -37,13 +40,16 @@ CREATE TABLE IF NOT EXISTS paper_funding_payment_window (
 """
 
 
-def verified_books(control, plans, journals, observed):
+def verified_books(control, plans, journals, observed, *, continuity_plans=None):
     books, audits = {}, {}
     for label, (path, origin_count) in journals.items():
+        journal_plans = continuity_plans if label == "continuity" else plans
+        if label == "continuity" and not journal_plans:
+            continue
         try:
             with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as journal:
                 source = funding.read_book(journal)
-                proof = funding.audit_report(source, plans, control, observed, active=None, origin_count=origin_count)
+                proof = funding.audit_report(source, journal_plans, control, observed, active=None, origin_count=origin_count)
                 valid = funding.audit.verified_rows(source, proof["violations"]).loc[lambda rows: rows.sealed_at.notna()]
                 audits[label] = {"status": proof["status"], "violations": proof["violations"]}
                 if label == "official":
@@ -185,24 +191,32 @@ def summarize(book, payments, proof):
             "recent": detail.where(detail.notna(), None).to_dict("records")}
 
 
-def compare_direction_calendar(books, audits, payments, control, plans, observed, journal, *, trial=None):
-    labels = ("official", "paired_observation")
+def compare_direction_calendar(books, audits, payments, control, plans, observed, journal, *, trial=None, cutoff=None):
+    provisional = trial is not None and plans[trial["funding_revision"]]["metadata"].get("role") == continuity.ROLE
+    primary = "continuity" if provisional else "official"
+    labels = (primary,) if provisional else (primary, "paired_observation")
     if any(audits.get(label, {}).get("status") != "passed" for label in labels):
         return {"status": "awaiting_verified_journals"}
-    groups, trial = direction.calendar_trial(*(books[label] for label in labels), control, plans, observed, journal=journal, trial=trial)
+    original = books[primary]
+    paired = original.iloc[:0] if provisional else books["paired_observation"]
+    groups, trial = direction.calendar_trial(original, paired, control, plans, observed, journal=journal, trial=trial,
+                                             primary_cohort=primary, cutoff=cutoff)
     if not groups:
         return trial
     funded, summary = {}, {}
-    for name, booked in groups.items():
+    inspected = ("official_raw_55", "official_conditional") if provisional else tuple(groups)
+    for name in inspected:
+        booked = groups[name]
         due = booked.loc[booked.complete_at.le(observed)]
         settled = settled_funding(due, payments)
         compared = settled.loc[settled.net_pct.notna()]
         funded[name] = compared.assign(week=compared.signal_at.dt.to_period("W-SUN").dt.start_time)
         summary[name] = {"positions": len(booked), "awaiting_four_hour_close": len(booked) - len(due),
                          "due_without_verified_funding": len(due) - len(compared), **paper_sample(settled, len(due) == len(compared))}
-    before, after = (funded[name] for name in ("official_conditional", "expanded_conditional"))
-    added = funded["added_conditional"]
-    complete = not any(summary[name]["due_without_verified_funding"] for name in ("official_conditional", "expanded_conditional"))
+    names = ("official_raw_55", "official_conditional") if provisional else ("official_conditional", "expanded_conditional")
+    before, after = (funded[name] for name in names)
+    added = after if provisional else funded["added_conditional"]
+    complete = not any(summary[name]["due_without_verified_funding"] for name in names)
     delta = float(after.net_pct.sum() - before.net_pct.sum()) if complete and len(after) else None
     omissions = {}
     if delta is not None:
@@ -214,10 +228,17 @@ def compare_direction_calendar(books, audits, payments, control, plans, observed
                                           "added_only": observed_target(kept_added.net_pct)}
     supported = (len(added) >= MIN_CALIBRATION and added.week.nunique() >= 3 and delta is not None and delta > 0.
                  and not len(groups["displaced_official"])
-                 and summary["expanded_conditional"]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
-                 and summary["added_conditional"]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
+                 and observed_target(added.net_pct)["meets_55_and_positive_net_in_this_sample"]
+                 and summary[names[1]]["with_funding"]["meets_55_and_positive_net_in_this_sample"]
                  and all(item["net_delta_vs_official_pct"] > 0. and item["added_only"]["meets_55_and_positive_net_in_this_sample"]
                          for item in omissions.values()))
+    if provisional:
+        weeks = {week: {"net_delta_vs_raw_55_pct": item["net_delta_vs_official_pct"], "conditional": item["added_only"]}
+                 for week, item in omissions.items()}
+        return {**trial, "scoring_role": continuity.ROLE,
+                "groups": {"continuity_raw_55": summary[names[0]], "continuity_conditional": summary[names[1]]},
+                "matured_net_delta_vs_raw_55_pct": delta, "omitting_each_traded_week_from_booked_positions": weeks,
+                "passes_continuity_forward_comparison": bool(supported)}
     return {**trial, "groups": summary, "matured_net_delta_vs_official_pct": delta,
             "omitting_each_traded_week_from_booked_positions": omissions, "passes_forward_comparison": bool(supported)}
 
@@ -237,11 +258,16 @@ def direction_calendars(books, audits, payments, control, plans, observed, now, 
             archive = {"status": "unavailable", "detail": str(failure)}
         return {"status": "seed_month", "month_kst": seed["month_kst"], "trial_revision": seed["trial_revision"],
                 "historical_archive": archive}, current, None
-    if any(audits.get(label, {}).get("status") != "passed" for label in ("official", "paired_observation")):
+    active_revision = direction_monthly.active_model(plans, month, observed)
+    provisional = active_revision is not None and plans[active_revision]["metadata"].get("role") == continuity.ROLE
+    required = ("official", "continuity") if provisional else ("official", "paired_observation")
+    if any(audits.get(label, {}).get("status") != "passed" for label in required):
         return {"status": "awaiting_verified_journals", "month_kst": month.isoformat()}, None, None
     with closing(sqlite3.connect(journal, timeout=5)) as db:
-        prior = direction_monthly.previous(db, seed, month, control, plans)
-        previous = compare_direction_calendar(books, audits, payments, control, plans, observed, journal, trial=prior)
+        prior = direction_monthly.previous(db, seed, month, control, plans, current_revision=active_revision)
+        cutoff = (pd.Timestamp(plans[active_revision]["metadata"]["registered_at_kst"])
+                  if active_revision is not None and prior["month_kst"] == month.isoformat() else None)
+        previous = compare_direction_calendar(books, audits, payments, control, plans, observed, journal, trial=prior, cutoff=cutoff)
         groups = previous.get("groups", {})
         active = any(group["awaiting_four_hour_close"] for group in groups.values())
         if active:
@@ -262,7 +288,14 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
     if not plans:
         return {"status": "funding_plan_not_registered"}
     observed = now()
-    books, audits = verified_books(control, plans, journals, observed)
+    try:
+        bridges = continuity.verified_plans(control, plans)
+        continuity_audit = {"status": "verified", "verified_plans": len(bridges)}
+    except (BadZipFile, KeyError, OSError, TypeError, ValueError) as failure:
+        bridges = {}
+        continuity_audit = {"status": "unavailable", "detail": str(failure)}
+    scores = {**plans, **bridges}
+    books, audits = verified_books(control, plans, journals, observed, continuity_plans=bridges)
     payments = {}
     if books:
         journal.parent.mkdir(parents=True, exist_ok=True)
@@ -271,7 +304,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
             db.execute(SCHEMA)
             payments = payment_windows(db, pd.concat(books.values()), observed, exchange_clock, fetch)
     try:
-        monthly, expansion, previous = direction_calendars(books, audits, payments, control, plans, observed, now, journal)
+        monthly, expansion, previous = direction_calendars(books, audits, payments, control, scores, observed, now, journal)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
         monthly, expansion, previous = {"status": "unavailable", "detail": str(failure)}, None, None
     audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
@@ -286,5 +319,6 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                         "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
                         "conditional_direction_calendar": expansion or monthly,
                         "conditional_direction_monthly": monthly, "previous_conditional_direction_calendar": previous,
-                        "next_direction_month": direction_monthly.next_model_readiness(plans, observed)})
+                        "next_direction_month": direction_monthly.next_model_readiness(scores, observed),
+                        "continuity_plan_audit": continuity_audit})
     return summary

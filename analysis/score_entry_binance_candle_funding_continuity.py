@@ -39,6 +39,11 @@ def validate(bridge, approved):
     return bridge
 
 
+def verified_plans(control, approved, directory=PLANS):
+    loaded = funding.load_plans(control, directory, role=ROLE)
+    return {revision: validate(plan, approved) for revision, plan in loaded.items()}
+
+
 def reserve(control, source, month, observed, directory):
     path = funding.plan_store.month_path(month, directory)
     if path.is_file():
@@ -72,8 +77,7 @@ def refresh(control, approved, row, tapes, fetch, exchange_clock, now, *, direct
         if earlier:
             source = max(earlier, key=lambda plan: plan["metadata"]["month_kst"])
             reserve(control, source, month, observed, directory)
-    loaded = funding.load_plans(control, directory, role=ROLE)
-    bridges = {revision: validate(plan, approved) for revision, plan in loaded.items()}
+    bridges = verified_plans(control, approved, directory)
     result = funding.refresh(control, row, tapes, fetch, exchange_clock, now, journal=journal, output=None, plans=bridges)
     if row is None and current is not None:
         result["status"] = "standby_approved_monthly_plan"

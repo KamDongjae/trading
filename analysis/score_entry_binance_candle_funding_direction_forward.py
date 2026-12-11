@@ -98,7 +98,7 @@ def select(book, control, plans, observed, *, path=PLAN):
         "recent": evidence[-funding.audit.RECENT:]}
 
 
-def calendar_trial(official, paired, control, plans, observed, *, journal, path=PLAN, trial=None):
+def calendar_trial(official, paired, control, plans, observed, *, journal, path=PLAN, trial=None, primary_cohort="official", cutoff=None):
     """Book the same direction rule across independently sealed sources after enrollment."""
     trial = load_trial(control, plans, path) if trial is None else validate_trial(trial, control, plans)
     if trial is None:
@@ -107,27 +107,32 @@ def calendar_trial(official, paired, control, plans, observed, *, journal, path=
     if observed < registered:
         return {}, {"status": "not_registered"}
     month_end = month + pd.DateOffset(months=1)
+    closing = min(month_end, cutoff) if cutoff is not None else month_end
+    closed = "model_superseded" if closing < month_end else "month_closed"
     identity = ("conditional_direction_calendar_v1", trial["trial_revision"], *sorted(calendar.INCLUDED))
+    if primary_cohort != "official":
+        identity = (*identity, primary_cohort)
     revision = sha256(json.dumps(identity).encode()).hexdigest()
-    start = calendar.registered_at(journal, revision, observed, before=month_end)
+    start = calendar.registered_at(journal, revision, observed, before=closing)
     if start is None:
-        return {}, {"status": "month_closed_without_enrollment", "month_kst": trial["month_kst"]}
-    if not registered <= start < month_end:
+        return {}, {"status": f"{closed}_without_enrollment", "month_kst": trial["month_kst"]}
+    if not registered <= start < closing:
         raise ValueError("The expanded calendar must start within the registered trial window")
-    official = funding.regime_review.normalize_book(official, observed).assign(cohort="official")
+    official = funding.regime_review.normalize_book(official, observed).assign(cohort=primary_cohort)
     paired = funding.regime_review.normalize_book(paired, observed).assign(cohort="paired_observation")
     reasons = paired.funding_receipt.map(lambda receipt: json.loads(receipt).get("observation_reason"))
     paired = paired.loc[reasons.isin(calendar.INCLUDED)]
     fresh = candidate_window(pd.concat([official, paired], ignore_index=True), trial, start)
+    fresh = fresh.loc[fresh.signal_at.lt(closing) & fresh.sealed_at.lt(closing)] if closing < month_end else fresh
     if fresh.duplicated(["cohort", "signal_at"]).any():
         raise ValueError("Each journal must seal at most one score per calendar clock")
     visible = fresh.drop_duplicates("signal_at").set_index("signal_at", drop=False).sort_index()
     available = visible.loc[visible.probability.ge(TARGET)]
     accepted, evidence = qualified(available, trial, control, plans[trial["funding_revision"]])
     execute = funding.regime_review.EXECUTION.DISJOINT
-    baseline = execute(accepted.loc[accepted.cohort.eq("official")])
+    baseline = execute(accepted.loc[accepted.cohort.eq(primary_cohort)])
     challenger = execute(accepted)
-    groups = {"official_raw_55": execute(available.loc[available.cohort.eq("official")]),
+    groups = {"official_raw_55": execute(available.loc[available.cohort.eq(primary_cohort)]),
               "official_conditional": baseline, "expanded_raw_55": execute(available),
               "expanded_conditional": challenger,
               "added_conditional": challenger.loc[challenger.cohort.eq("paired_observation")],
@@ -137,8 +142,8 @@ def calendar_trial(official, paired, control, plans, observed, *, journal, path=
         entry["cohort"] = cohorts[entry["signal_at_kst"]]
     funnel = {source: {"sealed_clocks": int(visible.cohort.eq(source).sum()), "above_55": int(available.cohort.eq(source).sum()),
                        "passes_direction_cut": int(accepted.cohort.eq(source).sum())}
-              for source in ("official", "paired_observation")}
-    status = "month_closed" if observed >= month_end else "awaiting_candidates" if available.empty else "collecting_outcomes"
+              for source in (primary_cohort, "paired_observation") if primary_cohort == "official" or source == primary_cohort}
+    status = closed if observed >= closing else "awaiting_candidates" if available.empty else "collecting_outcomes"
     return groups, {"status": status, "revision": revision, "registered_at_kst": start.isoformat(),
                     "month_kst": trial["month_kst"], "direction_trial_revision": trial["trial_revision"],
                     "duplicate_clocks_ignored": len(fresh) - len(visible), "funnel": funnel, "recent": evidence[-funding.audit.RECENT:]}
