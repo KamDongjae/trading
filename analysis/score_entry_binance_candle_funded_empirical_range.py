@@ -43,12 +43,8 @@ def cost_covering_windows(rows):
     return paid, won
 
 
-def features(rows, market_move, *, windows=None):
+def directional_context(rows, market_move):
     move = 100. * np.log(rows.close).diff(4).where(rows.close.rolling(5).count().eq(5))
-    paid, won = cost_covering_windows(rows) if windows is None else windows
-    historical = won.groupby(won.index.hour % 4).transform(
-        lambda phase: (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).sum() + .5)
-        / (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).count() + 1.))
     median_move = move.abs().groupby(move.index.hour % 4).transform(
         lambda phase: phase.shift().rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).median())
     quote = rows.value.where(rows.value.gt(0.) & rows.taker_buy_value.between(0., rows.value))
@@ -56,6 +52,15 @@ def features(rows, market_move, *, windows=None):
     turnover_flow = (2. * rows.taker_buy_value.where(quote.notna()) - quote).rolling(4).sum() / quote.rolling(4).sum()
     relative_move = (move - market_move.reindex(rows.index)) / median_move.clip(lower=.5)
     directional_strength = .65 * relative_move.clip(-4., 4.) + 1.5 * turnover_flow
+    return directional_strength, normal_quote
+
+
+def features(rows, market_move, *, windows=None):
+    paid, won = cost_covering_windows(rows) if windows is None else windows
+    historical = won.groupby(won.index.hour % 4).transform(
+        lambda phase: (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).sum() + .5)
+        / (phase.rolling(HISTORY_WINDOWS, min_periods=MIN_HISTORY).count() + 1.))
+    directional_strength, normal_quote = directional_context(rows, market_move)
     allowed = historical.ge(TARGET) & normal_quote.ge(MIN_QUOTE) & directional_strength.notna()
     forward_contiguous = paid.shift(-4, fill_value=False)
     return pd.DataFrame({"movement_prior": historical, "direction_prior": expit(directional_strength),
