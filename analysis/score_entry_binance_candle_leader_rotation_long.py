@@ -83,6 +83,9 @@ def setup_features(bars, market):
     capacity = cost_audit.prior_capacity(real.close).reindex(t)
     return pd.DataFrame({"signal_at": signal_at, "relative_momentum": relative.loc[t].to_numpy(),
                          "rebound_strength": (bounce.loc[t] + .25 * leadership.loc[t].clip(upper=3.)).to_numpy(),
+                         "prior_atr_pct": scale.loc[t].to_numpy(), "latest_return_pct": recent.loc[t].to_numpy(),
+                         "last_hour_signed_atr": bounce.loc[t].to_numpy(),
+                         "notional_multiple": ((current.close * current.volume) / turnover.reindex(market.index)).loc[t].to_numpy(),
                          "proxy_net_pct": proxy.where(whole_window).to_numpy(),
                          **{field: capacity[field].to_numpy() for field in capacity}})
 
