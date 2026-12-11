@@ -11,6 +11,7 @@ import pandas as pd
 import score_entry_binance_candle_funding_components as components
 import score_entry_binance_candle_funding_market_transition as transition
 import score_entry_binance_candle_native_long_walk as native
+import score_entry_binance_candle_rotation_cost_audit as cost_audit
 import score_entry_binance_candle_volume_breakout_long as breakout
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, score_win_order
 from simulation_review import write_json
@@ -79,9 +80,11 @@ def setup_features(bars, market):
     _, proxy = native.cash.entry_returns(pd.Series("LONG", index=signal_at),
                                          real.open.reindex(signal_at).to_numpy(),
                                          real.close.reindex(t + 4 * HOUR).to_numpy())
+    capacity = cost_audit.prior_capacity(real.close).reindex(t)
     return pd.DataFrame({"signal_at": signal_at, "relative_momentum": relative.loc[t].to_numpy(),
                          "rebound_strength": (bounce.loc[t] + .25 * leadership.loc[t].clip(upper=3.)).to_numpy(),
-                         "proxy_net_pct": proxy.where(whole_window).to_numpy()})
+                         "proxy_net_pct": proxy.where(whole_window).to_numpy(),
+                         **{field: capacity[field].to_numpy() for field in capacity}})
 
 
 def scan(calendar):
@@ -142,7 +145,39 @@ def fixed_clock_sample(scored):
     return native.BOOK(earliest).signal_at
 
 
-def settle(scored, clocks, observed):
+def funded_receipts(priced, prices, observed, cache=None):
+    fields = list(native.cash.CASH_FIELDS)
+    identity = None
+    saved = pd.DataFrame(columns=fields, index=priced.iloc[:0].index)
+    if cache is not None:
+        endpoints = pd.DataFrame.from_dict(prices, orient="index", columns=["entry", "exit"]).reindex(priced.index)
+        material = priced[["signal_at", "contract", "verdict", "timestamp", "complete_at", "net_pct"]].join(endpoints)
+        identity = sha256(material.to_json(orient="split", date_format="iso", double_precision=15).encode()).hexdigest()
+        if cache.is_file():
+            registered = json.loads(cache.read_bytes())
+            if registered["price_sha256"] == identity:
+                saved = pd.DataFrame(registered["receipts"], columns=[*AUDIT.ACTION, *fields])
+                saved["signal_at"] = pd.to_datetime(saved.signal_at, format="ISO8601")
+                saved = AUDIT.action_index(saved)
+                if not saved.index.isin(priced.index).all() or not saved.mark_open_estimates.eq(0).all():
+                    raise ValueError("Stored funding receipts must be exact and belong to the verified traded prices")
+    needed = priced.loc[~priced.index.isin(saved.index)]
+    received = native.cash.audit(needed, prices, observed, archived=True)[fields] if len(needed) else saved.iloc[:0]
+    evidence = pd.concat([data for data in (saved, received) if len(data)]).reindex(priced.index) if len(priced) else saved
+    if cache is not None and len(received):
+        verified = evidence.loc[evidence.mark_open_estimates.eq(0) & evidence.all_in_net_pct.notna(), fields].copy()
+        verified = verified.rename_axis(AUDIT.ACTION).reset_index()
+        verified["signal_at"] = verified.signal_at.map(pd.Timestamp.isoformat)
+        verified = verified.astype(object)
+        write_json(cache, {"price_sha256": identity, "receipts": verified.where(verified.notna(), None).to_dict("records")})
+    combined = priced.join(evidence, validate="one_to_one")
+    known = combined.loc[combined.all_in_net_pct.notna()]
+    if not np.allclose(known.net_pct + known.funding_pct, known.all_in_net_pct, rtol=0., atol=1e-10):
+        raise ValueError("Funding receipts do not reconcile with the verified entry and exit prices")
+    return combined
+
+
+def settle(scored, clocks, observed, *, cache=None):
     frames = [frame.loc[frame.signal_at.isin(clocks)] for frame in scored.values()]
     union = pd.concat(frames).drop_duplicates(["signal_at", "contract", "verdict"])
     union = union.set_index(AUDIT.ACTION, drop=False).rename_axis(["clock_key", "contract_key", "side_key"]).sort_index()
@@ -150,15 +185,19 @@ def settle(scored, clocks, observed):
     available = union.loc[union.index.isin(paths)]
     prices = {key: (path[0, 0], path[-1, 3]) for key, (path, _) in paths.items()}
     prices_frame = pd.DataFrame.from_dict(prices, orient="index", columns=["entry", "exit"]).reindex(available.index)
-    _, net = native.cash.entry_returns(available.verdict, prices_frame.entry, prices_frame.exit)
-    funded = native.cash.audit(available.assign(net_pct=net), prices, observed, archived=True)
+    gross, net = native.cash.entry_returns(available.verdict, prices_frame.entry, prices_frame.exit)
+    _, short = native.cash.entry_returns(pd.Series("SHORT", index=available.index), prices_frame.entry, prices_frame.exit)
+    funded = funded_receipts(available.assign(net_pct=net), prices, observed, cache)
     exact = funded.mark_open_estimates.eq(0) & funded.all_in_net_pct.notna()
+    short_funding = -funded.funding_pct * (1. + ARCHIVE.SLIP) / (1. - ARCHIVE.SLIP)
+    outcomes = pd.DataFrame({"gross_long_pct": gross, "long_price_net_pct": net, "short_price_net_pct": short,
+                             "long_funding_pct": funded.funding_pct, "net_pct": funded.all_in_net_pct,
+                             "short_net_pct": short + short_funding}).where(exact, axis=0)
     # Keep all offered clocks and mark unavailable evidence instead of substituting a later candidate.
-    outcome = funded.all_in_net_pct.where(exact).reindex(union.index)
     books = {}
     for label, frame in zip(scored, frames, strict=True):
         keyed = pd.MultiIndex.from_frame(frame[AUDIT.ACTION])
-        books[label] = frame.assign(net_pct=outcome.reindex(keyed).to_numpy())
+        books[label] = frame.join(outcomes.reindex(keyed).set_axis(frame.index), validate="one_to_one")
     return books, {"planned_distinct_actions": len(union), "minute_paths": len(available), "exact_funding": int(exact.sum()),
                    "minute_quotes": quotes, "funding_errors": native.cash.receipts(funded.loc[~exact])}
 
@@ -215,7 +254,7 @@ def main(args):
     clocks = fixed_clock_sample(scored)
     print("Sealed quote sample", clocks.dt.year.value_counts().sort_index().to_dict(), flush=True)
     observed = min(native.cash.recent.kst_now(), native.cash.recent.movement.exchange_clock())
-    books, verification = settle(scored, clocks, observed)
+    books, verification = settle(scored, clocks, observed, cache=args.funding_receipts)
     annual = compare(books)
     print("Funded long outcomes", {year: {label: result[label]["same_exact_clocks"]["verified"] for label in RANKS}
                                    for year, result in annual.items()}, flush=True)
@@ -223,6 +262,7 @@ def main(args):
                         "entry_delay_minutes": 5, "hold_minutes": 240, "completed_funding_as_of_kst": observed.isoformat(),
                         "planned_clock_sha256": sha256(clocks.to_json(date_format="iso").encode()).hexdigest(),
                         "frozen_score_fits": {label: result[1] for label, result in forecast.items()}, "verification": verification, "annual": annual,
+                        "price_cost_and_funding_audit": cost_audit.review(books),
                         "protocol": ("Require both BTC and ETH to rise over the last four completed hours. Select liquid contracts "
                                      "whose earlier 20-hour advance beat that benchmark, recently lagged within 1.5 ATR, and rebounded "
                                      "on the last closed hour. Compare stronger rebounds with the least recent relative lag on the "
@@ -236,4 +276,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proposal-cache", type=Path, required=True)
     parser.add_argument("--expanded-cache", type=Path, required=True)
+    parser.add_argument("--funding-receipts", type=Path)
     main(parser.parse_args())
