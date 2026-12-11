@@ -125,7 +125,7 @@ def replay(seed, held, settings):
             "sealed_decisions": decisions, **audited}
 
 
-def run():
+def replay_inputs():
     settings, hashes, _, original, pool = score.study_data()
     before_2025, calibration, test, timing = score.chronological_sets(original, pool)
     earlier_model = score.expansion.fit_label_model(before_2025, "funded_label")
@@ -140,22 +140,26 @@ def run():
         raise ValueError("Validate on the same three disjoint 2026 calendars")
     if not np.isfinite(cases[["long_net", "short_net", *blend.HEADS, *blend.EXACT]]).all(axis=None):
         raise ValueError("A replay clock needs both archived directions and exact funded results")
+    if set(cases.scope) != {"top_sides", "disjoint_archive", "unrecorded_disagreements"}:
+        raise ValueError("The expected complete calendars and disagreement calendar must all be represented")
+    return settings, {**hashes, "disagreements_sha256": signature}, timing, locked["metadata"]["revision"], seed, cases
+
+
+def run():
+    settings, sources, timing, expanded_revision, seed, cases = replay_inputs()
     results = {scope: {mode: replay(earlier, held[COLUMNS], settings)
                        for mode, earlier in (("cold_start", seed.iloc[:0]), ("earlier_2025_seed", seed))}
                for scope, held in cases.groupby("scope")}
-    if set(results) != {"top_sides", "disjoint_archive", "unrecorded_disagreements"}:
-        raise ValueError("The expected complete calendars and disagreement calendar must all be represented")
     passes = {mode: all(item[mode]["adaptive"]["overall"]["passes_forward_validation"] for item in results.values())
               for mode in ("cold_start", "earlier_2025_seed")}
     earlier = {}
     if SINGLE_STAGE.is_file():
         archived = json.loads(SINGLE_STAGE.read_bytes())
-        if (archived["expanded_revision"] == locked["metadata"]["revision"]
-                and archived["sources"] == {**hashes, "disagreements_sha256": signature}):
+        if archived["expanded_revision"] == expanded_revision and archived["sources"] == sources:
             earlier = {scope: {mode: arm["adaptive"]["overall"]["paid"] for mode, arm in versions.items()}
                        for scope, versions in archived["by_scope"].items()}
-    write_json(OUT, {**settings, "status": "settled", "observed_at_kst": kst_now().isoformat(), "sources": {**hashes, "disagreements_sha256": signature},
-                     "expanded_revision": locked["metadata"]["revision"], "fit": timing, "by_scope": results, "passes_all_samples": passes,
+    write_json(OUT, {**settings, "status": "settled", "observed_at_kst": kst_now().isoformat(), "sources": sources,
+                     "expanded_revision": expanded_revision, "fit": timing, "by_scope": results, "passes_all_samples": passes,
                      "single_stage_baseline": earlier,
                      "protocol": "Replay the same SQLite pre-fill threshold selection used in the paper scheduler. Simulate cashflow "
                                  "availability at the first hourly poll after the close and funding lag, with five minutes to verify. "
