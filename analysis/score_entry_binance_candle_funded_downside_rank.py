@@ -22,6 +22,8 @@ WINDOWS = 84
 MIN_WINDOW = 42
 QUANTILES = (.50, 2. / 3.)
 KEYS = ["block_start", "market_regime", "verdict"]
+NATIVE_TRAIN = "original_score_55_training"
+NATIVE_TEST = "original_score_55_holdout"
 
 
 def prior_downside(bars, orders):
@@ -59,14 +61,15 @@ def read_clock_book(args):
     control = json.loads(prior)
     if references != report["references"] or references != control["references"]:
         raise ValueError("The published high-score cohort must use the same price and funding archives")
-    high = AUDIT.execute(scores.loc[scores.probability.ge(TARGET)], "probability")
-    high = high.loc[high.signal_at.ge(admission.FIRST_TEST)]
+    booked = AUDIT.execute(scores.loc[scores.probability.ge(TARGET)], "probability")
+    high = booked.loc[booked.signal_at.ge(admission.FIRST_TEST)]
+    history = booked.loc[booked.signal_at.ge(pd.Timestamp("2025-01-01")) & booked.signal_at.lt(admission.FIRST_TEST)].dropna(subset=["net_pct"])
     original = control["results"]["funded_archive_annual"]["2026"]["portfolios"]["fixed_55"]["portfolio"]
     known_high = AUDIT.quality(high)["verified"]
     if not all(np.isclose(known_high[k], original[k], rtol=0, atol=1e-10) for k in ("n", "wins", "sum_net_pct")):
         raise ValueError("The funded fixed-55 cohort did not reproduce its published baseline")
     keys = ["signal_at", "timestamp", "complete_at", "block_start", "contract", "ticker", "market_regime", "verdict", "probability", "net_pct"]
-    rows = pd.concat([rows[keys + ["cohort"]], high[keys].assign(cohort="original_score_55_holdout")], ignore_index=True)
+    rows = pd.concat([rows[keys + ["cohort"]], history[keys].assign(cohort=NATIVE_TRAIN), high[keys].assign(cohort=NATIVE_TEST)], ignore_index=True)
     if (rows.net_pct.isna().any() or rows.signal_at.sort_values().diff().dropna().lt(market.ROTATION.HOLD).any()
             or not rows.probability.between(0., 1.).all() or not rows.verdict.isin(("LONG", "SHORT")).all()):
         raise ValueError("Original scores and complete nonoverlapping returns are required")
@@ -82,8 +85,8 @@ def design(rows, head, context):
                          **{state: rows.market_regime.eq(state).astype(float) for state in MODEL.REGIMES}}, index=rows.index)
 
 
-def monthly_scores(rows):
-    history = rows.loc[rows.cohort.eq("session")].dropna(subset=["tail_given_loss_prior", "tail_excess_per_trade"])
+def monthly_scores(rows, training_cohorts):
+    history = rows.loc[rows.cohort.isin(training_cohorts)].dropna(subset=["tail_given_loss_prior", "tail_excess_per_trade"])
     forecasts, audit = [], []
     for month, due in rows.groupby("block_start"):
         past = admission.in_scope(history, month)
@@ -149,8 +152,8 @@ def validated_threshold(history):
     return {"net_score_floor": threshold, "earlier_retained": retained, "worst_month_omission_gain_pct": worst_month_gain}
 
 
-def walk(scored, test):
-    archive = scored.loc[scored.cohort.eq("session")]
+def walk(scored, test, training_cohorts):
+    archive = scored.loc[scored.cohort.isin(training_cohorts)]
     trades, audit = [], []
     for month, due in test.groupby("block_start"):
         previous = admission.in_scope(archive, month)
@@ -166,21 +169,30 @@ def walk(scored, test):
     return (pd.concat(trades) if trades else test.iloc[:0]), audit
 
 
+def evaluate(known, test, training_cohorts):
+    gate, audit = walk(known, test, training_cohorts)
+    expected_loss = test.net_pct.le(LOSS)
+    labels = test.assign(net_pct=np.where(expected_loss, -1., 1.))
+    return {"opportunities": len(test), "large_losses": int(expected_loss.sum()),
+            "predicted_large_losses": float(test.tail_probability.sum()),
+            "risk_brier": float((test.tail_probability - expected_loss).pow(2).mean()),
+            "risk_score_order": score_win_order(labels, "low_tail_probability", tuple(KEYS)),
+            "adjusted_score_win_order": score_win_order(test, "net_score", tuple(KEYS)),
+            "raw_score_win_order": score_win_order(test, "probability", tuple(KEYS)),
+            "same_count": frozen_allocation(test), "verified_monthly_gate": same_count_report(test, gate), "gate_decisions": audit}
+
+
 def run(args):
     rows, sources = read_clock_book(args)
-    rated, coefficients = monthly_scores(rows)
+    rated, coefficients = monthly_scores(rows, ("session",))
     known = rated.dropna(subset=["tail_probability", "net_score"])
-    out = {}
-    for cohort, test in known.loc[known.signal_at.ge(admission.FIRST_TEST)].groupby("cohort"):
-        gate, audit = walk(known, test)
-        expected_loss = test.net_pct.le(LOSS)
-        labels = test.assign(net_pct=np.where(expected_loss, -1., 1.))
-        out[cohort] = {"opportunities": len(test), "large_losses": int(expected_loss.sum()),
-                       "risk_brier": float((test.tail_probability - expected_loss).pow(2).mean()),
-                       "risk_score_order": score_win_order(labels, "low_tail_probability", tuple(KEYS)),
-                       "adjusted_score_win_order": score_win_order(test, "net_score", tuple(KEYS)),
-                       "raw_score_win_order": score_win_order(test, "probability", tuple(KEYS)),
-                       "same_count": frozen_allocation(test), "verified_monthly_gate": same_count_report(test, gate), "gate_decisions": audit}
+    out = {cohort: evaluate(known, test, ("session",))
+           for cohort, test in known.loc[known.signal_at.ge(admission.FIRST_TEST)].groupby("cohort")}
+    native_cohorts = (NATIVE_TRAIN, NATIVE_TEST)
+    native, native_fits = monthly_scores(rows.loc[rows.cohort.isin(native_cohorts)], native_cohorts)
+    native = native.dropna(subset=["tail_probability", "net_score"])
+    native_holdout = native.loc[native.cohort.eq(NATIVE_TEST)]
+    native_result = evaluate(native, native_holdout, native_cohorts)
     fields = ["signal_at", "contract", "cohort", "market_regime", "verdict", "probability", "tail_given_loss_prior",
               "tail_excess_per_trade", "tail_probability", "net_score", "net_pct"]
     evidence = rated[fields].assign(signal_at=rated.signal_at.map(pd.Timestamp.isoformat)).astype(object)
@@ -188,10 +200,12 @@ def run(args):
                      "known_downside_features": len(known), "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP,
                      "entry_delay_minutes": 5, "hold_minutes": 240, "large_loss_at_or_below_pct": LOSS, "realized_win_floor": TARGET,
                      "nonoverlapping_lookback_windows": WINDOWS, "minimum_windows": MIN_WINDOW, "monthly_model_decisions": coefficients,
-                     "results_2026": out, "scored_positions": evidence.where(evidence.notna(), None).to_dict("records"),
+                     "results_2026": out, "native_high_score_calibration": {"monthly_model_decisions": native_fits, "result": native_result},
+                     "scored_positions": evidence.where(evidence.notna(), None).to_dict("records"),
                      "protocol": ("Estimate downside from nonoverlapping four-hour price windows completed before entry. Estimate "
                                   "the probability of a large loss conditional on failing to win; use only earlier settled session "
-                                  "positions to calibrate it. Compare equal trade counts within each month, regime and direction. "
+                                  "positions to calibrate it. Retest the high-score cohort using its own earlier settlements as a separate model. "
+                                  "Compare equal trade counts within each month, regime and direction. "
                                   "Reserve the separate previously quoted cohorts for transfer. Treat equal-count rankings as offline "
                                   "diagnostics; deployable cuts require preceding positive net and 55% realized wins after monthly omissions.")})
     print("Filed pre-entry risk scores for", len(known), "of", len(rows), "exact four-hour entries", flush=True)
