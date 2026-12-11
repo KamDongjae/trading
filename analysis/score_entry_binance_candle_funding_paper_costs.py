@@ -11,6 +11,7 @@ import requests
 import score_entry_binance_candle_funding_continuity as continuity
 import score_entry_binance_candle_funding_direction_forward as direction
 import score_entry_binance_candle_funding_direction_monthly as direction_monthly
+import score_entry_binance_candle_funding_exit_forward as weekly_exit
 import score_entry_binance_candle_funding_forward as funding
 import score_entry_binance_candle_funding_observation as observation
 import score_entry_binance_candle_funding_single_forward as single
@@ -84,6 +85,17 @@ def weekly_selection(db, book, control, observed):
             "awaiting_price_settlement": int(booked.settled_at.isna().sum())}
     except (KeyError, OSError, ValueError, sqlite3.Error) as failure:
         return book, {"status": "unavailable", "detail": str(failure)}
+
+
+def weekly_exit_comparison(book, proof, payments, observed, journal):
+    selection = proof.get("weekly_calendar", {})
+    if proof.get("status") != "passed" or selection.get("status") != "reconciled":
+        return {"status": "awaiting_verified_weekly_journal"}
+    try:
+        with closing(sqlite3.connect(f"{journal.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            return weekly_exit.funded_review(db, book, payments, selection["revision"], observed)
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
+        return {"status": "unavailable", "detail": str(failure)}
 
 
 def payment_windows(db, rows, observed, exchange_clock, fetch):
@@ -307,6 +319,9 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
         monthly, expansion, previous = direction_calendars(books, audits, payments, control, scores, observed, now, journal)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as failure:
         monthly, expansion, previous = {"status": "unavailable", "detail": str(failure)}, None, None
+    weekly_take = {"status": "awaiting_verified_weekly_journal"}
+    if "official" in books:
+        weekly_take = weekly_exit_comparison(books["official"], audits["official"], payments, observed, journals["official"][0])
     audits.update({label: summarize(book, payments, audits[label]) for label, book in books.items()})
     official = audits.get("official", {}).get("groups", {}).get("all", {})
     count = sum(book.get("groups", {}).get("all", {}).get("verified_funding", 0) for book in audits.values())
@@ -317,7 +332,7 @@ def refresh(exchange_clock, *, now=kst_now, fetch=fetch_events, journals=JOURNAL
                "verified_official_candidates": official.get("verified_funding", 0)}
     write_json(output, {**summary, "funding_source": FUNDING_API, "win_floor": TARGET,
                         "fee_per_side": funding.audit.FEE, "slippage_per_side": funding.audit.SLIP, "journals": audits,
-                        "conditional_direction_calendar": expansion or monthly,
+                        "weekly_take_8_with_funding": weekly_take, "conditional_direction_calendar": expansion or monthly,
                         "conditional_direction_monthly": monthly, "previous_conditional_direction_calendar": previous,
                         "next_direction_month": direction_monthly.next_model_readiness(scores, observed),
                         "continuity_plan_audit": continuity_audit})

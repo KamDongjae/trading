@@ -11,6 +11,7 @@ import requests
 import score_entry_binance_candle_combined_forward as combined
 import score_entry_binance_candle_funding_paper_plan as plans
 import score_entry_binance_candle_net_stop as stop
+from score_entry_binance_funding_payments import cashflows, exit_funding_bounds, position_payments
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target
 from simulation_review import write_json
 
@@ -92,18 +93,27 @@ def settle(order, fetch, observed):
     return (order.timestamp + minute * combined.MINUTE).isoformat(), float(price), float(stop.net_at_price(entry, price, side)), reason
 
 
-def review(db, booked, weekly_revision, fetch, now, *, path=REGISTRATION):
+def registered_trial(path, observed, weekly_revision):
     if not path.is_file():
-        return {"status": "not_registered"}
+        return None, {"status": "not_registered"}
     content = path.read_bytes()
     settings = json.loads(content)
     if (settings["take_net_pct"], settings["hold_minutes"], settings["fee_per_side"], settings["slippage_per_side"]) != (TAKE, PERIODS, stop.FEE, stop.SLIP):
         raise ValueError("The frozen paper take-profit configuration has incompatible trade settings")
-    observed = now()
     registered = pd.Timestamp(settings["registered_at_kst"])
     if registered > observed:
-        return {"status": "not_yet_registered"}
+        return None, {"status": "not_yet_registered"}
     revision = sha256(content + weekly_revision.encode()).hexdigest()
+    return registered, {"status": "paper_comparison", "revision": revision, "registered_at_kst": settings["registered_at_kst"],
+                        "take_net_pct": TAKE}
+
+
+def review(db, booked, weekly_revision, fetch, now, *, path=REGISTRATION):
+    observed = now()
+    registered, report = registered_trial(path, observed, weekly_revision)
+    if registered is None:
+        return report
+    revision = report["revision"]
     db.execute(SCHEMA)
     eligible = booked.loc[booked.signal_at.gt(registered) & booked.sealed_at.gt(registered)]
     complete = eligible.loc[eligible.settled_at.notna() & eligible.complete_at.le(observed)]
@@ -130,11 +140,56 @@ def review(db, booked, weekly_revision, fetch, now, *, path=REGISTRATION):
     passed = (take["n"] >= MIN_CALIBRATION and bool(take["meets_55_and_positive_net_in_this_sample"]) and take["wins"] >= fixed["wins"]
               and len(omissions) >= 2 and all(item["delta_net_pct"] > 0. and item["take_profit"]["meets_55_and_positive_net_in_this_sample"]
                                               for item in omissions.values()))
-    return {"status": "paper_comparison", "revision": revision, "registered_at_kst": settings["registered_at_kst"],
-            "take_net_pct": TAKE, "admitted_weekly_signals": len(eligible), "awaiting_four_hour_settlement": len(eligible) - len(complete),
+    return {**report, "admitted_weekly_signals": len(eligible), "awaiting_four_hour_settlement": len(eligible) - len(complete),
             "awaiting_matching_minute_window": len(complete) - len(matched), "fixed_four_hour": fixed, "take_profit": take,
             "net_delta_pct": float((matched.take_net_pct - matched.net_pct).sum()), "omit_signal_month": omissions,
             "passes_forward_validation": bool(passed), "quote_errors": errors}
+
+
+def funded_review(db, book, payments, weekly_revision, observed, *, path=REGISTRATION):
+    registered, report = registered_trial(path, observed, weekly_revision)
+    if registered is None:
+        return report
+    sealed = pd.to_datetime(book.sealed_at, format="ISO8601")
+    admitted = book.loc[book.weekly_admitted & book.signal_at.gt(registered) & sealed.gt(registered)]
+    complete = admitted.loc[admitted.settled_at.notna() & admitted.complete_at.le(observed)]
+    receipt_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='funding_weekly_take_exit'").fetchone()
+    quotes = {} if receipt_table is None else {
+        row[0]: row[1:] for row in db.execute("SELECT signal_id,exit_bar_close_at,net_pct,exit_reason "
+                                            "FROM funding_weekly_take_exit WHERE trial_revision=?", (report["revision"],))}
+    matched, ambiguous, missing_quotes = [], 0, 0
+    for row in complete.itertuples():
+        if row.id not in quotes:
+            missing_quotes += 1
+            continue
+        events, _ = payments[(row.contract, row.signal_at.isoformat(), row.complete_at.isoformat())]
+        if events is None:
+            continue
+        bar_close, price_net, reason = quotes[row.id]
+        bar_close = pd.Timestamp(bar_close)
+        if not row.timestamp < bar_close <= row.complete_at:
+            raise ValueError("The take-profit fill is outside its registered four-hour position")
+        fixed = cashflows(row, row.entry_price, events)
+        low = high = fixed["funding_pct"]
+        if reason != "held_4h":
+            low, high, overlaps = exit_funding_bounds(position_payments(row, row.entry_price, events), bar_close)
+            ambiguous += int(overlaps)
+        matched.append((row.signal_at.strftime("%Y-%m"), fixed["all_in_net_pct"], price_net + low, price_net + high))
+    compared = pd.DataFrame(matched, columns=["month", "fixed", "take", "take_upper"])
+    fixed, take, upper = (observed_target(compared[name]) for name in ("fixed", "take", "take_upper"))
+    delta = compared["take"] - compared["fixed"]
+    omissions = {}
+    for month in sorted(compared.month.unique()):
+        kept = compared.month.ne(month)
+        omissions[month] = {"delta_net_pct": float(delta.loc[kept].sum()), "take_profit": observed_target(compared.loc[kept, "take"])}
+    passed = (len(compared) == len(complete) and take["n"] >= MIN_CALIBRATION and len(omissions) >= 3
+              and take["meets_55_and_positive_net_in_this_sample"] and take["wins"] >= fixed["wins"]
+              and delta.sum() > 0. and all(item["delta_net_pct"] > 0. and item["take_profit"]["meets_55_and_positive_net_in_this_sample"]
+                                            for item in omissions.values()))
+    return {**report, "admitted_weekly_signals": len(admitted), "awaiting_four_hour_settlement": len(admitted) - len(complete),
+            "awaiting_matching_minute_window": missing_quotes, "awaiting_verified_funding": len(complete) - missing_quotes - len(compared),
+            "funding_overlap_exit_bars": ambiguous, "fixed_four_hour": fixed, "take_profit": take, "take_profit_upper": upper,
+            "net_delta_pct": float(delta.sum()), "omit_signal_month": omissions, "passes_forward_validation": bool(passed)}
 
 
 if __name__ == "__main__":

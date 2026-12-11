@@ -18,6 +18,7 @@ OUTPUT = realized.OUTPUT.with_stem("score_entry_binance_candle_funding_broader_c
 CASH = realized.cash
 BOOK = realized.BOOK
 ACTION = ["signal_at", "contract", "verdict"]
+RECEIPT_FIELDS = ["price_net_pct", "all_in_net_pct", "mark_open_estimates", "funding_pct", "payments_while_open"]
 LONG_FLOOR, SHORT_FLOOR = .40, .45
 LOOKBACK = pd.DateOffset(months=18)
 HOLDOUT = pd.Timestamp("2026-01-01")
@@ -40,7 +41,7 @@ def ledger_records(source, candidates):
         raise ValueError("The existing cashflow proof has an incomplete ledger")
     prices = pd.DataFrame(source["verified_rank_ledger"]).rename(columns={"net_pct": "all_in_net_pct"})
     prices = prices.assign(signal_at=pd.to_datetime(prices.signal_at), mark_open_estimates=0)
-    return action_index(prices)[["price_net_pct", "all_in_net_pct", "mark_open_estimates"]].reindex(candidates)
+    return action_index(prices)[RECEIPT_FIELDS].reindex(candidates)
 
 
 def load_outcomes(proposals, expanded, cache_path):
@@ -85,7 +86,8 @@ def load_outcomes(proposals, expanded, cache_path):
                             for year, available in checked.groupby(ledger.signal_at.dt.year)},
                 "observed_at_kst": saved["observed_at_kst"], "minute_coverage": saved["minute_coverage"],
                 "receipt_errors": pd.DataFrame(saved["new_receipts"]).get("error", pd.Series(dtype=object)).dropna().value_counts().to_dict()}
-    return ledger.assign(price_net_pct=ledger.net_pct, net_pct=full.all_in_net_pct.where(checked)), fingerprint, evidence
+    return ledger.assign(price_net_pct=ledger.net_pct, net_pct=full.all_in_net_pct.where(checked),
+                         funding_pct=full.funding_pct.where(checked), payments_while_open=full.payments_while_open.where(checked)), fingerprint, evidence
 
 
 def recent(rows, boundary):

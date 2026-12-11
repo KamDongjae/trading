@@ -69,6 +69,19 @@ def mark_open(contract, stamp):
     return value
 
 
+def position_payments(row, entry, events):
+    held = events.loc[(events.index > row.timestamp) & (events.index < row.complete_at)]
+    side = SIDE[row.verdict]
+    return -100. * side * (held.rate * held.mark) / (entry * (1. + side * SLIP))
+
+
+def exit_funding_bounds(amounts, exit_close_at):
+    exit_open_at = exit_close_at - BOUNDARY
+    paid = amounts.loc[amounts.index < exit_open_at].sum()
+    uncertain = amounts.loc[(amounts.index >= exit_open_at) & (amounts.index < exit_close_at)]
+    return float(paid + uncertain.clip(upper=0.).sum()), float(paid + uncertain.clip(lower=0.).sum()), not uncertain.empty
+
+
 def cashflows(row, entry, events, *, require_after=False, fill_missing_mark=None):
     # Public settlement times can differ slightly from individual account postings.
     if (events.empty or events.index.min() >= row.timestamp or (require_after and events.index.max() <= row.complete_at)):
