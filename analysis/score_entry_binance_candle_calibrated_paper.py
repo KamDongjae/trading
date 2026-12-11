@@ -15,6 +15,7 @@ import requests
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_breakeven_paper as breakeven
 import score_entry_binance_candle_btc_adaptive_paper as btc_adaptive
 import score_entry_binance_candle_btc_payoff_paper as btc_payoff
 import score_entry_binance_candle_calibrated_liquidity_paper as liquidity
@@ -117,7 +118,7 @@ def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None):
     return breadth.rotation.clean_hours(bars)
 
 
-def find_candidate(plan, signal, catalog, frames, *, paired=False):
+def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_details=None):
     state, coverage = market_regime(frames, signal - HOUR)
     if state not in study.CALIBRATION.STATES:
         return None, None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
@@ -163,8 +164,13 @@ def find_candidate(plan, signal, catalog, frames, *, paired=False):
         scores = study.fixed_calibration(study.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
     choice = scores.sort_values(["probability", "contract"], ascending=[False, True]).iloc[0]
     contender = study.rank_liquidity(study.near_score_pool(scores, choice)) if paired and choice.probability >= TARGET else None
+    offers = sides.best_offers(scores)
+    if candidate_details is not None:
+        short = scores.loc[scores.contract.eq(offers["SHORT"]["contract"])].iloc[0]
+        candidate_details["SHORT"] = short.copy()
+        candidate_details["SHORT"].loc[["verdict", "probability"]] = ["SHORT", offers["SHORT"]["probability"]]
     return choice, contender, {**info, "status": "scored", "scored_candidates": len(scores),
-                              "direction_candidates": sides.best_offers(scores), "unmapped_active_contracts": len(active - catalog.keys())}
+                              "direction_candidates": offers, "unmapped_active_contracts": len(active - catalog.keys())}
 
 
 def publish(db, plan, row, signal, now, exchange_clock, *, comparison=None, contender=None):
@@ -267,7 +273,7 @@ def summarize(paid, observed):
 
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
-            comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN):
+            comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -282,6 +288,9 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     btc_scan = {"status": "outside_publication_window"}
     adaptive_scan = {"status": "outside_publication_window"}
     side_scan = {"status": "outside_publication_window"}
+    break_even_scan = {"status": "outside_publication_window"}
+    break_even_result = {"status": "not_registered"}
+    break_even_evidence = None
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -296,10 +305,22 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         except ERRORS as error:
             btc_result = {"status": "unavailable", "detail": str(error)}
             btc_plan = None
+        try:
+            break_even_evidence = breakeven.registered(btc_plan, breakeven_path)
+            if break_even_evidence is not None:
+                db.executescript(breakeven.SCHEMA)
+        except ERRORS as error:
+            break_even_result = {"status": "unavailable", "detail": str(error)}
+            break_even_evidence = None
         if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
             try:
-                choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None)
+                candidates = {} if break_even_evidence is not None else None
+                choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None,
+                                                           candidate_details=candidates)
                 if choice is not None:
+                    def read_hours(contract, hour):
+                        return read_flow(contract, hour, hours=btc_payoff.HOURS, min_hours=btc_payoff.MIN_HOURS)
+
                     status["status"] = publish(db, plan, choice, signal, now, exchange_clock, comparison=comparison, contender=contender)
                     if status["status"] == "sealed_before_fill" and "direction_candidates" in status:
                         try:
@@ -308,9 +329,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                             side_scan = {"status": "unavailable", "detail": str(error)}
                     if btc_plan is not None and status["status"] == "sealed_before_fill":
                         try:
-                            btc_scan = btc_payoff.publish(db, btc_plan, choice, signal, now, exchange_clock,
-                                                          lambda contract, hour: read_flow(contract, hour, hours=btc_payoff.HOURS,
-                                                                                           min_hours=btc_payoff.MIN_HOURS))
+                            btc_scan = btc_payoff.publish(db, btc_plan, choice, signal, now, exchange_clock, read_hours)
                         except ERRORS as error:
                             btc_scan = {"status": "source_unavailable", "detail": str(error)}
                         if btc_scan["status"] == "sealed_before_fill":
@@ -318,6 +337,12 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                 adaptive_scan = btc_adaptive.publish(db, btc_plan, signal, now, exchange_clock)
                             except ERRORS as error:
                                 adaptive_scan = {"status": "unavailable", "detail": str(error)}
+                    if candidates is not None and side_scan["status"] == "sealed_before_fill":
+                        try:
+                            break_even_scan = breakeven.publish(db, btc_plan, break_even_evidence, candidates.get("SHORT"), signal,
+                                                               now, exchange_clock, read_hours)
+                        except ERRORS as error:
+                            break_even_scan = {"status": "unavailable", "detail": str(error)}
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
         observed = min(now(), exchange_clock())
@@ -350,11 +375,16 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 errors.extend(settle(db, trial, observed, now, cached_quote))
                 side_books[side] = funded_book(db, trial, observed, exchange_clock)
             side_result = sides.summarize(side_books, timing, observed, side_scan)
+            if break_even_evidence is not None:
+                try:
+                    break_even_result = breakeven.summarize(db, btc_plan, side_books["SHORT"], observed, break_even_scan)
+                except ERRORS as error:
+                    break_even_result = {"status": "unavailable", "detail": str(error), "scan": break_even_scan}
         except ERRORS as error:
             side_result = {"status": "unavailable", "detail": str(error), "scan": side_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
-                  "liquid_direction_comparison": side_result}
+                  "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result}
     write_json(output, result)
     return result
 

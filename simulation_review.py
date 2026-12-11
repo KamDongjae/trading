@@ -924,12 +924,19 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "arms": {side: {name: outcome(arm[name]) for name in ("all", "matched", "above_floor")} | {"score_order": arm["score_order"]}
                          for side, arm in item["arms"].items()}}
                 for state, item in directional["by_regime"].items()}
+        break_even = report.get("break_even_comparison", {})
+        break_even_comparison = {"status": break_even.get("status", "not_registered")}
+        if break_even_comparison["status"] == "observing":
+            break_even_comparison.update({key: break_even[key] for key in ("qualified_parent_clocks", "sealed_break_even_clocks")})
+            break_even_comparison["scan"] = break_even["scan"]
+            for name in ("original_55", "positive_expectancy"):
+                break_even_comparison[name] = outcome(break_even[name])
         return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
-                "liquid_direction_comparison": side_comparison}
+                "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

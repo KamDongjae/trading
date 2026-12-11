@@ -48,6 +48,8 @@ def publish(db, plan, evidence, candidate, signal, now, exchange_clock, read_hou
                         (sides.revision(model["baseline_revision"], "SHORT"), key[1])).fetchone()
     if parent is None or parent["market_regime"] != "down" or parent["probability"] < TARGET:
         return {"status": "no_qualifying_down_short"}
+    if not pd.Timestamp(model["registered_at_kst"]) < signal:
+        return {"status": "outside_publication_window"}
     saved = db.execute("SELECT break_even,expected_net FROM breakeven_short_paper_forecast WHERE revision=? AND signal_at=?", key).fetchone()
     if saved is not None:
         return {"status": "sealed_before_fill", **dict(saved)}
@@ -91,7 +93,11 @@ def summarize(db, plan, short_book, observed, scan):
             or not paired.break_even_sealed_at.ge(paired.sealed_at).all()):
         raise ValueError("Saved estimates and outcomes must reference the same pre-entry short forecast")
     expected = paired.probability.gt(paired.break_even)
+    picked = payoff.model.AUDIT.BOOK(paired.loc[expected])
+    selected = funding.paper_position_sample(picked, observed, True)
+    selected["passes_55_and_positive_net_with_funding"] &= sides.study.frontier.robust_at_cost(
+        picked.dropna(subset=["net_pct"]))
     return {"status": "observing", "scan": scan, "qualified_parent_clocks": len(baseline),
             "sealed_break_even_clocks": len(paired),
             "original_55": funding.paper_position_sample(payoff.model.AUDIT.BOOK(paired), observed, True),
-            "positive_expectancy": funding.paper_position_sample(payoff.model.AUDIT.BOOK(paired.loc[expected]), observed, True)}
+            "positive_expectancy": selected}
