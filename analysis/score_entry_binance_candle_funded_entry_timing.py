@@ -27,7 +27,7 @@ RULES = {FIXED: (BASE, None), "fixed_10m": (10, None), "fixed_15m": (15, None),
          "pullback_025_until_15m": (None, -.25), "pullback_050_until_15m": (None, -.50)}
 
 
-def quote_paths(book):
+def quote_paths(book, *, include_ranges=False):
     canonical = book.assign(timestamp=book.signal_at)
     quoted, frames, keys, proof = minute.load_quote_windows(canonical, ranges=True)
     if not quoted.index.equals(book.index) or quoted.contract.ne(book.contract).any():
@@ -38,9 +38,13 @@ def quote_paths(book):
         if not days or any(day not in frames for day in days):
             continue
         bars = pd.concat([frames[day] for day in days]).reindex(pd.date_range(row.signal_at, periods=HOLD + LAST, freq="min"))
-        prices = bars[["open", "close", "volume"]].to_numpy(dtype=float)
+        fields = ["open", "close", "volume", "high", "low"] if include_ranges else ["open", "close", "volume"]
+        prices = bars[fields].to_numpy(dtype=float)
         if not (np.isfinite(prices).all() and (prices[:, :2] > 0.).all() and (prices[:, 2] >= 0.).all()):
             continue
+        if include_ranges and not ((prices[:, 3] >= prices[:, :2].max(axis=1)).all()
+                                   and (prices[:, 4] > 0.).all() and (prices[:, 4] <= prices[:, :2].min(axis=1)).all()):
+            raise ValueError("The archived entry window contains invalid intraminute highs or lows")
         paths[index] = prices
     return paths, proof
 
