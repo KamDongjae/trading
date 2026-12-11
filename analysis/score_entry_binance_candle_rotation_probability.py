@@ -182,8 +182,9 @@ def adaptive(rows):
     return (allocate(pd.concat(picks)) if picks else rows.iloc[:0]), receipts
 
 
-def evaluate(scored):
+def evaluate(scored, *, reference_mode=MODES[0]):
     reports, selections = {}, {}
+    comparison_key = "same_clock_vs_uncalibrated" if reference_mode == MODES[0] else "same_clock_vs_reference"
     for name, tape in scored.items():
         candidates = actions(tape)
         forced, years = {}, {}
@@ -202,18 +203,20 @@ def evaluate(scored):
         adaptive_book, receipts = adaptive(candidates)
         selections[name] = forced
         reports[name] = {"annual": years, "adaptive_holdout": costs.robust(adaptive_book), "threshold_fits": receipts}
-    for name in MODES[1:]:
+    for name in scored:
+        if name == reference_mode:
+            continue
         for year, alternative in selections[name].items():
-            reference = selections[MODES[0]][year]
+            reference = selections[reference_mode][year]
             if not reference.index.equals(alternative.index):
                 raise ValueError("The forced ranking comparison changed the set of booked clocks")
             mask = reference.net_pct.notna() & alternative.net_pct.notna()
             diff = alternative.loc[mask, "net_pct"] - reference.loc[mask, "net_pct"]
             proof = reports[name]["annual"][year]
-            proof["same_clock_vs_uncalibrated"] = {"matched": int(mask.sum()), "delta_net_pct": float(diff.sum()),
-                                                   "changed_direction": int((reference.verdict.ne(alternative.verdict) & mask).sum()),
-                                                   "omit_each_month_delta_pct": {month.isoformat(): float(diff.loc[reference.loc[diff.index, "block_start"].ne(month)].sum())
-                                                                                 for month in sorted(reference.loc[mask, "block_start"].unique())}}
+            proof[comparison_key] = {"matched": int(mask.sum()), "delta_net_pct": float(diff.sum()),
+                                     "changed_direction": int((reference.verdict.ne(alternative.verdict) & mask).sum()),
+                                     "omit_each_month_delta_pct": {month.isoformat(): float(diff.loc[reference.loc[diff.index, "block_start"].ne(month)].sum())
+                                                                   for month in sorted(reference.loc[mask, "block_start"].unique())}}
     return reports
 
 
