@@ -8,6 +8,7 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_btc_direction_paper as direction
 import score_entry_binance_candle_funded_btc_payoff as model
 import score_entry_binance_candle_funding_paper_costs as funding
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now, score_win_order
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS btc_payoff_paper_forecast (
     FOREIGN KEY (baseline_revision, signal_at) REFERENCES calibrated_paper_signal(revision, signal_at),
     CHECK (sealed_at >= signal_at)
 );
-"""
+""" + direction.SCHEMA
 
 
 def load(base, path=PLAN):
@@ -98,9 +99,11 @@ def predict(plan, parent, signal, read_hours):
     p = float(forecast.probability)
     gain = float(forecast.expected_gain * plan["multipliers"][f"{context}/gain"])
     loss = float(forecast.expected_loss * plan["multipliers"][f"{context}/loss"])
-    if not (np.isfinite([p, gain, loss]).all() and 0. <= p <= 1. and min(gain, loss) >= 0.):
+    heads = {field: float(forecast[field]) for field in direction.HEADS}
+    if not (np.isfinite([p, gain, loss, *heads.values()]).all() and 0. <= p <= 1. and min(gain, loss, *heads.values()) >= 0.
+            and sum(heads.values()) <= 1. + 1e-12 and abs(heads[f"btc_{forecast.verdict.lower()}_probability"] - p) <= 1e-12):
         raise ValueError("The registered comparison produced invalid scores")
-    return p, gain, loss, p * gain - (1. - p) * loss
+    return {"btc_probability": p, "expected_gain": gain, "expected_loss": loss, "expected_net": p * gain - (1. - p) * loss, **heads}
 
 
 def publish(db, plan, choice, signal, now, exchange_clock, read_hours):
@@ -113,32 +116,39 @@ def publish(db, plan, choice, signal, now, exchange_clock, read_hours):
             or not np.allclose([choice.probability, choice.p_calibrated_long, choice.p_calibrated_short],
                                [base["probability"], base["p_long"], base["p_short"]], rtol=0., atol=1e-12)):
         return {"status": "no_matching_parent_signal"}
-    previous = db.execute("SELECT btc_probability, expected_net FROM btc_payoff_paper_forecast WHERE revision=? AND signal_at=?",
-                          key).fetchone()
+    saved_query = """SELECT f.btc_probability,f.expected_net,d.btc_long_probability,d.btc_short_probability
+                       FROM btc_payoff_paper_forecast f LEFT JOIN btc_payoff_paper_direction_score d
+                         ON f.revision=d.revision AND f.signal_at=d.signal_at WHERE f.revision=? AND f.signal_at=?"""
+    previous = db.execute(saved_query, key).fetchone()
     if previous is not None:
         return {"status": "sealed_before_fill", **dict(previous)}
     fill = pd.Timestamp(base["fill_at"])
     if not signal <= now() < fill:
         return {"status": "outside_publication_window"}
-    p, gain, loss, expected = predict(plan, choice, signal, read_hours)
+    forecast = predict(plan, choice, signal, read_hours)
     sealed = max(now(), exchange_clock(), pd.Timestamp(base["sealed_at"]))
     if sealed >= fill:
         return {"status": "missed_paper_fill"}
     with db:
-        db.execute("""INSERT OR IGNORE INTO btc_payoff_paper_forecast
+        inserted = db.execute("""INSERT OR IGNORE INTO btc_payoff_paper_forecast
                      (revision, signal_at, baseline_revision, sealed_at, contract, verdict,
                       btc_probability, expected_gain, expected_loss, expected_net)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                   (*key, metadata["baseline_revision"], sealed.isoformat(), base["contract"], base["verdict"], p, gain, loss, expected))
-        saved = db.execute("SELECT btc_probability, expected_net FROM btc_payoff_paper_forecast WHERE revision=? AND signal_at=?",
-                           key).fetchone()
+                   (*key, metadata["baseline_revision"], sealed.isoformat(), base["contract"], base["verdict"],
+                    *(forecast[field] for field in ("btc_probability", "expected_gain", "expected_loss", "expected_net"))))
+        if inserted.rowcount:
+            db.execute("INSERT INTO btc_payoff_paper_direction_score VALUES (?, ?, ?, ?)",
+                       (*key, *(forecast[field] for field in direction.HEADS)))
+        saved = db.execute(saved_query, key).fetchone()
     return {"status": "sealed_before_fill", **dict(saved)}
 
 
 def paired_book(db, plan, baseline):
     metadata = plan["metadata"]
-    forecasts = pd.read_sql_query("""SELECT signal_at, sealed_at AS btc_sealed_at, contract, verdict, btc_probability, expected_net
-                                    FROM btc_payoff_paper_forecast WHERE revision=? AND baseline_revision=?""",
+    forecasts = pd.read_sql_query("""SELECT f.signal_at, f.sealed_at AS btc_sealed_at, f.contract, f.verdict, f.btc_probability, f.expected_net,
+                                             d.btc_long_probability,d.btc_short_probability
+                                    FROM btc_payoff_paper_forecast f LEFT JOIN btc_payoff_paper_direction_score d
+                                      ON f.revision=d.revision AND f.signal_at=d.signal_at WHERE f.revision=? AND f.baseline_revision=?""",
                                   db, params=(metadata["revision"], metadata["baseline_revision"]))
     for field in ("signal_at", "btc_sealed_at"):
         forecasts[field] = pd.to_datetime(forecasts[field], format="ISO8601")
@@ -158,8 +168,13 @@ def summarize(plan, prospective, paired, observed):
     arms = {name: model.AUDIT.BOOK(rows) for name, rows in books.items()}
     ordered = model.AUDIT.BOOK(paired).dropna(subset=["net_pct"])
     context = ("block_start", "market_regime", "verdict")
+    try:
+        audit = {"status": "observing", **direction.evaluate(paired)}
+    except (ValueError, TypeError, KeyError) as error:
+        audit = {"status": "unavailable", "detail": str(error)}
     return {**metadata, "status": "registered", "original_published": len(prospective), "paired_before_fill": len(paired),
             "paired_funded_count": int(paired.net_pct.notna().sum()),
+            "direction_audit": audit,
             "score_order": {field: score_win_order(ordered, field, context) for field in ("probability", "btc_probability", "expected_net")},
             "by_regime": {state: {name: funding.paper_position_sample(book.loc[book.market_regime.eq(state)], observed, True)
                                   for name, book in arms.items()} for state in model.JOINT.CALIBRATION.STATES}}

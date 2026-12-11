@@ -68,6 +68,9 @@ def predict(offers, probability_fit, size_fits):
     source = source.loc[source.direction.eq(source.verdict)].sort_values("timestamp")
     source = source.set_index("timestamp", drop=False).rename_axis("clock_key")
     scores = pd.Series(same_side_probability.to_numpy(), index=offers.timestamp).reindex(source.index)
+    heads = probabilistic.set_index("timestamp")[["p_calibrated_long", "p_calibrated_short"]].rename(
+        columns={"p_calibrated_long": "btc_long_probability", "p_calibrated_short": "btc_short_probability"})
+    source = source.join(heads, validate="one_to_one")
     arms = {}
     for arm, (with_tails, with_btc) in ARMS.items():
         models = size_fits[arm]

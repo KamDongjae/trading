@@ -846,6 +846,17 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                                                             "paired_funded_count", "score_order")})
             btc_comparison["by_regime"] = {state: {policy: outcome(sample) for policy, sample in policies.items()}
                                            for state, policies in btc["by_regime"].items()}
+            direction = btc.get("direction_audit", {})
+            btc_comparison["direction_audit"] = {"status": direction.get("status", "not_available")}
+            if direction.get("status") == "observing":
+                comparison = btc_comparison["direction_audit"]
+                comparison.update({key: direction[key] for key in (
+                    "published_both_heads", "legacy_single_head_clocks", "disjoint_clocks")})
+                comparison["by_regime"] = {state: {key: item[key] for key in (
+                    "exact_funded_clocks", "btc_direction_changes", "direction_changes_at_55", "original_net",
+                    "btc_direction_net", "btc_direction_net_at_55", "original_forecast", "btc_forecast",
+                    "original_score_order", "btc_score_order")}
+                    for state, item in direction["by_regime"].items()}
             adaptive = btc.get("adaptive", {})
             btc_comparison["adaptive"] = {"status": adaptive.get("status", "not_registered")}
             if adaptive.get("status") == "observing":
