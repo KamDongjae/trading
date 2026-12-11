@@ -44,11 +44,15 @@ def clocks(tallies, funded, observed):
     return ranked, available
 
 
-def top_scores(calendar, plan):
+def score_universe(calendar, plan):
     inputs = PRIOR.FRESH.score_features(calendar.iloc[:0].assign(contract=""), calendar[CLOCK], include_turnover=True)
     rows = inputs.assign(origin=STUDY.ORIGIN.LIQUID, long_net=np.nan, short_net=np.nan)
     with threadpool_limits(limits=1):
-        scored = STUDY.fixed_calibration(STUDY.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
+        return STUDY.fixed_calibration(STUDY.PAYOFF.predict_bands(plan["payoff"], rows), plan["calibration"])
+
+
+def top_scores(calendar, plan):
+    scored = score_universe(calendar, plan)
     origins = calendar.set_index("signal_at").cohort
     control = scored.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True]).drop_duplicates("signal_at")
     choices = {side: [] for side in sides.SIDES}

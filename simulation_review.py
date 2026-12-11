@@ -1130,6 +1130,31 @@ def funded_entry_score_snapshot(root, paper, study):
         return {"status": "not_available"}
 
 
+def expanded_pair_selection_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_pair_selection.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"]}
+        if report["status"] == "settled":
+            def summary(item):
+                choice, original = (item[field]["verified"] for field in ("selected", "same_count_original"))
+                return {**{key: choice[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                        "original_mean_net_pct_on_same_clocks": original["mean_net_pct"], "delta_net_pct": item["delta_net_pct"],
+                        "changed_contract": item["changed_contract"], "changed_direction": item["changed_direction"],
+                        "win_score_order_pct": item["score_order"]["score_order_pct"], "passed": item["passed"]}
+
+            snapshot.update({"passes_both_samples": report["passes_both_samples"], "reused_receipts": report["reused_receipts"],
+                             "new_verified_receipts": report["funding_coverage"]["exact_funding"],
+                             "by_scope": {scope: {name: summary(item) for name, item in result["fixed_floor"].items()}
+                                          for scope, result in report["heldouts"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1247,6 +1272,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
                 "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
+                "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
