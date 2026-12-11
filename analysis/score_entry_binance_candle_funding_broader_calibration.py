@@ -173,9 +173,9 @@ def rule_history(prior):
     return max(qualified, key=lambda item: (item["worst_omission_delta_pct"], item["trades"], -item["cut"]), default=None)
 
 
-def walk(scored):
+def walk(scored, *, holdout=HOLDOUT):
     additions, receipts = [], []
-    for month, future in scored.loc[scored.signal_at.ge(HOLDOUT)].groupby("block_start", sort=True):
+    for month, future in scored.loc[scored.signal_at.ge(holdout)].groupby("block_start", sort=True):
         prior = recent(scored, month).dropna(subset=["calibrated"])
         forecasts = {}
         for side, batch in future.groupby("verdict"):
