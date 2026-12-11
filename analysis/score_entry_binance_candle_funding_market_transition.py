@@ -206,9 +206,49 @@ def main(args):
     panel = payoff.add_features(ledger, args.expanded_cache, known)
     weekly, weekly_refs = weekly_source(panel, refs)
     offers = panel.loc[panel.probability.ge(TARGET) & ~panel.signal_at.isin(weekly.signal_at)]
-    eligible = offers.loc[payoff.expected_payoff(offers.probability, offers.prior_gain, offers.prior_loss, 0.).gt(0.)]
     years = sorted({int(ledger.signal_at.dt.year.min()), int(ledger.signal_at.dt.year.max())})
-    scored = contract_context(phases(eligible, {ticker: hourly_archive(ticker, years) for ticker in MARKETS}), years)
+    featured = contract_context(phases(offers, {ticker: hourly_archive(ticker, years) for ticker in MARKETS}), years)
+    scored = featured.loc[payoff.expected_payoff(featured.probability, featured.prior_gain, featured.prior_loss, 0.).gt(0.)]
     alternative, calendar = adaptive(weekly, scored)
     all_rules = (*MARKET_RULES, *CONTRACT_RULES)
-    contract_alternative, contract_ca
+    contract_alternative, contract_calendar = adaptive(weekly, scored, all_rules)
+    comparisons = {}
+    for year, group in scored.groupby(scored.signal_at.dt.year):
+        base = weekly.loc[weekly.signal_at.dt.year.eq(year)]
+        _, baseline_added, _ = net_additions(base, group)
+        comparisons[str(year)] = {"weekly_only": AUDIT.quality(AUDIT.execute(base, payoff.BASE)),
+                                  "candidate_slots": len(group), "market_phase_verified": int(group.market_phase.ne("unverified").sum()),
+                                  "contract_phase_verified": int(group.contract_phase_verified.sum()),
+                                  "positive_payoff_phase_counts": baseline_added.market_phase.value_counts().to_dict(),
+                                  "fixed_policies": {name: assessment(base, apply_rule(group, name)) for name in all_rules},
+                                  "same_count_diagnostic": {name: same_count(baseline_added, name) for name in all_rules if name != "positive_payoff"},
+                                  "score_order_within_regime_and_phase": score_win_order(
+                                      baseline_added, "probability", ("block_start", "market_regime", "verdict", "market_phase"))}
+        without_payoff = featured.loc[featured.signal_at.dt.year.eq(year)]
+        comparisons[str(year)]["raw_55_without_payoff_filter"] = {
+            "unfiltered": assessment(base, without_payoff),
+            "block_contract_reversal": assessment(base, apply_rule(without_payoff, "block_contract_reversal"))}
+        if year == AUDIT.HOLDOUT.year:
+            comparisons[str(year)]["learned_monthly"] = assessment(base, alternative)
+            comparisons[str(year)]["learned_monthly_with_contract_context"] = assessment(base, contract_alternative)
+    market_fields = [field for field in featured if field.endswith("_position_pct")]
+    feature_hash = sha256(featured[market_fields].to_json(orient="split", double_precision=15, date_format="iso").encode()).hexdigest()
+    write_json(OUTPUT, {"references": {**refs, **weekly_refs, "closed_hour_features_sha256": feature_hash},
+                        "funding_coverage": funding, "market_contracts": [f"{ticker}USDT" for ticker in MARKETS],
+                        "recent_hours": 4, "preceding_hours_excluding_recent": 24, "win_floor": TARGET,
+                        "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP, "entry_delay_minutes": 5, "hold_minutes": 240,
+                        "monthly_choices": calendar, "monthly_choices_with_contract_context": contract_calendar, "years": comparisons,
+                        "protocol": ("Evaluate supplementary positive-payoff entries after giving the verified weekly strategy "
+                                     "priority at its own clocks. Classify the direction of the last four closed hours in both BTC "
+                                     "and ETH and compare it to the preceding, disjoint 24 hours. Compute every feature before "
+                                     "the signal. Also test a contract moving against the position both absolutely and relative "
+                                     "to the mean of BTC and ETH, with and without a prior trend reversal. The equal-count "
+                                     "comparison ranks already booked additions within the same month, regime and side. "
+                                     "Monthly market-regime and side choices use only earlier settled and verified "
+                                     "additions. Adoption requires incremental profit, 55% wins, no displaced weekly positions, "
+                                     "and 55% plus positive incremental net after dropping each month. All arms retain the 4h hold.")})
+    print("2026", {name: values["added_only"] for name, values in comparisons["2026"]["fixed_policies"].items()}, flush=True)
+
+
+if __name__ == "__main__":
+    main(AUDIT.arguments(__doc__, include_audit_only=False))
