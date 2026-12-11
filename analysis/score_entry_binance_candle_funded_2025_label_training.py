@@ -44,17 +44,23 @@ def additional_features(settings, sources, timing, early, pool):
     return extra.assign(funded_label=labels, scope=EXTRA), receipt
 
 
+def sample_weights(rows):
+    weights = weighted_windows(rows)
+    corrected = weights.copy()
+    added = rows.scope.eq(EXTRA)
+    if added.any():
+        corrected.loc[added] *= np.where(rows.loc[added, "selection_basis"].eq("low_score_check"), 4., 1.)
+        corrected.loc[added] *= weights.loc[added].sum() / corrected.loc[added].sum()
+    return weights, corrected
+
+
 def project(base, extra, future, cutoff, *, locked_model=None):
     if future.signal_at.lt(cutoff).any():
         raise ValueError("Score only signals at or after the training cutoff")
     mixed = pd.concat([base, extra], ignore_index=True)
     proofs = {"registered_training": SCORE.fit_receipt(base, cutoff), "with_2025_labels": SCORE.fit_receipt(mixed, cutoff)}
-    weights = weighted_windows(mixed)
-    corrected = weights.copy()
+    weights, corrected = sample_weights(mixed)
     added = mixed.scope.eq(EXTRA)
-    if added.any():
-        corrected.loc[added] *= np.where(mixed.loc[added, "selection_basis"].eq("low_score_check"), 4., 1.)
-        corrected.loc[added] *= weights.loc[added].sum() / corrected.loc[added].sum()
     proofs["with_sample_weighted_2025_labels"] = {**proofs["with_2025_labels"],
                                                  "low_score_inclusion_probability": .25,
                                                  "total_extra_window_weight": float(weights.loc[added].sum())}

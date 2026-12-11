@@ -1136,6 +1136,31 @@ def funded_entry_score_snapshot(root, paper, study):
         return {"status": "not_available"}
 
 
+def funded_loss_veto_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_paid_loss_veto.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def summarize(samples):
+            return {score: {"at_55": {key: item["at_55"][key] for key in ("n", "win_pct", "mean_net_pct")},
+                            "vetoes": {name: {**funded_score_outcome(result), "severe_losses_avoided": result["severe_losses_avoided"],
+                                              "large_losses_20_pct": result["large_losses_20_pct"]}
+                                       for name, result in item["vetoes"].items()}}
+                    for score, item in samples.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit_before_2026": report["fit"]["before_2026"],
+                "loss_thresholds_pct": report["loss_thresholds_pct"], "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                "by_scope": {scope: {"offered": group["offered"], "all": summarize(group["all"]),
+                                     "by_regime": {state: summarize(samples) for state, samples in group["by_regime"].items()}}
+                             for scope, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_score_blend_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_expanded_score_blend.json"
     try:
@@ -1458,6 +1483,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
                 "proposal_label_training": funded_entry_score_snapshot(root, report, "proposal_label_training"),
                 "2025_label_training": funded_entry_score_snapshot(root, report, "2025_label_training"),
+                "paid_loss_veto": funded_loss_veto_snapshot(root, report),
                 "exact_payoff_bands": funded_entry_score_snapshot(root, report, "exact_payoff_bands"),
                 "exact_residual_score": funded_entry_score_snapshot(root, report, "exact_residual_score"),
                 "expanded_score_blend": expanded_score_blend_snapshot(root, report),
