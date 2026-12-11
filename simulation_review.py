@@ -1101,6 +1101,32 @@ def expanded_entry_exits_snapshot(root, paper, *, monthly=False):
         return {"status": "not_available"}
 
 
+def factorized_score_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_factorized_score.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+
+        def outcome(item):
+            paid = item["selected"]["verified"]
+            return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    "win_score_order_pct": item["score_order"]["score_order_pct"],
+                    "delta_net_pct_vs_same_count": item["delta_net_pct"],
+                    "worst_month_omission_delta_pct": min((row["net_delta_pct"] for row in item["omit_each_month"].values()), default=None),
+                    "passes_score_win_and_profit": item["passes_score_win_and_profit"]}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(),
+                "fit": report["fit"], "earlier_rules_by_regime": {state: rule["earlier_model_and_cut"]
+                                                                 for state, rule in report["prior_rules"].items()},
+                "passes_both_samples": report["passes_both_samples"], "by_scope": {
+                    scope: {name: outcome(item) for name, item in result["fixed"].items()}
+                    for scope, result in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1216,6 +1242,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_label_training": expanded_label_training_snapshot(root, report),
                 "expanded_entry_exits": expanded_entry_exits_snapshot(root, report),
                 "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
+                "factorized_score": factorized_score_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
