@@ -1269,6 +1269,26 @@ def adaptive_threshold_replay_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def earlier_unrecorded_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_2025_unrecorded_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit_cutoff_kst": report["fit_cutoff_kst"],
+                    "calendar_availability": report["calendar_availability"], "scored_clocks": report["scored_clocks"],
+                    "selected_positions": len(report["plan"]["selected"])}
+        if "results" in report:
+            snapshot.update({"verified_positions": report["verified_positions"], "passes_both_halves": report["passes_both_halves"],
+                             "passes_both_halves_by_regime": report.get("passes_both_halves_by_regime", {}),
+                             "by_period": {period: {model: funded_score_outcome(item) for model, item in result["fixed_floor"].items()}
+                                           for period, result in report["results"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def expanded_exit_paper_snapshot(observer):
     snapshot = {"status": observer.get("status", "not_registered")}
     if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
@@ -1411,6 +1431,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "disagreement_calibration": disagreement_calibration_snapshot(root, report),
                 "adaptive_threshold_replay": adaptive_threshold_replay_snapshot(root, report),
+                "unrecorded_2025_replay": earlier_unrecorded_replay_snapshot(root, report),
                 "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
