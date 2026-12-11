@@ -25,11 +25,11 @@ WIDE = "independent_liquid_universe"
 FIELDS = ["signal_at", "timestamp", "complete_at", "block_start", "market_regime", "ticker", "contract", "verdict"]
 
 
-def eligibility(args, book, refs, observed):
+def prior_windows(args, book, refs, observed, *, since=payoff.direction.BOUNDARY):
     snapshot = joblib.load(args.rotation_panel)
     if any(snapshot["references"][key] != refs[key] for key in ("funding_sha256", "spacing_sha256")):
         raise ValueError("The prior rotation intervals need to come from the original market archive")
-    used, exclusions = past_ranges.previously_used(pd.concat(snapshot["books"].values()), observed)
+    used, exclusions = past_ranges.previously_used(pd.concat(snapshot["books"].values()), observed, since=since)
     earlier_ranges = json.loads(past_ranges.OUT.read_bytes())
     extra = [record["signal_at"] for calendar in earlier_ranges["calendars"].values()
              for record in calendar["matched_orders"].get("original", [])]
@@ -38,15 +38,26 @@ def eligibility(args, book, refs, observed):
     archive, identity, _ = AUDIT.load_outcomes(args.proposal_cache, args.expanded_cache, args.funding_cache)
     if identity != refs:
         raise ValueError("The exclusion ledger needs the original settled transaction archive")
-    paid = archive.loc[archive.signal_at.ge(payoff.direction.BOUNDARY) & archive.net_pct.notna()]
+    paid = archive.loc[archive.signal_at.ge(since) & archive.net_pct.notna()]
     blocked = past_ranges.merge_windows(pd.concat([book, used, paid, range_windows], ignore_index=True))
+    return blocked, {**exclusions, "earlier_payoff_positions": len(book), "earlier_exact_archive_actions": len(paid),
+                     "earlier_range_pair_clocks": len(extra)}
+
+
+def archived_calendar(args, refs, year):
     keys = {key: refs[key] for key in ("funding_sha256", "spacing_sha256")}
     overlap = AUDIT.realized.overlap
-    stored = overlap.cached_proposals(args.expanded_cache, 2026, keys)
+    stored = overlap.cached_proposals(args.expanded_cache, year, keys)
     if stored is None:
-        raise ValueError("Missing the verified original 2026 two-proposal calendar")
+        raise ValueError(f"Missing the verified original {year} two-proposal calendar")
     proposals = stored["proposals"]
     original = overlap.plan.blend.direction.action(proposals)
+    return proposals, original
+
+
+def eligibility(args, book, refs, observed):
+    blocked, exclusions = prior_windows(args, book, refs, observed)
+    proposals, original = archived_calendar(args, refs, 2026)
     unused = DENSE.windows.separate_from(original, blocked)
     legacy = unused.loc[(unused.complete_at + AUDIT.SETTLEMENT_LAG).lt(observed), [*FIELDS, "probability"]].copy()
     legacy = legacy.reset_index(drop=True).assign(cohort=LEGACY)
@@ -63,14 +74,15 @@ def eligibility(args, book, refs, observed):
                                            salt="payoff-frozen-usdm-45-v1")
     wide = available.loc[available.signal_at.isin(clocks)].copy()
     wide["block_start"] = wide.signal_at.dt.to_period("M").dt.start_time
-    proof = {**exclusions, "earlier_payoff_positions": len(book), "earlier_exact_2026_actions": len(paid),
-             "earlier_range_pair_clocks": len(extra), "archived_clocks_reserved_for_other_calendar": proposals.signal_at.nunique(),
+    exact_2026_actions = exclusions.pop("earlier_exact_archive_actions")
+    proof = {**exclusions, "earlier_exact_2026_actions": exact_2026_actions,
+             "archived_clocks_reserved_for_other_calendar": proposals.signal_at.nunique(),
              "legacy_clocks": len(legacy), "wide_available_clocks_by_regime": counts,
              "wide_sampled_clocks_by_regime": wide.market_regime.value_counts().to_dict()}
     return legacy, wide, proof
 
 
-def score_features(legacy, wide):
+def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY):
     path = ROTATION.ARCHIVE.ROOT / "history_binance"
     catalog = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtypes = path / "_subtypes.json"
@@ -86,7 +98,7 @@ def score_features(legacy, wide):
         filename = path / f"binance_{ticker}_1h.csv"
         if not filename.is_file():
             return []
-        bars = DENSE.market.bars(filename).loc[payoff.direction.BOUNDARY - pd.Timedelta(days=3):]
+        bars = DENSE.market.bars(filename).loc[since - pd.Timedelta(days=3):]
         inputs = DENSE.asset_features(bars).shift(freq=DENSE.HOUR)
 
         def join(rows):
@@ -107,6 +119,8 @@ def score_features(legacy, wide):
             books.extend(rows for rows in frames if len(rows))
             if i % 100 == 0:
                 print("Unused-calendar feature histories checked", i, "of", len(members), flush=True)
+    if not books:
+        return pd.concat([legacy, wide.assign(cohort=WIDE)], ignore_index=True).iloc[:0]
     return DENSE.market_inputs(pd.concat(books, ignore_index=True), btc).dropna(subset=DENSE.FEATURES)
 
 

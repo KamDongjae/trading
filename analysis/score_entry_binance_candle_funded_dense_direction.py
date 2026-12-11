@@ -52,16 +52,15 @@ def market_inputs(rows, btc):
     return joined.assign(relative4=joined.r4 - joined.btc_r4, relative24=joined.r24 - joined.btc_r24)
 
 
-def closed_features(book):
-    source = market.ROTATION.ARCHIVE.ROOT / "history_binance"
+def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=None):
+    source = history if history is not None else market.ROTATION.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((source / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtype_path = source / "_subtypes.json"
     subs = json.loads(subtype_path.read_text(encoding="utf-8-sig")) if subtype_path.is_file() else {}
     members = {name: info["coin"] for name, info in symbols.items() if name.endswith("USDT")
                and (subs.get(info["coin"]) or ["COIN"])[-1] == "COIN"}
-    latest = FOLDS[-1]
     # Keep a warm-up period and match the prior hour's closed candle to each funded signal.
-    past_from = FIRST - pd.Timedelta(days=12)
+    past_from = label_from - pd.Timedelta(days=12)
     btc = asset_features(market.bars(source / "binance_BTC_1h.csv"))[["r4", "r24"]]
     btc = btc.rename(columns={"r4": "btc_r4", "r24": "btc_r24"}).shift(freq=HOUR)
     scopes = dict(tuple(book.groupby("contract")))
@@ -81,7 +80,7 @@ def closed_features(book):
         labels = []
         # This is a regular four-hour grid. No two training positions reuse their hour ranges.
         start = measurements.index
-        sampled = (start >= FIRST) & (start + HOLD < latest) & (start.hour % 4 == 0)
+        sampled = (start >= label_from) & (start + HOLD < label_before) & (start.hour % 4 == 0)
         valid = bars.close.rolling(4).count().shift(-4).eq(4).set_axis(start)
         paid = measurements.loc[sampled & valid & measurements.typical.ge(market.MIN_QUOTE)].dropna(subset=SOURCE_COLUMNS)
         if not paid.empty:

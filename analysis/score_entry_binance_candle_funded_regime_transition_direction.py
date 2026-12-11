@@ -28,12 +28,12 @@ MODES = {"earlier_scores": (), "current_breadth": LEVEL_FIELDS, "with_regime_age
          "with_projected_transition": (*LEVEL_FIELDS, *PHASE_FIELDS, *FORECAST_FIELDS)}
 
 
-def market_history(observed):
-    root = breadth.rotation.ARCHIVE.ROOT / "history_binance"
+def market_history(observed, *, start=START, history=None):
+    root = history if history is not None else breadth.rotation.ARCHIVE.ROOT / "history_binance"
     parts = []
     for ticker in breadth.UNIVERSE:
         rows = breadth.hourly(ticker, root)
-        rows = rows.loc[(rows.index >= START - HOUR) & (rows.index + HOUR <= observed)]
+        rows = rows.loc[(rows.index >= start - HOUR) & (rows.index + HOUR <= observed)]
         parts.append(rows.assign(price_matches=rows.close.notna() & rows.atr_pct.notna()).rename_axis("ts").reset_index())
     tape = pd.concat(parts, ignore_index=True)
     market = breadth.rotation.ARCHIVE.market_states(tape)

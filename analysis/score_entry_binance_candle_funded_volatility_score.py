@@ -158,7 +158,7 @@ def validation(book, scored):
     return checks, decisions
 
 
-def run(args):
+def evaluation_book(args):
     original, refs, archive_id, _ = payoff.independent_book(args)
     source = transfer.OUT.read_bytes()
     prior = json.loads(source)
@@ -171,6 +171,18 @@ def run(args):
     book = pd.concat([original, extra[original.columns]], ignore_index=True).sort_values("timestamp", ignore_index=True)
     if book.timestamp.shift(-1).lt(book.complete_at).any():
         raise ValueError("Every evaluation position needs a separate four-hour holding window")
+    return book, refs, archive_id, sha256(source).hexdigest()
+
+
+def fold_inputs(hourly, boundary):
+    cutoff = boundary - pd.DateOffset(months=3)
+    training = hourly.loc[hourly.signal_at.ge(boundary - pd.DateOffset(years=1)) & hourly.complete_at.lt(cutoff)]
+    calibration = hourly.loc[hourly.signal_at.ge(cutoff) & hourly.complete_at.lt(boundary)]
+    return training, calibration
+
+
+def run(args):
+    book, refs, archive_id, transfer_digest = evaluation_book(args)
     market = payoff.funded.market_history(kst_now())
     hourly, exact = DENSE.closed_features(book)
     training, exact = add_context(hourly, market), add_context(exact, market)
@@ -180,9 +192,7 @@ def run(args):
     receipts = []
     with threadpool_limits(limits=2):
         for boundary, end in zip(DENSE.FOLDS, (*DENSE.FOLDS[1:], pd.Timestamp("2027-01-01")), strict=True):
-            cutoff = boundary - pd.DateOffset(months=3)
-            older = training.loc[training.signal_at.ge(boundary - pd.DateOffset(years=1)) & training.complete_at.lt(cutoff)]
-            calibration = training.loc[training.signal_at.ge(cutoff) & training.complete_at.lt(boundary)]
+            older, calibration = fold_inputs(training, boundary)
             test = exact.loc[exact.signal_at.ge(boundary) & exact.signal_at.lt(end)]
             rates, regime_count = fit_and_score(older, calibration, test)
             for model, rows in rates.items():
@@ -200,7 +210,7 @@ def run(args):
                   "return_scale", "p_long", "p_short", "net_pct"]
         predictions[name] = rated[fields].assign(signal_at=rated.signal_at.map(pd.Timestamp.isoformat))
         predictions[name] = predictions[name].astype(object).where(predictions[name].notna(), None).to_dict("records")
-    write_json(OUT, {"references": refs, "admission_report_sha256": archive_id, "transfer_receipt_sha256": sha256(source).hexdigest(),
+    write_json(OUT, {"references": refs, "admission_report_sha256": archive_id, "transfer_receipt_sha256": transfer_digest,
                      "observed_at_kst": kst_now().isoformat(), "fee_per_side": AUDIT.FEE, "slippage_per_side": AUDIT.SLIP,
                      "entry_delay_minutes": 5, "hold_minutes": 240, "realized_win_floor": TARGET,
                      "regime_calibration_prior_clocks": CADENCE_SHRINKAGE, "folds": receipts, "adaptive_decisions": traces,

@@ -31,7 +31,7 @@ def merge_windows(windows):
     return windows.groupby(disjoint).agg(timestamp=("timestamp", "min"), complete_at=("complete_at", "max"))
 
 
-def previously_used(rotation, observed):
+def previously_used(rotation, observed, *, since=pair.BOUNDARY):
     def from_signals(values):
         signal = pd.DatetimeIndex(pd.to_datetime(values, format="ISO8601"))
         entry = signal + ROTATION.ENTRY
@@ -52,7 +52,7 @@ def previously_used(rotation, observed):
             signals = [record["signal_at"] for record in trades]
         sources[name] = from_signals(signals)
     windows = pd.concat(sources.values(), ignore_index=True).drop_duplicates()
-    windows = windows.loc[windows.timestamp.lt(observed) & windows.complete_at.ge(pair.BOUNDARY)].sort_values("timestamp")
+    windows = windows.loc[windows.timestamp.lt(observed) & windows.complete_at.ge(since)].sort_values("timestamp")
     return windows, {name: len(frame.drop_duplicates()) for name, frame in sources.items()}
 
 
