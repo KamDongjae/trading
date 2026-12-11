@@ -1342,6 +1342,7 @@ class TradingClient:
     # 개별 구간 확률과 방향별 합계를 모두 진입에 사용한다.
     CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
     CF_SINGLE_P = 0.50
+    CF_SINGLE_DIRECTION_P = 0.65
     CF_DIRECTION_P = 0.70
     CF_MAX_PER_HOUR = 3
     CF_AUTO_REFRESH_SEC = 15 * 60
@@ -1447,9 +1448,9 @@ class TradingClient:
                 signals[coin] = ('long', up)
             elif single_down >= self.CF_SINGLE_P and single_up >= self.CF_SINGLE_P:
                 continue
-            elif single_down >= self.CF_SINGLE_P:
+            elif single_down >= self.CF_SINGLE_P and down >= self.CF_SINGLE_DIRECTION_P:
                 signals[coin] = ('short', single_down)
-            elif single_up >= self.CF_SINGLE_P:
+            elif single_up >= self.CF_SINGLE_P and up >= self.CF_SINGLE_DIRECTION_P:
                 signals[coin] = ('long', single_up)
             elif row['급락'] >= self.CF_SHORT_P:
                 signals[coin] = ('short', row['급락'])
