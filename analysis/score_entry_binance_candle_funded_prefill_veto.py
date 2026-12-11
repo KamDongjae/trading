@@ -96,14 +96,19 @@ def compare(book, selection):
     return measures
 
 
-def audit(tape, thresholds):
-    rows = tape.loc[tape.last_feature_close.notna()]
+def policy_masks(rows, thresholds):
     context = list(rows[["market_regime", "verdict"]].itertuples(index=False, name=None))
     passes = {f"fixed_{field}": rows[field].ge(cutoff - 1e-10) for field, cutoff in FIXED_CUTS.items()}
     for field, cuts in thresholds.items():
         levels = [cuts[key]["cutoff"] for key in context]
         passes[f"prior_quantile_{field}"] = rows[field].ge(levels)
     passes["fixed_move_and_range"] = passes["fixed_signed_move_pct"] & passes["fixed_signed_adverse_range_pct"]
+    return passes
+
+
+def audit(tape, thresholds):
+    rows = tape.loc[tape.last_feature_close.notna()]
+    passes = policy_masks(rows, thresholds)
     return {"available": len(tape), "complete_prefill": len(rows), "missing": len(tape) - len(rows),
             "unfiltered": stress.AUDIT.quality(rows), "policies": {name: compare(rows, rows.loc[kept]) for name, kept in passes.items()}}
 
