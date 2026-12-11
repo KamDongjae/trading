@@ -51,7 +51,7 @@ def predict(rows, fits):
     return rows.join(model.combine(predictions["moved"], predictions["long_won"]))
 
 
-def reuse_thresholds(tape, rules):
+def eligible_offers(tape, rules):
     offers = []
     for month, rows in tape.loc[tape.capacity_known].groupby("block_start", sort=True):
         if month not in rules:
@@ -60,7 +60,11 @@ def reuse_thresholds(tape, rules):
         actions = model.actions(predict(rows, fits))
         cut = (actions.market_regime + "/" + actions.verdict).map(cutoffs)
         offers.append(actions.loc[actions.probability.ge(cut)])
-    return model.allocate(pd.concat(offers, ignore_index=True)) if offers else tape.iloc[:0]
+    return pd.concat(offers, ignore_index=True) if offers else tape.iloc[:0]
+
+
+def reuse_thresholds(tape, rules):
+    return model.allocate(eligible_offers(tape, rules))
 
 
 def separate_from(tape, control):

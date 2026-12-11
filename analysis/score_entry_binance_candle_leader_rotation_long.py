@@ -90,7 +90,7 @@ def setup_features(bars, market):
                          **{field: capacity[field].to_numpy() for field in capacity}})
 
 
-def scan(calendar):
+def scan_pool(calendar):
     legacy, modern = ARCHIVE.ARCHIVES[2023], ARCHIVE.ROOT / "history_binance"
     mapping = json.loads((modern / "_symbols.json").read_text(encoding="utf-8-sig"))
     contracts = {meta["coin"]: symbol for symbol, meta in mapping.items() if symbol.endswith("USDT")}
@@ -114,12 +114,21 @@ def scan(calendar):
     pool_rows = pd.concat(parts, ignore_index=True).merge(calendar, left_on="signal_at", right_index=True, validate="many_to_one")
     pool_rows = pool_rows.assign(timestamp=pool_rows.signal_at + ENTRY, complete_at=pool_rows.signal_at + ENTRY + HOLD,
                                  block_start=pool_rows.signal_at.dt.to_period("M").dt.to_timestamp(), verdict="LONG")
+    return pool_rows, {"scanned_contracts": len(tickers), "leader_context_clocks": len(market),
+                       "matching_contract_offers": len(pool_rows), "eligible_signal_clocks": pool_rows.signal_at.nunique()}
+
+
+def rank_pool(pool_rows):
     ranks = {}
     for label in RANKS:
         chosen = pool_rows.sort_values(["signal_at", label, "ticker"], ascending=[True, False, True], kind="stable")
         ranks[label] = chosen.drop_duplicates("signal_at").set_index("signal_at", drop=False).rename_axis("clock_key")
-    return ranks, {"scanned_contracts": len(tickers), "leader_context_clocks": len(market),
-                   "matching_contract_offers": len(pool_rows), "eligible_signal_clocks": pool_rows.signal_at.nunique()}
+    return ranks
+
+
+def scan(calendar):
+    pool, coverage = scan_pool(calendar)
+    return rank_pool(pool), coverage
 
 
 def historical_scores(rows, rank):
