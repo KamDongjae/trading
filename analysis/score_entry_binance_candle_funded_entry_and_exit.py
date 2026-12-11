@@ -48,7 +48,7 @@ def evaluate_exit(original, full, path, events, offset, policy):
             "ambiguous_funding": ambiguous, "same_bar": both}
 
 
-def price(book, paths):
+def price(book, paths, *, entry_rules=ENTRY, exit_rules=EXITS):
     available = book.loc[book.index.isin(paths)].dropna(subset=["net_pct"])
 
     def one(row):
@@ -61,23 +61,23 @@ def price(book, paths):
         base = timing.position(row, path, events, timing.BASE)
         if not np.isclose(base["net_pct"], row.net_pct, rtol=0., atol=1e-10):
             return row.Index, {}, "The fixed funded position must reproduce the earlier audited outcome"
-        entries = {}
-        for entry in ENTRY:
+        priced = {}
+        for entry in entry_rules:
             offset = timing.fill_offset(path, row.verdict, entry)
             if offset is None:
                 continue
             full = base if entry == timing.FIXED else timing.position(row, path, events, offset)
-            for exit, recipe in EXITS.items():
-                entries[policy_name(entry, exit)] = evaluate_exit(row, full, path, events, offset, recipe)
-        return row.Index, entries, None
+            for exit, recipe in exit_rules.items():
+                priced[policy_name(entry, exit)] = evaluate_exit(row, full, path, events, offset, recipe)
+        return row.Index, priced, None
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         outcomes = list(pool.map(one, available.itertuples()))
     columns = ["timestamp", "complete_at", "delay_minutes", "price_net_pct", "net_pct", "funding_pct", "error",
                "optimistic_net_pct", "exit_minute", "exit_reason", "ambiguous_funding", "same_bar"]
     variants = {}
-    for entry in ENTRY:
-        for exit in EXITS:
+    for entry in entry_rules:
+        for exit in exit_rules:
             name = policy_name(entry, exit)
             entries = {index: values[name] for index, values, _ in outcomes if name in values}
             data = pd.DataFrame(entries.values(), index=pd.MultiIndex.from_tuples(entries, names=book.index.names), columns=columns)
