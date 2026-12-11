@@ -33,7 +33,7 @@ def forecasts(rows, params):
                        btc_long_probability=btc.p_calibrated_long, btc_short_probability=btc.p_calibrated_short)
 
 
-def held_out(source, params):
+def exact_holdout(source):
     rows = pd.DataFrame(source["settled_orders"])
     sealed = source["sealed"]["above_55"] + source["sealed"]["below_55"]
     sealed_fields = sorted(sealed, key=lambda order: order["signal_at"])
@@ -43,7 +43,11 @@ def held_out(source, params):
         raise ValueError("The holdout forecasts and priced contract clocks must match the original seal")
     for field in ("signal_at", "timestamp", "complete_at", "block_start"):
         rows[field] = pd.to_datetime(rows[field], format="ISO8601")
-    rows = rows.rename(columns={"long_net_pct": "long_net", "short_net_pct": "short_net"})
+    return rows.rename(columns={"long_net_pct": "long_net", "short_net_pct": "short_net"})
+
+
+def held_out(source, params):
+    rows = exact_holdout(source)
     covered, missing = MODEL.btc.attach(rows)
     if not missing.empty:
         raise ValueError("The exact holdout must retain its original closed Bitcoin inputs")
