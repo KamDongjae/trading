@@ -1507,6 +1507,30 @@ def direction_tail_budget_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def direction_market_context_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_market_context.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(rules):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "control_mean_net_pct": row["same_count_without_context"]["mean_net_pct"],
+                           **{key: row[key] for key in ("net_delta_at_same_count_pct", "net_delta_vs_no_context", "improves_both_controls")},
+                           "winning_score_higher_pct": row["score_order"]["score_order_pct"]} for name, row in rules.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"],
+                "contract_clocks": report["contract_clocks"], "rules_from_2025": report["rules_from_2025"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {state: compact(rules) for state, rules in groups.items()}
+                                for name, groups in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1868,6 +1892,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "extreme_direction_pair_training": extreme_direction_pair_training_snapshot(root, report),
                 "direction_pair_stops": direction_pair_stops_snapshot(root, report),
                 "direction_tail_budget": direction_tail_budget_snapshot(root, report),
+                "direction_market_context": direction_market_context_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),

@@ -42,13 +42,13 @@ def pair(book):
                          same_contract=joined.long_contract.eq(joined.short_contract).astype(float))
 
 
-def train(earlier, offered):
+def train(earlier, offered, *, inputs=INPUTS):
     wins = earlier.long_net_pct.gt(0).astype(int) + 2 * earlier.short_net_pct.gt(0).astype(int)
     weight = weighted_windows(earlier)
-    raw = earlier[INPUTS].replace([np.inf, -np.inf], np.nan)
+    raw = earlier[inputs].replace([np.inf, -np.inf], np.nan)
     lower, upper = raw.quantile(.01), raw.quantile(.99)
     median = raw.median().fillna(0.)
-    train_x, test_x = (rows[INPUTS].replace([np.inf, -np.inf], np.nan).clip(lower, upper, axis=1).fillna(median)
+    train_x, test_x = (rows[inputs].replace([np.inf, -np.inf], np.nan).clip(lower, upper, axis=1).fillna(median)
                        for rows in (earlier, offered))
     with threadpool_limits(limits=1):
         scale = StandardScaler().fit(train_x, sample_weight=weight)
@@ -113,14 +113,14 @@ def measure(rows, scored):
             "passes_with_same_count_improvement": bool(passed and matched_gain > 0. and all(delta > 0. for delta in monthly.values()))}
 
 
-def learn(earlier):
+def learn(earlier, *, inputs=INPUTS):
     prior_pred = []
     for month, offered in earlier.groupby("block_start", sort=True):
         if month.month < 5:
             continue
         known = earlier.loc[(earlier.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(month)]
         SCORE.fit_receipt(known, month)
-        prior_pred.append(train(known, offered))
+        prior_pred.append(train(known, offered, inputs=inputs))
     walk = pd.concat(prior_pred).sort_values("signal_at")
     rules, diagnostics = {}, {}
     for state in SCORE.STATES:
