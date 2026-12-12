@@ -22,6 +22,9 @@ POLICIES = {FIXED: {}, "stop_5": {"stop": 5.}, "stop_8": {"stop": 8.}, "confirme
             "atr_stop_2": {"atr_multiplier": 2.}, "checkpoint_30": {"checkpoint": 30}, "checkpoint_60": {"checkpoint": 60},
             "take_4": {"take": 4.}, "take_6": {"take": 6.}, "stop_5_take_4": {"stop": 5., "take": 4.},
             "stop_8_take_6": {"stop": 8., "take": 6.}}
+PROFIT_LOCKS = {"lock_1_after_4": {"trail": {"activate": 4., "lock": 1.}},
+                "lock_1_after_6": {"trail": {"activate": 6., "lock": 1.}},
+                "atr_stop_2_lock_1_after_4": {"trail": {"activate": 4., "lock": 1.}, "atr_initial_stop": True}}
 FIELDS = [*choice.CLOCK, "contract", "ticker", "verdict", "probability", "net_pct"]
 
 
@@ -157,6 +160,22 @@ def assess(rows, alternatives, paths):
             "exit_rules_passing_both_calendars": approved}
 
 
+def profit_lock_replay(entries, alternatives):
+    fixed = alternatives[FIXED]
+    earlier = entries.loc[entries.calendar.eq("prior_2025")]
+    active = {name: alternatives[name] for name in (FIXED, *PROFIT_LOCKS)}
+    prior_rule = ASSESS.choose_policy(earlier, active)["rule"]
+    results = {}
+    for calendar, held in entries.loc[~entries.calendar.eq("prior_2025")].groupby("calendar"):
+        samples = {"all": held, **{state: held.loc[held.market_regime.eq(state)] for state in SCORE.STATES}}
+        results[calendar] = {scope: {name: compare(sample, alternatives[name], fixed) for name in PROFIT_LOCKS}
+                             for scope, sample in samples.items()}
+    return {"policies": PROFIT_LOCKS, "prior_pooled_rule": prior_rule, "heldout_results": results,
+            "protocol": "Exploratory follow-up to the fixed profit targets on the same archived samples. Activate only after a completed "
+                        "minute closes at the specified net profit. If activated, maintain a +1% modeled stop before funding, using "
+                        "the worse traded open when price gaps. Keep the remaining part of the four-hour window available for upside."}
+
+
 def run():
     choice_raw, directional_raw = choice.OUT.read_bytes(), PRIOR.OUT.read_bytes()
     source, book = json.loads(choice_raw), json.loads(directional_raw)
@@ -177,9 +196,10 @@ def run():
     state = {**report, "status": "incomplete_pricing" if errors or checked != len(entries) else "settled", "verified_positions": checked,
              "minute_quote_coverage": quotes, "funding_errors": errors}
     if state["status"] == "settled":
-        variants, _ = EXITS.EARLY.funded_exits(exact, paths, cash, policies=POLICIES, simulator=EXITS.simulate)
-        analysis = assess(exact, variants, trajectories(exact, paths))
+        variants, _ = EXITS.EARLY.funded_exits(exact, paths, cash, policies={**POLICIES, **PROFIT_LOCKS}, simulator=EXITS.simulate)
+        analysis = assess(exact, {name: variants[name] for name in POLICIES}, trajectories(exact, paths))
         state.update(analysis)
+        state["exploratory_profit_locks"] = profit_lock_replay(exact, variants)
     write_json(OUT, state)
     print("Joint-entry stop replay", state["status"], checked, len(entries), state.get("exit_rules_passing_both_calendars"), flush=True)
 
