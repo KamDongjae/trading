@@ -1522,9 +1522,14 @@ def direction_market_context_snapshot(root, paper):
                            **{key: row[key] for key in ("net_delta_at_same_count_pct", "net_delta_vs_no_context", "improves_both_controls")},
                            "winning_score_higher_pct": row["score_order"]["score_order_pct"]} for name, row in rules.items()}
 
+        agreement = report.get("exploratory_agreement", {}).get("tests", {})
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"],
                 "contract_clocks": report["contract_clocks"], "rules_from_2025": report["rules_from_2025"],
                 "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "exploratory_agreement": {name: {state: {rule: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                                                                "passes_with_same_count_improvement": row["passes_with_same_count_improvement"]}
+                                                           for rule, row in methods.items()} for state, methods in groups.items()}
+                                          for name, groups in agreement.items()},
                 "by_calendar": {name: {state: compact(rules) for state, rules in groups.items()}
                                 for name, groups in report["heldout_results"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

@@ -112,6 +112,45 @@ def compare(forecast, local, rules):
     return results
 
 
+def agreement(context_report):
+    raw = CHOICE.OUT.read_bytes()
+    previous = json.loads(raw)
+    if (previous["status"] != "settled" or previous["directional_source_sha256"] != context_report["sources"]["directional"]
+            or any(previous[key] != context_report[key] for key in ("revision", "expanded_revision", *PRIOR.paper.COSTS))):
+        raise ValueError("Compare unchanged clocks, realized costs and candidate definitions")
+    control = PRIOR.PARSE(pd.DataFrame(previous["predictions"])).set_index("signal_at", drop=False).sort_index()
+    scored = PRIOR.PARSE(pd.DataFrame(context_report["forecasts"])).set_index("signal_at", drop=False).sort_index()
+    fields = [*CHOICE.CLOCK, "long_contract", "short_contract", *CHOICE.PAYOFFS]
+    if not scored.index.is_unique or not scored[fields].equals(control[fields]):
+        raise ValueError("Agreement requires the same settled pair on each validation clock")
+
+    def prepare(rows):
+        return rows.assign(long_ticker=rows.long_contract, short_ticker=rows.short_contract,
+                           long_probability=control.loc[rows.index, "long_probability"], short_probability=control.loc[rows.index, "short_probability"])
+
+    result = {}
+    for calendar, block in scored.groupby("calendar"):
+        result[calendar] = {}
+        samples = {"all": block, **{state: block.loc[block.market_regime.eq(state)] for state in SCORE.STATES}}
+        for state, sample in samples.items():
+            seen, kept = (prepare(rows).reset_index(drop=True) for rows in (sample, control.loc[sample.index]))
+            summaries = {}
+            for model in CHOICE.MODELS:
+                for expected in (False, True):
+                    market_choice = CHOICE.choose(seen, model, TARGET, expected)
+                    local_choice = CHOICE.choose(kept, model, TARGET, expected)
+                    accepted = market_choice.admitted & local_choice.admitted & market_choice.verdict.eq(local_choice.verdict)
+                    local_score = kept[f"{model}_long"].where(market_choice.verdict.eq("LONG"), kept[f"{model}_short"])
+                    selected = market_choice.assign(admitted=accepted,
+                                                       probability=np.minimum(market_choice.probability, local_score))
+                    summaries[model + ("_and_payoff" if expected else "")] = CHOICE.measure(seen, selected)
+            result[calendar][state] = summaries
+    return {"source_sha256": sha256(raw).hexdigest(), "tests": result,
+            "protocol": "On the already observed 2026 sets, require the previously trained and the market-context model to both "
+                        "admit the same direction at 55 points. The agreement score is the smaller probability. Evaluate with and "
+                        "without positive expected net from both models, without fitting any threshold to these outcomes."}
+
+
 def run():
     sources = {"directional": PRIOR.OUT.read_bytes(), "supplemental": rare.OUT.read_bytes()}
     hashes = {name: sha256(raw).hexdigest() for name, raw in sources.items()}
@@ -119,6 +158,12 @@ def run():
     if (added["status"] != "settled" or added["sources"]["directional"] != hashes["directional"]
             or any(added[key] != previous[key] for key in ("revision", "expanded_revision", *PRIOR.paper.COSTS))):
         raise ValueError("Use the same two frozen calendars, exact funded costs and expanded earlier training windows")
+    if OUT.is_file():
+        saved = json.loads(OUT.read_bytes())
+        if saved["sources"] == hashes and saved["status"] == "settled":
+            write_json(OUT, {**saved, "exploratory_agreement": agreement(saved)})
+            print("Frozen cross-model agreement compared on both 2026 calendars", flush=True)
+            return
     pairs, members = design(observations(previous, added))
     early, later = (pairs.loc[mask] for mask in (pairs.calendar.eq("prior_2025"), ~pairs.calendar.eq("prior_2025")))
     fit = SCORE.fit_receipt(early, SCORE.REPLAY.BEFORE_2026)
@@ -136,7 +181,7 @@ def run():
     approved = [state for state in rules if all(result[state]["prior_chosen"]["improves_both_controls"] for result in results.values())]
     fields = [*CHOICE.CLOCK, "long_contract", "short_contract", *CHOICE.PAYOFFS, *MARKET, "long_expected_net", "short_expected_net",
               *(f"{name}_{side}" for name in CHOICE.MODELS for side in ("long", "short", "both"))]
-    write_json(OUT, {**{key: previous[key] for key in ("revision", "expanded_revision", *PRIOR.paper.COSTS)}, "status": "settled",
+    report = {**{key: previous[key] for key in ("revision", "expanded_revision", *PRIOR.paper.COSTS)}, "status": "settled",
                      "observed_at_kst": kst_now().isoformat(), "sources": hashes, "training": fit, "contract_clocks": members,
                      "market_fields": list(MARKET), "relative_fields": list(PERCENTILES), "rules_from_2025": rules, "earlier_evidence": evidence,
                      "heldout_results": results, "passes_both_calendars_by_regime": approved,
@@ -144,7 +189,8 @@ def run():
                          "Calculate breadth, cross-sectional spreads and candidate ranks among the archived liquid contracts using closed hours only. "
                          "Train identical models with and without market context on the same funded 2025 pairs including the enlarged extreme calendar. "
                          "Use earlier monthly out-of-time rules and fixed 55-point diagnostics on both previously observed 2026 sets. "
-                         "Match the no-context comparator to the same trade counts by calendar, month and regime. All outcomes retain the fixed four-hour costs.")})
+                         "Match the no-context comparator to the same trade counts by calendar, month and regime. All outcomes retain the fixed four-hour costs.")}
+    write_json(OUT, {**report, "exploratory_agreement": agreement(report)})
     print("Market-context rules passing both calendars", approved, flush=True)
 
 
