@@ -1343,6 +1343,42 @@ def directional_calibration_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def directional_rescore_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_directional_rescore.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "brier": row["brier"], "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "net_delta_at_same_count_pct": row["net_delta_at_same_count_pct"], "passed": row["passed"]}
+                    for name, row in arms.items()}
+
+        monthly = report.get("monthly_replay")
+        replay = {"status": "unavailable"}
+        if monthly is not None:
+            replay = {"status": "settled", "lookback_months": monthly["lookback_months"],
+                      "from_settled_prior_months": monthly["from_settled_prior_months"],
+                      "passes_both_calendars_by_side_and_regime": monthly["passes_both_calendars_by_side_and_regime"],
+                      "by_calendar": {name: {"portfolio": sample["portfolio"],
+                                             "regimes": {side: compact(result["regimes"]) for side, result in sample["sides"].items()}}
+                                      for name, sample in monthly["heldout_results"].items()}}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"],
+                "earlier_walk": report["earlier_walk"], "rules_from_2025": report["rules_from_2025"],
+                "combined_earlier_rules": report["combined_earlier_rules"],
+                "passes_both_calendars_by_side_and_regime": report["passes_both_calendars_by_side_and_regime"],
+                "monthly_replay": replay,
+                "by_calendar": {name: {side: {"all": compact(group["all"]),
+                                             "by_regime": {state: compact(rows) for state, rows in group["regimes"].items()}}
+                                       for side, group in sides.items()} for name, sides in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1699,6 +1735,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "universe_calibration": universe_calibration_snapshot(root, report),
                 "universe_disjoint_validation": universe_disjoint_validation_snapshot(root, report),
                 "directional_calibration": directional_calibration_snapshot(root, report),
+                "directional_rescore": directional_rescore_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
