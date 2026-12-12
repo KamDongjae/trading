@@ -69,3 +69,4 @@
 [2026-12-11 01:22:12] 학습 완료 2095s rows=358491 tickers=46 2024-10-13~2026-12-09 {"holdout_days": 60, "holdout_ic": 0.137, "holdout_up_rate_p55": 54.4, "holdout_up_rate_p45": 29.7, "holdout_up_rate_all": 36.8, "holdout_ic_x4": 0.209}
 [2026-12-11 21:50:06] 학습 완료 735s rows=358930 tickers=46 2024-10-13~2026-12-10 {"holdout_days": 60, "holdout_ic": 0.137, "holdout_up_rate_p55": 52.5, "holdout_up_rate_p45": 30.0, "holdout_up_rate_all": 36.8, "holdout_ic_x4": 0.208}
 [2026-12-12 18:45:06] 학습 완료 469s rows=359331 tickers=46 2024-10-13~2026-12-11 {"holdout_days": 60, "holdout_ic": 0.138, "holdout_up_rate_p55": 53.1, "holdout_up_rate_p45": 30.0, "holdout_up_rate_all": 36.8, "holdout_ic_x4": 0.208}
+[2026-12-12 20:59:24] [바이낸스 V3] 학습 완료 727s rows=1055488 tickers=404 2023-11-27~2026-12-11 {"holdout_days": 60, "holdout_ic": 0.035, "holdout_up_rate_p55": 49.1, "holdout_up_rate_p45": 36.8, "holdout_up_rate_all": 40.5, "holdout_ic_x4": 0.032}
