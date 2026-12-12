@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
 import score_entry_binance_candle_universe_calibration_paper as universe
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 
@@ -45,7 +46,12 @@ def load(parent, path=PLAN):
             or meta["arms"] != {arm: list(rule) for arm, rule in ARMS.items()} or meta["score_floor"] != TARGET
             or meta["model_sha256"] != sha256(saved["model_bytes"]).hexdigest()):
         raise ValueError("Use the frozen joint forecast with its original directional leaders, policy rules and costs")
-    return {"metadata": meta, "model": joblib.load(BytesIO(saved["model_bytes"]))}
+    result = {"metadata": meta, "model": joblib.load(BytesIO(saved["model_bytes"]))}
+    try:
+        result["opportunity"] = opportunity_paper.load(meta)
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["opportunity_error"] = str(error)
+    return result
 
 
 def register(parent, *, path=PLAN, now=kst_now):
@@ -122,7 +128,7 @@ def closed_inputs(parent, leaders, closed, signal, read_flow):
 def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
-    db.executescript(SCHEMA + adaptive.SCHEMA)
+    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -160,6 +166,7 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     payload = json.dumps({field: float(predicted[field]) for field in FIELDS}, allow_nan=False)
     checked = max(exchange_clock(), pd.Timestamp(pair_seal["decided_at"]))
     adaptive_scan = None
+    opportunity_scan = None
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -169,11 +176,13 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                                    predicted.short_contract, payload)).rowcount
             if inserted:
                 adaptive_scan = adaptive.admit(db, key[0], design, now, decided)
+                if plan.get("opportunity") is not None:
+                    opportunity_scan = opportunity_paper.publish(db, plan["opportunity"], design, decided, now)
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
     return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"],
-            "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan}
+            "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan, "opportunity_scan": opportunity_scan}
 
 
 def paired_book(db, plan, parent, sides, observed):
@@ -253,9 +262,18 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
     revision = plan["metadata"]["revision"]
     checked = now()
     policy = adaptive.review(db, revision, ARMS, offered, checked)
+    trial = {"status": "not_registered"}
+    if "opportunity_error" in plan:
+        trial = {"status": "unavailable", "detail": plan["opportunity_error"]}
+    elif plan.get("opportunity") is not None:
+        try:
+            trial = opportunity_paper.summarize(db, plan["opportunity"], offered, observed)
+        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
+            trial = {"status": "unavailable", "detail": str(error)}
     return {"status": "observing", "mode": "paper_only", "revision": revision,
             "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
             "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
+            "opportunity_filter": trial,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 
 
