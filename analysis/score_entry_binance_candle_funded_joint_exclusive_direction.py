@@ -28,14 +28,13 @@ def label(rows):
     return rows.long_net_pct.gt(0.), rows.short_net_pct.gt(0.)
 
 
-def learn(earlier, boundary):
+def learn(earlier, boundary, *, fields=CHOICE.INPUTS):
     first, second = label(earlier)
     informative = first.ne(second)
     prior = earlier.loc[informative]
     target = first.loc[informative]
     if target.nunique() != 2:
         raise ValueError("Both single-winner directions need earlier verified four-hour outcomes")
-    fields = CHOICE.INPUTS
     x = prior[fields].replace([np.inf, -np.inf], np.nan)
     lo, hi = x.quantile(.01), x.quantile(.99)
     mid = x.median().fillna(0.)
