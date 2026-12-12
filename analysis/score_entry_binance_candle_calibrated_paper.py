@@ -27,6 +27,7 @@ import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
 import score_entry_binance_candle_hourly_cache as hourly
 import score_entry_binance_candle_joint_direction_shadow as joint_direction
+import score_entry_binance_candle_leader_rank_paper as leader_rank
 import score_entry_binance_candle_market_pressure as pressure
 import score_entry_binance_candle_universe_calibration_paper as universe_paper
 from score_entry_context import FEE, SLIP, entry_returns
@@ -285,7 +286,7 @@ def summarize(paid, observed):
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
             comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
             book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed, loss_veto_path=expanded.loss_veto.PLAN,
-            universe_path=universe_paper.PLAN, joint_direction_path=joint_direction.PLAN):
+            universe_path=universe_paper.PLAN, joint_direction_path=joint_direction.PLAN, leader_rank_path=leader_rank.PLAN):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -316,6 +317,8 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     joint_plan = None
     joint_scan = {"status": "not_registered"}
     joint_result = {"status": "not_registered"}
+    rank_plan = None
+    rank_result = {"status": "not_registered"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -354,6 +357,10 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 except (*ERRORS, EOFError) as error:
                     joint_plan = None
                     joint_result = joint_scan = {"status": "unavailable", "detail": str(error)}
+                try:
+                    rank_plan = leader_rank.load(universe_plan, leader_rank_path)
+                except (*ERRORS, EOFError) as error:
+                    rank_result = {"status": "unavailable", "detail": str(error)}
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -412,7 +419,8 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                         if universe_plan is not None and "closed_book" in candidates:
                                             try:
                                                 universe_scan = universe_paper.publish(db, universe_plan, expanded_plan["model"],
-                                                                                       candidates["closed_book"], signal, now, exchange_clock)
+                                                                                       candidates["closed_book"], signal, now, exchange_clock,
+                                                                                       rank_plan=rank_plan)
                                             except ERRORS as error:
                                                 universe_scan = {"status": "unavailable", "detail": str(error)}
                                             if joint_plan is not None and universe_scan["status"] == "sealed_before_fill":
@@ -540,6 +548,18 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             except (*ERRORS, pd.errors.DatabaseError) as error:
                 direction_result = {"status": "unavailable", "detail": str(error)}
             universe_result["raw_directional_leaders"] = {**direction_result, "retryable_pricing_errors": side_errors}
+            if rank_plan is not None:
+                rank_books, pricing_errors = {}, []
+                try:
+                    for side in universe_paper.SIDE_HEADS:
+                        revision = leader_rank.revision(rank_plan, side)
+                        pricing_errors.extend(settle(db, revision, observed, now, cached_quote))
+                        rank_books[side] = funded_book(db, revision, observed, exchange_clock)
+                    rank_result = leader_rank.summarize(rank_plan, side_leaders, rank_books, now())
+                except (*ERRORS, pd.errors.DatabaseError) as error:
+                    rank_result = {"status": "unavailable", "detail": str(error)}
+                rank_result["retryable_pricing_errors"] = pricing_errors
+            universe_result["candidate_rank_comparison"] = rank_result
             if joint_plan is not None:
                 try:
                     joint_result = joint_direction.summarize(db, joint_plan, universe_plan, side_leaders, observed, now=now)

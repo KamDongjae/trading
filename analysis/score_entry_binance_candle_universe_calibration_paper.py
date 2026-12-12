@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 import json
+import sqlite3
 
 import numpy as np
 import pandas as pd
@@ -104,7 +105,7 @@ def side_revision(meta, side):
     return directional.revision(revision(meta, "full"), side)
 
 
-def publish(db, meta, model, closed, signal, now, exchange_clock):
+def publish(db, meta, model, closed, signal, now, exchange_clock, *, rank_plan=None):
     key = meta["revision"], signal.isoformat()
 
     def saved():
@@ -136,6 +137,7 @@ def publish(db, meta, model, closed, signal, now, exchange_clock):
         raise ValueError("The full-book scan must reproduce both raw incumbent scores")
     side_choices = {side: rows.iloc[0] for side, rows in top_directions(book).items()}
     checked = max(exchange_clock(), pd.Timestamp(parent["paired_at"]))
+    rank_scan = None
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -160,8 +162,19 @@ def publish(db, meta, model, closed, signal, now, exchange_clock):
                            [(side_revision(meta, side), key[1], parent["fill_at"], parent["complete_at"], row.market_regime,
                              row.contract, row.ticker, side, float(row.probability), float(row.p_calibrated_long),
                              float(row.p_calibrated_short), decided.isoformat()) for side, row in side_choices.items()])
+            if rank_plan is not None:
+                import score_entry_binance_candle_leader_rank_paper as leader_rank
+
+                db.execute("SAVEPOINT rank_two")
+                try:
+                    rank_scan = leader_rank.publish(db, rank_plan, book, side_choices, parent, signal, decided, now)
+                except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+                    db.execute("ROLLBACK TO rank_two")
+                    rank_scan = {"status": "unavailable", "detail": str(error)}
+                finally:
+                    db.execute("RELEASE rank_two")
         entry = saved()
-    return {"status": "sealed_before_fill", "decided_at_kst": entry["decided_at"]}
+    return {"status": "sealed_before_fill", "decided_at_kst": entry["decided_at"], "rank_comparison": rank_scan}
 
 
 def side_summary(books, timing, observed):
