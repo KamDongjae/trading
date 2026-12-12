@@ -34,10 +34,10 @@ def sample(held):
     return selected[CLOCK].sort_values("signal_at").reset_index(drop=True)
 
 
-def prepare(archived, held, sources, model):
+def prepare(archived, held, sources, model, *, since=SCORE.REPLAY.BEFORE_2026, output=OUT):
     clocks = sample(held)
     features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[PRIOR.TOP.CLOCK],
-                                         since=SCORE.REPLAY.BEFORE_2026, include_turnover=True)
+                                         since=since, include_turnover=True)
     with threadpool_limits(limits=1):
         probs = model.predict_proba(features[SCORE.expansion.FEATURES])
     if not np.isfinite(probs).all() or not np.allclose(probs.sum(axis=1), 1., rtol=0., atol=1e-10):
@@ -66,17 +66,17 @@ def prepare(archived, held, sources, model):
              "sample": {"maximum_clocks_per_calendar_and_regime": PER_REGIME,
                         "clocks": len(clocks), "full_book_contract_clocks": len(book)},
              "plan": manifest, "plan_sha256": STUDY.proof_hash(manifest),
-             "protocol": ("Choose a hash-ordered sample within each recorded 2026 calendar and closed market regime. "
-                          "Reproduce the original pre-2026 top long and short scores before sealing their direct runner-ups. "
+             "protocol": (f"Choose a hash-ordered sample within each recorded {since.year} calendar and closed market regime. "
+                          f"Reproduce the original pre-{since.year} top long and short scores before sealing their direct runner-ups. "
                           "Only then load additional traded minute quotes and funding. Compare the identical one-position "
                           "four-hour clocks in each direction, including clocks where both reached the original 55-point floor. "
                           "The calendars have already been used in prior studies and are not fresh forward validation.")}
-    write_json(OUT, saved)
+    write_json(output, saved)
     print("Sealed runner-ups", saved["sample"], flush=True)
     return saved
 
 
-def reconcile(report, source, held):
+def reconcile(report, source, held, *, receipts=RECEIPTS):
     manifest = report["plan"]
     if STUDY.proof_hash(manifest) != report["plan_sha256"]:
         raise ValueError("Price only the verified fixed runner-up manifest")
@@ -84,7 +84,7 @@ def reconcile(report, source, held):
     old = PRIOR.CAL.universe.pair.receipts_for_plans({"directional": source}, manifest["rank_2"])
     orders = {side: [{**row, "original_side": side} for row in rows] for side, rows in manifest["rank_2"].items()}
     observed = pd.Timestamp(report["observed_at_kst"])
-    cash, coverage = PRIOR.TOP.pairs.prices(orders, old, RECEIPTS, observed)
+    cash, coverage = PRIOR.TOP.pairs.prices(orders, old, receipts, observed)
     paid, results = {}, {}
     for side, records in manifest["rank_2"].items():
         runner = PRIOR.PARSE(pd.DataFrame(records)).join(cash, on=PRIOR.KEYS, validate="one_to_one")
@@ -102,7 +102,8 @@ def reconcile(report, source, held):
                                                      for state, book in by_state.items()}
         paid[side] = STUDY.settlement.records(runner, [*FIELDS, *PRIOR.PAYMENTS, "net_pct"])
     complete = all(all(row["net_pct"] is not None for row in rows) for rows in paid.values())
-    passing = {side: [state for state in SCORE.STATES if complete and all(
+    holdouts_complete = complete and set(results) == set(PRIOR.CALENDARS[1:])
+    passing = {side: [state for state in SCORE.STATES if holdouts_complete and all(
         items[side][state]["both_at_55"]["rank_2_passes_55_and_profit"]
         and items[side][state]["both_at_55"]["rank_2_improves_after_each_omission"] for items in results.values())]
                for side in universe.SIDE_HEADS}
