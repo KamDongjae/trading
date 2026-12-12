@@ -42,9 +42,11 @@ def pair(book):
                          same_contract=joined.long_contract.eq(joined.short_contract).astype(float))
 
 
-def fit(earlier, *, inputs=INPUTS):
+def fit(earlier, *, inputs=INPUTS, recency_weight=None):
     wins = earlier.long_net_pct.gt(0).astype(int) + 2 * earlier.short_net_pct.gt(0).astype(int)
     weight = weighted_windows(earlier)
+    if recency_weight is not None:
+        weight = weight * recency_weight
     raw = earlier[inputs].replace([np.inf, -np.inf], np.nan)
     lower, upper = raw.quantile(.01), raw.quantile(.99)
     median = raw.median().fillna(0.)

@@ -1596,6 +1596,32 @@ def prefill_flow_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def joint_opportunity_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_joint_opportunity.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("both_candidates_lost", "other_direction_won", "net_delta_at_same_count_pct",
+                                                  "opportunity_brier", "passes_with_same_count_improvement")},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "original": {name: compact(entry["all"]) for name, entry in report["previous_joint_tree_at_55"].items()},
+                "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
+                                              if method != "frozen_2025_rule" else compact(tests)
+                                              for method, tests in items.items()} for state, items in book.items()}
+                                for name, book in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1960,6 +1986,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_market_context": direction_market_context_snapshot(root, report),
                 "four_action_choice": four_action_choice_snapshot(root, report),
                 "prefill_flow": prefill_flow_snapshot(root, report),
+                "joint_opportunity": joint_opportunity_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
