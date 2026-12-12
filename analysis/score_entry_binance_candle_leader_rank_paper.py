@@ -70,20 +70,28 @@ def publish(db, plan, book, leaders, clock, signal, parent_seal, now):
             "rank_two": {side: {"contract": row.contract, "probability": probability} for side, (row, probability) in picks.items()}}
 
 
-def pair(plan, top, second, side, observed):
+def match(top, second, side):
     for arm in (top, second):
-        if (arm.admitted.ne(0).any() or not arm.verdict.eq(side).all() or not arm.sealed_at.lt(arm.timestamp).all()
-                or not arm.probability.eq(arm[f"p_{side.lower()}"]).all() or not arm.signal_at.is_unique):
-            raise ValueError("Match only the original sealed raw directional forecasts")
-    observed_second = second.loc[second.sealed_at.le(observed)]
-    fields = ["contract", "ticker", "timestamp", "complete_at", "market_regime", "sealed_at", "probability", "net_pct"]
-    shares = observed_second.join(top.set_index("signal_at")[fields].add_prefix("top_"), on="signal_at", validate="one_to_one")
-    if (not shares.signal_at.gt(pd.Timestamp(plan["registered_at_kst"])).all()
-            or not shares.top_sealed_at.le(shares.sealed_at).all() or not shares.top_timestamp.eq(shares.timestamp).all()
+        if not arm.verdict.eq(side).all() or not arm.probability.eq(arm[f"p_{side.lower()}"]).all() or not arm.signal_at.is_unique:
+            raise ValueError("Match only the original raw directional forecasts")
+    fields = ["contract", "ticker", "timestamp", "complete_at", "market_regime", "probability", "net_pct"]
+    shares = second.join(top.set_index("signal_at")[fields].add_prefix("top_"), on="signal_at", validate="one_to_one")
+    if (not shares.top_timestamp.eq(shares.timestamp).all()
             or not shares.top_complete_at.eq(shares.complete_at).all() or not shares.top_market_regime.eq(shares.market_regime).all()
             or shares.contract.eq(shares.top_contract).any() or not shares.top_probability.ge(shares.probability).all()):
-        raise ValueError("Compare the same before-fill time, market regime and ordered but distinct contracts")
+        raise ValueError("Compare the same modeled time, market regime and ordered but distinct contracts")
     return shares
+
+
+def pair(plan, top, second, side, observed):
+    for arm in (top, second):
+        if arm.admitted.ne(0).any() or not arm.sealed_at.lt(arm.timestamp).all() or not arm.signal_at.is_unique:
+            raise ValueError("Observe each raw directional leader before the paper fill")
+    available = second.loc[second.sealed_at.le(observed)]
+    leader_seals = available.signal_at.map(top.set_index("signal_at").sealed_at)
+    if not available.signal_at.gt(pd.Timestamp(plan["registered_at_kst"])).all() or not leader_seals.le(available.sealed_at).all():
+        raise ValueError("A runner-up must be sealed after registration and after the first-place forecast")
+    return match(top, available, side)
 
 
 def measure(offers, observed):

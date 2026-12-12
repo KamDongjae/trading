@@ -1650,6 +1650,30 @@ def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_dir
         return {"status": "not_available"}
 
 
+def rank_two_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_rank_two_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(group):
+            return {rule: {**{key: item[key] for key in ("paired_signals", "due_without_both_funded", "rank_2_delta_pct",
+                                                        "higher_score_won_pct", "rank_2_passes_55_and_profit",
+                                                        "rank_2_improves_after_each_omission")},
+                           **{arm: {key: item[arm][key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+                              for arm in ("all_in_rank_1", "all_in_rank_2")}} for rule, item in group.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "sample": report["sample"],
+                "funding_coverage": report.get("funding_coverage", {}), "passes_both_calendars_by_regime": report.get("passes_both_calendars_by_regime", {}),
+                "by_calendar": {calendar: {side: {regime: compact(group) for regime, group in choices.items()}
+                                          for side, choices in arms.items()} for calendar, arms in report.get("heldout_results", {}).items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -2018,6 +2042,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
                 "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
                 "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
+                "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
