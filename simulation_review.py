@@ -1281,6 +1281,41 @@ def universe_expected_net_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def universe_protective_exit_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        plan = report["plan"]
+        result = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                  "prior_positions": len(plan["prior_clocks_kst"]), "validation_admissions": {name: len(clocks) for name, clocks in plan["validation_clocks_kst"].items()}}
+        if "heldout_results" not in report:
+            return result
+
+        def summary(item):
+            paid = item["pessimistic_funding"]["verified"]
+            return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    **{key: item[key] for key in ("increment_vs_fixed_net_pct", "severe_losses_avoided", "passes_all_criteria")},
+                    "score_order_pct": item["costed_score_order"]["score_order_pct"]}
+
+        def scope(book):
+            return {"fixed_4h": {**summary(book["fixed_4h_score_evidence"]),
+                                  "passes_fixed_4h_target": book["fixed_4h_score_evidence"]["passes_fixed_4h_target"]},
+                    "prior_selected_exit": summary(book["prior_selected_exit"]),
+                    "fixed_exit_recipes": {method: summary(item) for method, item in book["fixed_exit_recipes"].items()}}
+
+        return {**result, "verified_positions": report["verified_positions"], "earlier_exit_choices": report["earlier_exit_choices"],
+                "protective_exits_passing_by_regime": report["protective_exits_passing_by_regime"],
+                "four_hour_score_and_protective_exit_passing_by_regime": report["four_hour_score_and_protective_exit_passing_by_regime"],
+                "by_score": {name: {sample: {"all": scope(item["all"]), "by_regime": {state: scope(book) for state, book in item["by_regime"].items()}}
+                                    for sample, item in samples.items()} for name, samples in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def direction_comparison_snapshot(paired):
     def direction_results(item):
         fields = ("n", "wins", "win_pct", "mean_net_pct")
@@ -1572,6 +1607,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_universe": expanded_universe_snapshot(root, report),
                 "universe_calibration": universe_calibration_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
+                "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "2026_extreme_scores": extreme_score_snapshot(root, report),
