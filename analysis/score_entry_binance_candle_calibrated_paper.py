@@ -511,6 +511,16 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             except (*ERRORS, pd.errors.DatabaseError) as error:
                 universe_result = {"status": "unavailable", "detail": str(error)}
             universe_result["retryable_pricing_errors"] = universe_errors
+            side_leaders, side_errors = {}, []
+            try:
+                for side in universe_paper.SIDE_HEADS:
+                    revision = universe_paper.side_revision(universe_plan, side)
+                    side_errors.extend(settle(db, revision, observed, now, cached_quote))
+                    side_leaders[side] = funded_book(db, revision, observed, exchange_clock)
+                direction_result = universe_paper.side_summary(side_leaders, universe_plan, observed)
+            except (*ERRORS, pd.errors.DatabaseError) as error:
+                direction_result = {"status": "unavailable", "detail": str(error)}
+            universe_result["raw_directional_leaders"] = {**direction_result, "retryable_pricing_errors": side_errors}
         universe_result = {**universe_result, "scan": universe_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,

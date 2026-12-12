@@ -10,6 +10,7 @@ from scipy.special import expit, logit
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_expanded_adaptive_paper as adaptive
+import score_entry_binance_candle_calibrated_sides_paper as directional
 import score_entry_binance_candle_forward as storage
 import score_entry_binance_candle_funded_liquidity_loss_score as liquidity
 from score_entry_net_policy_audit import ROOT, kst_now
@@ -18,6 +19,7 @@ from score_entry_net_policy_audit import ROOT, kst_now
 PLAN = ROOT / "results/.cache/binance_universe_calibration_paper.joblib"
 COSTS = ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
 ARMS = ("fixed", "full")
+SIDE_HEADS = {"LONG": "p_calibrated_long", "SHORT": "p_calibrated_short"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_calibrated_universe_pair (
     revision TEXT NOT NULL,
@@ -90,6 +92,18 @@ def adjusted(raw, coefficients):
     return float(expit(offset + slope * logit(np.clip(raw, 1e-6, 1. - 1e-6))))
 
 
+def top_directions(book):
+    leaders = {}
+    for side, head in SIDE_HEADS.items():
+        rows = book.sort_values(["signal_at", head, "contract"], ascending=[True, False, True]).drop_duplicates("signal_at")
+        leaders[side] = rows.assign(verdict=side, probability=rows[head])
+    return leaders
+
+
+def side_revision(meta, side):
+    return directional.revision(revision(meta, "full"), side)
+
+
 def publish(db, meta, model, closed, signal, now, exchange_clock):
     key = meta["revision"], signal.isoformat()
 
@@ -112,32 +126,56 @@ def publish(db, meta, model, closed, signal, now, exchange_clock):
         joint = model.predict_proba(closed[meta["features"]])
     if not np.isfinite(joint).all() or not np.allclose(joint.sum(axis=1), 1., rtol=0., atol=1e-10):
         raise ValueError("The full-book scan returned invalid exact-label probabilities")
-    book = closed.assign(long=joint[:, 1], short=joint[:, 2], probability=np.maximum(joint[:, 1], joint[:, 2]))
+    book = closed[["signal_at", "market_regime", "contract", "ticker"]].assign(
+        p_calibrated_long=joint[:, 1], p_calibrated_short=joint[:, 2], probability=joint[:, 1:].max(axis=1),
+        verdict=np.where(joint[:, 1] >= joint[:, 2], "LONG", "SHORT"))
     leader = book.sort_values(["probability", "contract"], ascending=[False, True]).iloc[0]
     fixed = book.loc[book.contract.eq(parent["contract"])].iloc[0]
-    if (not np.allclose((fixed.long, fixed.short), (parent["p_long"], parent["p_short"]), rtol=0., atol=1e-10)
-            or ("LONG" if fixed.long >= fixed.short else "SHORT") != parent["verdict"]):
+    if (not np.allclose((fixed.p_calibrated_long, fixed.p_calibrated_short), (parent["p_long"], parent["p_short"]), rtol=0., atol=1e-10)
+            or fixed.verdict != parent["verdict"]):
         raise ValueError("The full-book scan must reproduce both raw incumbent scores")
-    decided = max(now(), exchange_clock(), pd.Timestamp(parent["paired_at"]))
-    if decided >= pd.Timestamp(parent["fill_at"]):
-        return {"status": "missed_paper_fill"}
+    side_choices = {side: rows.iloc[0] for side, rows in top_directions(book).items()}
+    checked = max(exchange_clock(), pd.Timestamp(parent["paired_at"]))
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        decided = max(now(), checked)
+        if decided >= pd.Timestamp(parent["fill_at"]):
+            return {"status": "missed_paper_fill"}
         created = db.execute("INSERT OR IGNORE INTO paper_calibrated_universe_pair VALUES (?,?,?,?)",
                              (key[0], meta["expanded_revision"], key[1], decided.isoformat())).rowcount
         if created:
             for arm, row in (("fixed", fixed), ("full", leader)):
                 confidence = adjusted(row.probability, meta["curves"][arm])
-                side = "LONG" if row.long >= row.short else "SHORT"
                 key_arm = revision(meta, arm)
                 db.execute("""INSERT INTO calibrated_paper_signal
                            (revision,signal_at,fill_at,complete_at,market_regime,contract,ticker,verdict,probability,p_long,p_short,sealed_at,admitted)
                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,? AND NOT EXISTS (SELECT 1 FROM calibrated_paper_signal prior
                                   WHERE prior.revision=? AND prior.admitted=1 AND prior.signal_at<? AND prior.complete_at>?))""",
                            (key_arm, key[1], parent["fill_at"], parent["complete_at"], row.market_regime, row.contract, row.ticker,
-                            side, confidence, float(row.long), float(row.short), decided.isoformat(), int(confidence >= meta["score_floor"]),
+                            row.verdict, confidence, float(row.p_calibrated_long), float(row.p_calibrated_short), decided.isoformat(), int(confidence >= meta["score_floor"]),
                             key_arm, key[1], parent["fill_at"]))
+            db.executemany("""INSERT INTO calibrated_paper_signal
+                           (revision,signal_at,fill_at,complete_at,market_regime,contract,ticker,verdict,probability,p_long,p_short,sealed_at,admitted)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+                           [(side_revision(meta, side), key[1], parent["fill_at"], parent["complete_at"], row.market_regime,
+                             row.contract, row.ticker, side, float(row.probability), float(row.p_calibrated_long),
+                             float(row.p_calibrated_short), decided.isoformat()) for side, row in side_choices.items()])
         entry = saved()
     return {"status": "sealed_before_fill", "decided_at_kst": entry["decided_at"]}
+
+
+def side_summary(books, timing, observed):
+    for side, book in books.items():
+        if (book.admitted.ne(0).any() or not book.probability.eq(book[f"p_{side.lower()}"]).all()
+                or not book.sealed_at.lt(book.timestamp).all()):
+            raise ValueError("Record each directional head as an observation before its fill")
+    report = directional.summarize(books, timing, observed, {"status": "raw_directional_scores"})
+    recent = {}
+    for side, rows in books.items():
+        if len(rows):
+            row = rows.iloc[-1]
+            recent[side] = {"signal_at": row.signal_at.isoformat(), "contract": row.contract, "raw_probability": float(row.probability)}
+    return {**report, "recent": recent}
 
 
 def summarize(db, meta, paired_funded, observed):

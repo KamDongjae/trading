@@ -1315,6 +1315,34 @@ def universe_disjoint_validation_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def directional_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_directional_calibration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "verified_clocks": report.get("verified_clocks", {}),
+                    "sealed_clocks": {name: len(rows) for name, rows in report["sealed_choices"].items()}}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "brier": row["brier"], "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "passes_score_win_and_profit": row["passes_score_win_and_profit"]} for name, row in arms.items()}
+
+        return {**snapshot, "fit": report["fit"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {side: {"all": compact(group["all"]),
+                                             "by_regime": {state: compact(rows) for state, rows in group["by_regime"].items()}}
+                                       for side, group in sides.items()} for name, sides in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1670,6 +1698,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_universe": expanded_universe_snapshot(root, report),
                 "universe_calibration": universe_calibration_snapshot(root, report),
                 "universe_disjoint_validation": universe_disjoint_validation_snapshot(root, report),
+                "directional_calibration": directional_calibration_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
