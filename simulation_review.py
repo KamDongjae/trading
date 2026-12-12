@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+from collections import Counter
 import difflib
 import json
 import math
@@ -1242,11 +1243,15 @@ def universe_calibration_snapshot(root, paper):
             return {"status": "source_mismatch"}
         snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
                     "sealed_clocks": {name: len(rows) for name, rows in report["sealed_books"].items()}}
+        snapshot["calibration_clocks_by_regime"] = dict(Counter(row["market_regime"] for row in report["sealed_books"]["prior_2025"]))
         if "heldout_results" in report:
+            def scores(items):
+                return {name: {**funded_score_outcome(item), "brier": item["brier"]} for name, item in items.items()}
+
             snapshot.update({"fit": report["fit"], "new_verified_receipts": report["funding_coverage"]["exact_funding"],
                              "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
-                             "by_scope": {scope: {method: {**funded_score_outcome(item), "brier": item["brier"]}
-                                                  for method, item in rows["fixed"].items()}
+                             "by_scope": {scope: {"all": scores(rows["fixed"]),
+                                                  "by_regime": {state: scores(items) for state, items in rows["by_regime"].items()}}
                                           for scope, rows in report["heldout_results"].items()}})
         return snapshot
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

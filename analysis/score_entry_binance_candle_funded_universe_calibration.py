@@ -60,7 +60,7 @@ def book_leaders(clocks, model, since):
     with threadpool_limits(limits=1):
         estimates = model.predict_proba(universe_rows[SCORE.expansion.FEATURES])
     long, short = estimates[:, 1], estimates[:, 2]
-    offers = universe_rows.assign(p_calibrated_long=long, p_calibrated_short=short, direction_gap=np.abs(long-short),
+    offers = universe_rows.assign(p_calibrated_long=long, p_calibrated_short=short, direction_gap=np.abs(long - short),
                                   probability=np.maximum(long, short), verdict=np.where(long >= short, "LONG", "SHORT"))
     offers = offers.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
     grouped = offers.groupby("signal_at", sort=False)
@@ -99,7 +99,8 @@ def fit_calibration(past, contextual):
     matrix = design(past, means, scales, contextual)
     target = past.net_pct.gt(0.).to_numpy(dtype=float)
     weights = weighted_windows(past).to_numpy()
-    prior = np.zeros(matrix.shape[1]); prior[1] = 1.
+    prior = np.zeros(matrix.shape[1])
+    prior[1] = 1.
     penalty = np.full(len(prior), MIN_CALIBRATION, dtype=float)
 
     def loss(parameters):
@@ -109,7 +110,7 @@ def fit_calibration(past, contextual):
         slope = matrix.T @ (weights * (expit(log_odds) - target)) + penalty * offset
         return value, slope
 
-    fit = minimize(loss, prior, method="L-BFGS-B", jac=True, bounds=[(None, None), (.15, 3.)] + [(None, None)] * (len(prior)-2))
+    fit = minimize(loss, prior, method="L-BFGS-B", jac=True, bounds=[(None, None), (.15, 3.)] + [(None, None)] * (len(prior) - 2))
     if not fit.success:
         raise ValueError(f"Could not fit earlier full-book calibration: {fit.message}")
     return {"coefficients": fit.x.tolist(), "means": means.tolist(), "scales": scales.tolist(), "contextual": contextual}
