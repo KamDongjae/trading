@@ -47,15 +47,16 @@ def prepare(source, existing, sources):
     exact, costs, references = PRIOR.depth.joint.read_tapes()
     if any(settings[key] != value for key, value in costs.items() if key in SCORE.COSTS):
         raise ValueError("Reconstruct only the identical traded-price and funding model")
-    parent, parent_fit = PRIOR.frozen_scores(clocks, exact, costs, references)
+    parent, parent_fit, market = PRIOR.frozen_scores(clocks[TOP.CLOCK], exact, costs, references, include_market=True)
     end = PRIOR.START
     if any(pd.Timestamp(stamp) >= end for stamp in (parent_fit["training"]["last_closed_kst"], parent_fit["latest_calibration_exit_kst"])):
         raise ValueError("The original candidate forecast must be fitted before its 2025 choices")
     model = SCORE.expansion.fit_label_model(earlier, "funded_label")
-    full = CALIBRATION.book_leaders(clocks, model, end)
+    full = CALIBRATION.leaders_from_book(clocks, market, model)
     with threadpool_limits(limits=1):
         arms = model.predict_proba(parent[SCORE.expansion.FEATURES])
-    fixed = parent.drop(columns="cohort").merge(clocks[["signal_at", "scope", "cohort"]], on="signal_at", validate="one_to_one")
+    fixed = parent.drop(columns=["scope", "cohort"], errors="ignore").merge(
+        clocks[["signal_at", "scope", "cohort"]], on="signal_at", validate="one_to_one")
     if not fixed.signal_at.equals(parent.signal_at.reset_index(drop=True)) or not fixed.signal_at.is_unique or len(fixed) != len(full):
         raise ValueError("The original score and full-universe score must choose one candidate on each sealed earlier clock")
     fixed = fixed.assign(verdict=np.where(arms[:, 1] >= arms[:, 2], "LONG", "SHORT"), probability=arms[:, 1:].max(axis=1),
@@ -93,7 +94,8 @@ def price(report, earlier_full):
 
 
 def run():
-    source, source_sha, earlier, held = switch.edge.inputs()
+    source_raw = CALIBRATION.OUT.read_bytes()
+    source, source_sha = json.loads(source_raw), sha256(source_raw).hexdigest()
     baseline_raw = switch.OUT.read_bytes()
     baseline = json.loads(baseline_raw)
     before = switch.load_fixed(source)
@@ -103,6 +105,9 @@ def run():
     report = json.loads(OUT.read_bytes()) if OUT.is_file() else prepare(source, before[0], refs)
     if report["sources"] != refs:
         raise ValueError("The original paired training, later evaluations and sealed extreme extension must remain pinned")
+    _, verified_sha, earlier, held = switch.edge.inputs()
+    if verified_sha != source_sha:
+        raise ValueError("The baseline score calibration changed during the extended preparation")
     fixed, full, settlement = price(report, earlier)
     earlier_subset = earlier.loc[~earlier.signal_at.isin(full.signal_at)]
     projections, diagnostics, trained, _ = switch.choose(earlier_subset, held, source, supplemental=(fixed, full), fixed_sources=before)

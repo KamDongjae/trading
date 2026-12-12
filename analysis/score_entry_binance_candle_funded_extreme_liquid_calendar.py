@@ -62,7 +62,7 @@ def calendar(blocked, observed):
     return chosen, proof
 
 
-def frozen_scores(wide, exact, settings, sources):
+def frozen_scores(wide, exact, settings, sources, *, include_market=False):
     control_blob, origin_blob = (path.read_bytes() for path in (PRIOR.OUT, STUDY.ORIGIN.OUT))
     previous, prior_blend = map(json.loads, (control_blob, origin_blob))
     if (previous["status"] != "settled" or sources["origin_scores_sha256"] != sha256(origin_blob).hexdigest()
@@ -89,13 +89,16 @@ def frozen_scores(wide, exact, settings, sources):
     heads = list(depth.joint.PRIOR)
     if not np.allclose(controls[heads], reproduced[heads], atol=1e-10, rtol=0.):
         raise ValueError("The 2025 probability correction must reproduce the original published scores")
-    fresh = raw.loc[raw.signal_at.isin(wide.signal_at)].assign(
+    available = raw.signal_at.isin(wide.signal_at)
+    if include_market:
+        available &= raw.cohort.eq(STUDY.FRESH.WIDE)
+    fresh = raw.loc[available].assign(
         cohort=COHORT, origin=STUDY.ORIGIN.LIQUID, original_side=None, long_net=np.nan, short_net=np.nan)
     scores = STUDY.fixed_calibration(fresh, fit)
     selected = scores.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True]).drop_duplicates("signal_at")
     audit = {"raw_score_controls": len(rated), "calibrated_score_controls": len(controls), "training": receipt,
              "latest_calibration_exit_kst": fit["latest_prior_exit_kst"], "raw_score_report_sha256": sha256(control_blob).hexdigest()}
-    return selected, audit
+    return (selected, audit, scores) if include_market else (selected, audit)
 
 
 def prepare():

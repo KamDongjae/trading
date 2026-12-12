@@ -57,6 +57,10 @@ def source_calendars(settings, calibration, expanded):
 
 def book_leaders(clocks, model, since):
     universe_rows = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[TOP.CLOCK], since=since, include_turnover=True)
+    return leaders_from_book(clocks, universe_rows, model)
+
+
+def leaders_from_book(clocks, universe_rows, model):
     with threadpool_limits(limits=1):
         estimates = model.predict_proba(universe_rows[SCORE.expansion.FEATURES])
     long, short = estimates[:, 1], estimates[:, 2]
