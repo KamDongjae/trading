@@ -1596,24 +1596,29 @@ def prefill_flow_snapshot(root, paper):
         return {"status": "not_available"}
 
 
-def joint_opportunity_snapshot(root, paper):
-    path = root / "results" / "score_entry_binance_candle_funded_joint_opportunity.json"
+def joint_opportunity_snapshot(root, paper, *, name="joint_opportunity"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{name}.json"
     try:
         report = read_json(path)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         expanded = paper.get("expanded_exit_paper", {}).get("revision")
-        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+        joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (joint is not None and report.get("joint_revision", joint) != joint)):
             return {"status": "source_mismatch"}
 
         def compact(item):
             return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
                     **{key: item[key] for key in ("both_candidates_lost", "other_direction_won", "net_delta_at_same_count_pct",
                                                   "opportunity_brier", "passes_with_same_count_improvement")},
+                    **{key: item[key] for key in ("same_count_joint_both_lost", "net_delta_vs_joint_same_count_pct",
+                                                  "passes_55_and_both_controls") if key in item},
                     "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
 
+        original = report.get("previous_joint_tree_at_55", {})
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
                 "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
-                "original": {name: compact(entry["all"]) for name, entry in report["previous_joint_tree_at_55"].items()},
+                "original": {key: compact(entry["all"]) for key, entry in original.items()},
                 "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
                                               if method != "frozen_2025_rule" else compact(tests)
                                               for method, tests in items.items()} for state, items in book.items()}
@@ -2064,6 +2069,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "four_action_choice": four_action_choice_snapshot(root, report),
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
+                "joint_viability": joint_opportunity_snapshot(root, report, name="joint_viability"),
                 "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
                 "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
                 "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
