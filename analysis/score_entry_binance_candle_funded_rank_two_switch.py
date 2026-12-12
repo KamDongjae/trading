@@ -109,13 +109,17 @@ def choose(offered):
     leaders = offered.loc[offered.native]
     alternate = offered.loc[~offered.native].join(leaders.set_index(keys)[["probability", "expected"]].add_prefix("top_"),
                                                  on=keys, validate="one_to_one")
-    passing = (alternate.probability.ge(TARGET) & alternate.probability.gt(alternate.top_probability)
-               & alternate.expected.gt(0.) & alternate.expected.gt(alternate.top_expected))
+    at_floor = alternate.probability.ge(TARGET)
+    stronger = at_floor & alternate.probability.gt(alternate.top_probability)
+    passing = stronger & alternate.expected.gt(0.) & alternate.expected.gt(alternate.top_expected)
     replacements = alternate.loc[passing, offered.columns]
     swapped = replacements.set_index(keys).index
     keep = ~pd.MultiIndex.from_frame(leaders[keys]).isin(swapped)
+    evidence = {"runner_up_offers": len(alternate), "at_55": int(at_floor.sum()), "at_55_and_higher_win_score": int(stronger.sum()),
+                "pass_both_score_and_profit_gates": int(passing.sum()),
+                "highest_runner_up_win_pct": float(100. * alternate.probability.max()) if len(alternate) else None}
     return {"recalibrated_rank_one": four.top(leaders, ["probability"]),
-            "rank_two_switch": four.top(pd.concat([leaders.loc[keep], replacements]), ["probability"])}
+            "rank_two_switch": four.top(pd.concat([leaders.loc[keep], replacements]), ["probability"])}, evidence
 
 
 def evaluate(scored):
@@ -125,14 +129,16 @@ def evaluate(scored):
         for side, menu in {"all": market, **{side: market.loc[market.verdict.eq(side)] for side in UNIVERSE.SIDE_HEADS}}.items():
             control = four.native_control(menu)
             observed = {}
-            for name, result in choose(menu).items():
+            candidates, evidence = choose(menu)
+            for name, result in candidates.items():
                 entries = result.loc[result.probability.ge(TARGET)]
                 changed = entries.loc[~entries.native]
                 peer = menu.loc[menu.native].set_index(["signal_at", "verdict"]).reindex(pd.MultiIndex.from_frame(changed[["signal_at", "verdict"]]))
                 observed[name] = {**four.compare(control, entries, result),
                                   "replacements_in_same_direction": len(changed),
                                   "delta_on_replaced_same_direction_pct": float((changed.net_pct.to_numpy() - peer.net_pct.to_numpy()).sum())}
-            arms[side] = {"raw_rank_one_at_55": four.metric(control.loc[control.probability.ge(TARGET)]), "comparisons": observed}
+            arms[side] = {"raw_rank_one_at_55": four.metric(control.loc[control.probability.ge(TARGET)]),
+                          "candidate_admission": evidence, "comparisons": observed}
         outcomes[state] = arms
     return outcomes
 

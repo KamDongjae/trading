@@ -1684,10 +1684,11 @@ def rank_two_switch_snapshot(root, paper):
             return {"status": "source_mismatch"}
 
         def compact(group):
-            return {name: {**{key: arm["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
-                           **{key: arm[key] for key in ("replacements_in_same_direction", "delta_on_replaced_same_direction_pct",
-                                                        "net_delta_at_same_count_pct", "passes_with_same_count_improvement")}}
-                    for name, arm in group["comparisons"].items()}
+            comparisons = {name: {**{key: arm["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                                   **{key: arm[key] for key in ("replacements_in_same_direction", "delta_on_replaced_same_direction_pct",
+                                                                "net_delta_at_same_count_pct", "passes_with_same_count_improvement")}}
+                            for name, arm in group["comparisons"].items()}
+            return {**comparisons, "candidate_admission": group.get("candidate_admission", {})}
 
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
                 "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
