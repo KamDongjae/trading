@@ -43,6 +43,11 @@ def assess(rows, arm, cut):
     method = ARMS[arm][0]
     scored = CHOICE.choose(rows, method, TARGET, False)
     chance = rows[f"{arm}_any"]
+    proof = score_portfolio(rows, scored, chance, cut)
+    return {**proof, "opportunity_brier": float((chance - viability.label(rows)).pow(2).mean()) if len(rows) and arm != VETO else None}
+
+
+def score_portfolio(rows, scored, chance, cut):
     admitted = scored.admitted & chance.ge(cut)
     trial = scored.loc[admitted]
     report = CHOICE.measure(rows, scored.assign(admitted=admitted))
@@ -59,7 +64,6 @@ def assess(rows, arm, cut):
             "omit_month_net_delta_vs_joint": omissions, "both_candidates_lost": int(paired_losses.sum()),
             "same_count_joint_both_lost": int((~viability.label(baseline)).sum()),
             "other_direction_won": int((~paired_losses & trial.net_pct.le(0.)).sum()),
-            "opportunity_brier": float((chance - viability.label(rows)).pow(2).mean()) if len(rows) and arm != VETO else None,
             "passes_55_and_both_controls": bool(report["passes_with_same_count_improvement"] and gap > 0. and losses_avoided > 0
                                                and all(value > 0. for value in omissions.values()))}
 
