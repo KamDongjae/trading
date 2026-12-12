@@ -1297,10 +1297,14 @@ def universe_disjoint_validation_snapshot(root, paper):
         if report["status"] != "settled":
             return snapshot
 
+        def score(arm):
+            return {**{key: arm["settled"][key] for key in ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")},
+                    "brier": arm["brier"], "winning_score_higher_pct": arm["score_order"]["score_order_pct"],
+                    "passes_score_win_and_profit": arm["passes_score_win_and_profit"]}
+
         def compact(metrics):
-            arms = {name: {**{key: arm["settled"][key] for key in ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")},
-                           "brier": arm["brier"], "winning_score_higher_pct": arm["score_order"]["score_order_pct"],
-                           "passes_score_win_and_profit": arm["passes_score_win_and_profit"]} for name, arm in metrics["arms"].items()}
+            arms = {name: {**score(arm), "by_side": {side: score(item) for side, item in arm["by_side"].items()}}
+                    for name, arm in metrics["arms"].items()}
             return {"clocks": metrics["clocks"], "arms": arms,
                     "full_net_delta_on_same_clocks_pct": {name: item["delta_net_pct"] for name, item in metrics["full_vs_same_clock"].items()}}
 

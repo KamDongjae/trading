@@ -121,17 +121,21 @@ def prepare(parent, expanded, calibration):
     return report
 
 
+def score_metrics(sample, floor):
+    chosen = sample.loc[sample.probability.ge(floor)]
+    ranked = SCORE.REPLAY.concordance(sample, SCORE.REPLAY.ORDER_CONTEXT)
+    return {"settled": STUDY.AUDIT.quality(chosen)["verified"], "score_order": ranked,
+            "brier": float((sample.probability - sample.net_pct.gt(0.)).pow(2).mean()) if len(sample) else None,
+            "passes_score_win_and_profit": bool(STUDY.frontier.robust_at_cost(chosen) and ranked["ordering_supported"])}
+
+
 def assess(arms, floor):
     def measures(reference):
         metrics = {}
         for name, rows in arms.items():
             sample = rows.loc[reference.index]
-            chosen = sample.loc[sample.probability.ge(floor)]
-            ranked = SCORE.REPLAY.concordance(sample, SCORE.REPLAY.ORDER_CONTEXT)
-            metrics[name] = {"settled": STUDY.AUDIT.quality(chosen)["verified"], "score_order": ranked,
-                             "brier": float((sample.probability - sample.net_pct.gt(0.)).pow(2).mean()) if len(sample) else None,
-                             "passes_score_win_and_profit": bool(STUDY.frontier.robust_at_cost(chosen) and ranked["ordering_supported"]),
-                             "by_side": {side: STUDY.AUDIT.quality(chosen.loc[chosen.verdict.eq(side)])["verified"] for side in ("LONG", "SHORT")}}
+            metrics[name] = {**score_metrics(sample, floor), "by_side": {
+                side: score_metrics(sample.loc[sample.verdict.eq(side)], floor) for side in ("LONG", "SHORT")}}
         full = arms["full"].loc[reference.index]
         admitted = full.loc[full.probability.ge(floor)]
         peers = {name: liquidity.contrast(admitted, arms[name].loc[admitted.index]) for name in ("original", "fixed")} if len(admitted) else {}
@@ -150,11 +154,11 @@ def assess(arms, floor):
 def settle(report, calibration):
     arms = verify_plan(report, calibration)
     plans = {name: [{**row, "original_side": row["verdict"]} for row in rows] for name, rows in report["plan"]["choices"].items()}
-    empty = pd.DataFrame(columns=[*KEYS, *PAYMENTS])
+    empty = arms["original"][KEYS].iloc[:0].assign(**dict.fromkeys(PAYMENTS, np.nan))
     receipts, coverage = TOP.pairs.prices(plans, empty, RECEIPTS, pd.Timestamp(report["observed_at_kst"]))
     paid = {}
     for name, rows in arms.items():
-        cash = rows.join(receipts, on=KEYS, validate="one_to_one")
+        cash = rows.rename_axis(None).join(receipts, on=KEYS, validate="one_to_one")
         paid[name] = cash.assign(net_pct=cash.long_net_pct.where(cash.verdict.eq("LONG"), cash.short_net_pct))
     counts = {name: int(rows.net_pct.notna().sum()) for name, rows in paid.items()}
     complete = all(rows[[*PAYMENTS, "net_pct"]].notna().all(axis=None) for rows in paid.values())
