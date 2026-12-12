@@ -37,20 +37,28 @@ def label(rows):
     return rows[list(CHOICE.PAYOFFS)].gt(0.).any(axis=1)
 
 
-def direct_probability(earlier, offered, fields):
+def fit_direct(earlier, fields):
     y = label(earlier)
     if y.nunique() != 2:
         raise ValueError("The binary opportunity model needs both profitable and unprofitable earlier pairs")
     window_weight = weighted_windows(earlier)
-    past, held = (rows[fields].replace([np.inf, -np.inf], np.nan) for rows in (earlier, offered))
+    past = earlier[fields].replace([np.inf, -np.inf], np.nan)
     lo, hi = past.quantile(.01), past.quantile(.99)
     active = lo.index[hi.gt(lo)]
     medians = past[active].median()
-    train, test = (rows[active].clip(lo[active], hi[active], axis=1).fillna(medians) for rows in (past, held))
+    train = past[active].clip(lo[active], hi[active], axis=1).fillna(medians)
     with threadpool_limits(limits=1):
         scaler = StandardScaler().fit(train, sample_weight=window_weight)
         model = LogisticRegression(C=.08, max_iter=400).fit(scaler.transform(train), y, sample_weight=window_weight)
-        return pd.Series(model.predict_proba(scaler.transform(test))[:, 1], index=offered.index)
+    return {"fields": list(active), "lower": lo[active], "upper": hi[active], "median": medians, "scaler": scaler, "model": model}
+
+
+def predict_direct(fitted, offered):
+    test = (offered[fitted["fields"]].replace([np.inf, -np.inf], np.nan)
+            .clip(fitted["lower"], fitted["upper"], axis=1).fillna(fitted["median"]))
+    with threadpool_limits(limits=1):
+        result = fitted["model"].predict_proba(fitted["scaler"].transform(test))[:, 1]
+    return pd.Series(result, index=offered.index)
 
 
 def replace_opportunity(rows, method, chance):
@@ -60,7 +68,7 @@ def replace_opportunity(rows, method, chance):
     scale = chance / any_win
     adjusted = {f"{method}_{key}": rows[f"{BASE}_{key}"] * scale for key in ("long", "short", "both")}
     implied = adjusted[f"{method}_long"] + adjusted[f"{method}_short"] - adjusted[f"{method}_both"]
-    if not np.allclose(implied, chance, rtol=0., atol=1e-10):
+    if not np.allclose(implied.to_numpy(dtype=float), chance.to_numpy(dtype=float), rtol=0., atol=1e-10):
         raise ValueError("The three possible paid outcomes must sum to the new opportunity probability")
     return rows.assign(**adjusted, **{f"{method}_any": chance})
 
@@ -69,7 +77,7 @@ def forecasts(earlier, offered, original=None):
     fixed = CHOICE.forecast(CHOICE.fit(earlier) if original is None else original, offered)
     scored = fixed.assign(**{f"{BASE}_any": OPPORTUNITY(fixed)})
     for method, fields in INPUTS.items():
-        scored = replace_opportunity(scored, method, direct_probability(earlier, offered, fields))
+        scored = replace_opportunity(scored, method, predict_direct(fit_direct(earlier, fields), offered))
     return scored
 
 
@@ -142,13 +150,9 @@ def evaluate(rows, rules):
     return result
 
 
-def run():
+def study_book(plan):
     raw, extra = (path.read_bytes() for path in (PRIOR.OUT, CONTEXT.rare.OUT))
     source, archive = map(json.loads, (raw, extra))
-    parent = SHADOW.load(joblib.load(SHADOW.universe.PLAN)["metadata"])
-    if parent is None:
-        raise ValueError("Use the registered two-leader predictor as the unchanged comparison")
-    plan = parent["metadata"]
     if (sha256(raw).hexdigest() != plan["directional_source_sha256"] or sha256(extra).hexdigest() != plan["replay_sha256"]
             or archive["sources"]["directional"] != plan["directional_source_sha256"]
             or any(report["status"] != "settled" or any(plan[k] != report[k] for k in SHADOW.universe.COSTS)
@@ -162,13 +166,22 @@ def run():
     fit = SCORE.fit_receipt(earlier, cutoff)
     if fit != plan["fit"] or set(held.calendar) != set(PRIOR.CALENDARS[1:]) or held.signal_at.lt(cutoff).any():
         raise ValueError("The development set must precede both unchanged 2026 evaluation calendars")
+    return source, earlier, held
+
+
+def run():
+    parent = SHADOW.load(joblib.load(SHADOW.universe.PLAN)["metadata"])
+    if parent is None:
+        raise ValueError("Use the registered two-leader predictor as the unchanged comparison")
+    plan = parent["metadata"]
+    source, earlier, held = study_book(plan)
     walked, receipts = walk(earlier)
     rules = learn(walked)
     tested = forecasts(earlier, held, original=parent["model"])
     results = {name: evaluate(rows, rules) for name, rows in tested.groupby("calendar")}
     passes = [state for state in rules if all(part[state]["frozen_2025_rule"]["passes_55_and_both_controls"] for part in results.values())]
     write_json(OUT, {**{key: source[key] for key in ("revision", "expanded_revision", *SHADOW.universe.COSTS)}, "status": "settled",
-                     "observed_at_kst": kst_now().isoformat(), "joint_revision": plan["revision"], "fit": fit,
+                     "observed_at_kst": kst_now().isoformat(), "joint_revision": plan["revision"], "fit": plan["fit"],
                      "sources": {key: plan[key] for key in ("directional_source_sha256", "replay_sha256")},
                      "out_of_time_2025_fits": receipts, "rules_from_2025": rules, "heldout_results": results,
                      "passes_both_calendars_by_regime": passes,

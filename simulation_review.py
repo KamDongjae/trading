@@ -1656,6 +1656,23 @@ def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_dir
         return {"status": "not_available"}
 
 
+def joint_viability_paper_snapshot(paper):
+    joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
+    observer = joint.get("viability_observer", {"status": "not_registered"})
+    if observer["status"] != "observing":
+        return observer
+
+    def compact(group):
+        return {**{key: group[key] for key in ("decisions", "funded_pairs", "original_brier", "trial_brier")},
+                **{name: {**{key: group[name]["verified"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                          **{key: group[name][key] for key in ("booked", "due_without_both_funded", "passes_55_net_and_order")},
+                          "winning_score_higher_pct": group[name]["score_order"]["score_order_pct"]}
+                   for name in ("original_075", "trial_075")}}
+
+    return {**{key: observer[key] for key in ("status", "mode", "revision", "registered_at_kst", "latest")},
+            "overall": compact(observer["overall"]), "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
+
+
 def rank_two_replay_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_rank_two_replay.json"
     try:
@@ -2070,6 +2087,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
                 "joint_viability": joint_opportunity_snapshot(root, report, name="joint_viability"),
+                "joint_viability_paper": joint_viability_paper_snapshot(report),
                 "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
                 "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
                 "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
