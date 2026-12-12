@@ -1404,6 +1404,37 @@ def direction_pair_choice_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def extreme_direction_pair_training_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_direction_pair_training.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "calendar": report["calendar"],
+                    "verified_by_side": report.get("verified_by_side", {}), "reused_receipts": report.get("reused_receipts", 0)}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "net_delta_at_same_count_pct": row["net_delta_at_same_count_pct"],
+                           "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "passes_with_same_count_improvement": row["passes_with_same_count_improvement"]} for name, row in arms.items()}
+
+        return {**snapshot, "fit": report["fit"], "rules_from_2025": report["rules_from_2025"], "prior_out_of_time": report["prior_out_of_time"],
+                "passes_both_recorded_2026_cohorts": report["passes_both_recorded_2026_cohorts"],
+                "passes_both_halves_of_2026": report.get("passes_both_halves_of_2026", []),
+                "before_extension": {state: compact(rows) for state, rows in report["before_extension"].items()},
+                "by_cohort": {name: {state: {"clocks": rows["raw_55"]["clocks"], "methods": compact(rows)}
+                                     for state, rows in group["by_regime"].items() if state in ("surge", "crash")}
+                              for name, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1762,6 +1793,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "directional_calibration": directional_calibration_snapshot(root, report),
                 "directional_rescore": directional_rescore_snapshot(root, report),
                 "direction_pair_choice": direction_pair_choice_snapshot(root, report),
+                "extreme_direction_pair_training": extreme_direction_pair_training_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
