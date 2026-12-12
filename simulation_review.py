@@ -1281,6 +1281,36 @@ def universe_expected_net_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def universe_disjoint_validation_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_disjoint_validation.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        calibrated = paper.get("calibrated_universe_paper", {}).get("revision")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (calibrated is not None and calibrated != report["paper_calibration_revision"])):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "calendars_by_regime": report["calendar_availability"]["reserved"], "verified_clocks": report.get("verified_clocks", {})}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(metrics):
+            arms = {name: {**{key: arm["settled"][key] for key in ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")},
+                           "brier": arm["brier"], "winning_score_higher_pct": arm["score_order"]["score_order_pct"],
+                           "passes_score_win_and_profit": arm["passes_score_win_and_profit"]} for name, arm in metrics["arms"].items()}
+            return {"clocks": metrics["clocks"], "arms": arms,
+                    "full_net_delta_on_same_clocks_pct": {name: item["delta_net_pct"] for name, item in metrics["full_vs_same_clock"].items()}}
+
+        return {**snapshot, "passes_both_halves_by_regime": report["passes_both_halves_by_regime"],
+                "by_scope": {scope: {"all": compact(group["all"]), "by_regime": {state: compact(item) for state, item in group["by_regime"].items()}}
+                             for scope, group in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1635,6 +1665,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
                 "expanded_universe": expanded_universe_snapshot(root, report),
                 "universe_calibration": universe_calibration_snapshot(root, report),
+                "universe_disjoint_validation": universe_disjoint_validation_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
