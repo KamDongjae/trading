@@ -1642,6 +1642,8 @@ def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_dir
             clock = item["on_original_same_clocks"]
             return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
                     **{key: item[key] for key in ("exclusive_cases", "exclusive_direction_accuracy_pct", "passes_with_same_count_improvement")},
+                    **{key: item[key] for key in ("disagreements", "baseline_eligible_disagreements", "changed_below_55",
+                                                  "passes_55_net_score_and_same_clock_gain") if key in item},
                     "winning_score_higher_pct": item["score_order"]["score_order_pct"],
                     "same_clock": {key: clock[key] for key in ("net_delta_pct", "loss_to_win", "win_to_loss", "changed_direction")}}
 
@@ -2093,6 +2095,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
                 "joint_regime_phase": joint_exclusive_direction_snapshot(root, report, name="joint_regime_phase"),
                 "joint_carry": joint_exclusive_direction_snapshot(root, report, name="joint_carry"),
+                "joint_disagreement": joint_exclusive_direction_snapshot(root, report, name="joint_disagreement"),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
