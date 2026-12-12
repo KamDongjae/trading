@@ -33,11 +33,18 @@ def tapes(paid):
     requests_table = paid[["contract", "ticker", "signal_at"]].drop_duplicates()
     btc = requests_table[["signal_at"]].drop_duplicates().assign(contract="BTCUSDT", ticker="BTC")
     requested = pd.concat([requests_table, btc], ignore_index=True)
+    catalog_path = funding.ARCHIVE.ROOT / "history_binance" / "_symbols.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
+    coin_contracts = {}
+    for contract, metadata in catalog.items():
+        coin_contracts.setdefault(metadata["coin"], set()).add(contract)
     local, months = {}, set()
     for contract, rows in requested.groupby("contract"):
         if rows.ticker.nunique() != 1:
             raise ValueError("Funding history must use each exact original USD-M contract")
-        rates = funding.local_rates(rows.ticker.iat[0])
+        coin = rows.ticker.iat[0]
+        rates = (funding.local_rates(coin) if coin_contracts.get(coin) == {contract}
+                 else pd.Series(dtype=float, index=pd.DatetimeIndex([])))
         local[contract] = rates
         needed = rows.signal_at if rates.empty else rows.loc[rows.signal_at.lt(rates.index.min() + LOOKBACK), "signal_at"]
         utc = needed - funding.KST
@@ -91,7 +98,7 @@ def prior_features(tape, signals, entries, exits, sign):
         intervals = history[stop - 3:stop].to_series().diff().dropna()
         recent = intervals.iat[-1]
         projected = last_stamp + recent
-        stable = (intervals.max() - intervals.min()) <= pd.Timedelta(minutes=1) and projected >= signals[i]
+        stable = recent >= HOUR and (intervals.max() - intervals.min()) <= pd.Timedelta(minutes=1) and projected >= signals[i]
         if not stable:
             continue
         values["regular_interval"][i] = 1.
@@ -126,6 +133,7 @@ def run():
         raise ValueError("Use the existing frozen joint price and direction predictor")
     plan = parent["metadata"]
     if (plan["directional_source_sha256"] != sha256(directional_raw).hexdigest() or plan["replay_sha256"] != sha256(rare_raw).hexdigest()
+            or rare["sources"]["directional"] != plan["directional_source_sha256"] or plan["expanded_revision"] != source["expanded_revision"]
             or any(item["status"] != "settled" or any(plan[key] != item[key] for key in SHADOW.universe.COSTS) for item in (source, rare))):
         raise ValueError("Preserve the same archives and funded-cost labels for both direction scores")
     paid = CONTEXT.observations(source, rare)
@@ -148,9 +156,17 @@ def run():
         markets = {"all": group, **{state: group.loc[group.market_regime.eq(state)] for state in SCORE.STATES}}
         results[calendar] = {state: {method: {f"{floor:.2f}": exclusive.compare(sample, method, floor) for floor in FLOORS}
                                      for method in (BASE, *METHODS)} for state, sample in markets.items()}
-    passing = {state: [f"{method}/{floor:.2f}" for method in METHODS[1:] for floor in FLOORS if all(
-        (record := item[state][method][f"{floor:.2f}"])["passes_with_same_count_improvement"]
-        and record["on_original_same_clocks"]["net_delta_pct"] > 0. for item in results.values())] for state in SCORE.STATES}
+    def beats_without_carry(arms, method, cut):
+        candidate = arms[method][cut]
+        changed = candidate["on_original_same_clocks"]
+        control = arms[METHODS[0]][cut]["on_original_same_clocks"]
+        omissions = changed["omit_month_net_delta_pct"]
+        return (candidate["passes_with_same_count_improvement"] and changed["net_delta_pct"] > control["net_delta_pct"]
+                and all(delta > control["omit_month_net_delta_pct"][month] for month, delta in omissions.items()))
+
+    passing = {state: [f"{method}/{floor:.2f}" for method in METHODS[1:] for floor in FLOORS
+                       if all(beats_without_carry(item[state], method, f"{floor:.2f}") for item in results.values())]
+               for state in SCORE.STATES}
     coverage = {calendar: {"clocks": len(group), "both_prior_rates": int((group.long_funding_known.eq(1.) & group.short_funding_known.eq(1.)).sum()),
                            "btc_prior_visible": int(group.btc_prior_visible.sum()),
                            "both_intervals_inferred": int((group.long_regular_interval.eq(1.) & group.short_regular_interval.eq(1.)).sum())}

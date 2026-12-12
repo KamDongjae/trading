@@ -1643,7 +1643,7 @@ def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_dir
         training = {year: report[f"fit_{year}"] for year in ("2024", "2025")} if name == "joint_2024_transfer" else report["fit"]
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": training,
                 "joint_revision": report["joint_revision"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
-                **{key: report[key] for key in ("phase_coverage",) if key in report},
+                **{key: report[key] for key in ("phase_coverage", "funding_coverage") if key in report},
                 "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
                                               for method, tests in items.items()} for state, items in book.items()}
                                 for name, book in report["heldout_results"].items()}}
@@ -2068,6 +2068,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
                 "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
                 "joint_regime_phase": joint_exclusive_direction_snapshot(root, report, name="joint_regime_phase"),
+                "joint_carry": joint_exclusive_direction_snapshot(root, report, name="joint_carry"),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
