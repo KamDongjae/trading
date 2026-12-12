@@ -1475,6 +1475,38 @@ def direction_pair_stops_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def direction_tail_budget_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_tail_budget.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(row):
+            return {**{key: row["paid"][key] for key in ("n", "win_pct", "mean_net_pct", "losses_at_least_8_pct")},
+                    "matched_raw_severe_losses": row["matched_raw"]["losses_at_least_8_pct"],
+                    **{key: row[key] for key in ("severe_losses_avoided", "net_delta_at_same_count_pct", "tail_brier", "passes_profit_win_tail_and_score")},
+                    "tail_score_order_pct": row["tail_order"]["score_order_pct"], "win_score_order_pct": row["win_score_order"]["score_order_pct"]}
+
+        def context(row):
+            return {"all_55_entries": {key: row["all_55_entries"][key] for key in ("n", "win_pct", "mean_net_pct", "losses_at_least_8_pct")},
+                    "matched_risk_rank": {name: compact(candidate) for name, candidate in row["matched_risk_rank"].items()},
+                    "prior_cut_comparisons": {name: compact(candidate) for name, candidate in row["prior_cut_comparisons"].items()},
+                    "earlier_rule": compact(row["earlier_rule"]) if "earlier_rule" in row else None}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "exact_training_clocks": report["exact_training_clocks"],
+                "prior_out_of_time_entries": report["prior_out_of_time_entries"], "calibration_by_regime_side": report["calibration_by_regime_side"],
+                "rules_from_2025": report["rules_from_2025"], "passes_both_calendars_by_regime_side": report["passes_both_calendars_by_regime_side"],
+                "exploratory_matched_rank": {name: {key: compact(row) for key, row in result["all"].items()}
+                                             for name, result in report.get("rank_diagnostics", {}).get("results", {}).items()},
+                "by_calendar": {name: {"contexts": {key: context(row) for key, row in result["contexts"].items()},
+                                       "prior_rules_pooled": result["prior_rules_pooled"]} for name, result in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1835,6 +1867,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_pair_choice": direction_pair_choice_snapshot(root, report),
                 "extreme_direction_pair_training": extreme_direction_pair_training_snapshot(root, report),
                 "direction_pair_stops": direction_pair_stops_snapshot(root, report),
+                "direction_tail_budget": direction_tail_budget_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
