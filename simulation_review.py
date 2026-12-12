@@ -1611,7 +1611,7 @@ def joint_opportunity_snapshot(root, paper, *, name="joint_opportunity"):
             return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
                     **{key: item[key] for key in ("both_candidates_lost", "other_direction_won", "net_delta_at_same_count_pct",
                                                   "opportunity_brier", "passes_with_same_count_improvement")},
-                    **{key: item[key] for key in ("same_count_joint_both_lost", "net_delta_vs_joint_same_count_pct",
+                    **{key: item[key] for key in ("same_count_joint_both_lost", "net_delta_vs_joint_same_count_pct", "losses_avoided_vs_joint",
                                                   "passes_55_and_both_controls") if key in item},
                     "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
 
@@ -2106,6 +2106,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
                 "joint_viability": joint_opportunity_snapshot(root, report, name="joint_viability"),
+                "joint_combination": joint_opportunity_snapshot(root, report, name="joint_combination"),
                 "joint_viability_paper": joint_viability_paper_snapshot(report),
                 "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
                 "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
