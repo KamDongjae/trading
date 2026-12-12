@@ -1316,14 +1316,18 @@ def universe_protective_exit_snapshot(root, paper):
         return {"status": "not_available"}
 
 
-def universe_paired_switch_snapshot(root, paper):
-    path = root / "results" / "score_entry_binance_candle_funded_universe_paired_switch.json"
+def universe_paired_switch_snapshot(root, paper, study="universe_paired_switch"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
     try:
         report = read_json(path)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         expanded = paper.get("expanded_exit_paper", {}).get("revision")
         if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
             return {"status": "source_mismatch"}
+        details = {key: report[key] for key in ("calendar_availability", "funding_coverage", "previous_pair_support", "previous_switches") if key in report}
+        base = {"status": report["status"], "source": path.relative_to(root).as_posix(), **details}
+        if "heldout_results" not in report:
+            return base
 
         def scores(items):
             return {name: {**{key: result["selected"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
@@ -1331,7 +1335,7 @@ def universe_paired_switch_snapshot(root, paper):
                            "score_order_pct": result["score_order"]["score_order_pct"], "passed": result["passed"]}
                     for name, result in items.items()}
 
-        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"]["time"],
+        return {**base, "training": report["training"]["time"],
                 "pair_support_by_regime": report["training"]["context"], "test_clocks": report["test_clocks"],
                 "blocked_by_earlier_support": len(report.get("blocked_by_earlier_support", [])),
                 "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
@@ -1634,6 +1638,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
+                "extreme_paired_training": universe_paired_switch_snapshot(root, report, "extreme_paired_training"),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "2026_extreme_scores": extreme_score_snapshot(root, report),

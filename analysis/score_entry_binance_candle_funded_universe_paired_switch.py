@@ -91,9 +91,18 @@ def learn(past, held, weights):
     return (outcome[:, 2] - outcome[:, 0], pnl.predict(future), evidence)
 
 
-def choose(earlier_full, held_full, source):
-    earlier_fixed, test_fixed, hashes = load_fixed(source)
+def choose(earlier_full, held_full, source, *, supplemental=None, fixed_sources=None):
+    earlier_fixed, test_fixed, hashes = load_fixed(source) if fixed_sources is None else fixed_sources
+    if supplemental is not None:
+        extra_fixed, extra_full = supplemental
+        earlier_fixed = pd.concat([earlier_fixed, extra_fixed], ignore_index=True)
+        earlier_full = pd.concat([earlier_full, extra_full], ignore_index=True)
+        if not earlier_fixed.signal_at.is_unique or not earlier_full.signal_at.is_unique:
+            raise ValueError("Supplemental pairs must add distinct earlier clocks")
     back = pairs(earlier_fixed, earlier_full.loc[earlier_full.signal_at.isin(earlier_fixed.signal_at)])
+    back = back.sort_values("timestamp")
+    if back.timestamp.shift(-1).lt(back.complete_at).any():
+        raise ValueError("Earlier paired comparisons cannot overlap another four-hour training clock")
     held = pairs(test_fixed, held_full)
     cutoff = SCORE.REPLAY.BEFORE_2026
     receipt = SCORE.fit_receipt(back, cutoff)
@@ -125,9 +134,7 @@ def choose(earlier_full, held_full, source):
     return projections, diagnostics, {"time": receipt, "fixed_calibration": fixed_fit, "context": context}, hashes
 
 
-def run():
-    source, source_hash, earlier, held = edge.inputs()
-    projections, diagnostics, fitted, archives = choose(earlier, held, source)
+def assess(projections):
     baseline = projections["fixed_calibrated"]
     results = {}
     for scope, rows in baseline.groupby("scope"):
@@ -139,17 +146,29 @@ def run():
     for state in SCORE.STATES:
         tests = [result["by_regime"][state] for result in results.values() if state in result["by_regime"]]
         passed[state] = [name for name in MODELS[1:] if len(tests) >= 2 and all(item[name]["passed"] for item in tests)]
+    return results, passed
+
+
+def records(projections, diagnostics, results, passed):
     fields = [*CALIBRATION.TOP.CLOCK, "scope", "cohort", *IDENTITY]
     diagnostics_fields = ["signal_at", "scope", "market_regime", "predicted_win_gain", "predicted_capped_net_gain", "model_candidate",
                           "earlier_regime_supported", "switch_to_full"]
     blocked = diagnostics.loc[diagnostics.model_candidate & ~diagnostics.earlier_regime_supported]
     blocked_fields = ["signal_at", "market_regime", "contract", "verdict", "net_pct", "fixed_net_pct"]
+    return {"heldout_results": results, "passes_all_eligible_samples_by_regime": passed,
+            "switch_forecasts": STUDY.settlement.records(diagnostics, diagnostics_fields),
+            "blocked_by_earlier_support": STUDY.settlement.records(blocked, blocked_fields),
+            "settled_choices": {name: STUDY.settlement.records(frame, fields) for name, frame in projections.items()}}
+
+
+def run():
+    source, source_hash, earlier, held = edge.inputs()
+    projections, diagnostics, fitted, archives = choose(earlier, held, source)
+    results, passed = assess(projections)
     write_json(OUT, {**{k: source[k] for k in ("revision", "expanded_revision", *SCORE.COSTS)}, "status": "settled",
                      "observed_at_kst": kst_now().isoformat(), "calibration_sha256": source_hash, "paid_sources": archives,
-                     "training": fitted, "test_clocks": len(held), "return_cap_for_training_pct": RETURN_CAP, "heldout_results": results,
-                     "passes_all_eligible_samples_by_regime": passed, "switch_forecasts": STUDY.settlement.records(diagnostics, diagnostics_fields),
-                     "blocked_by_earlier_support": STUDY.settlement.records(blocked, blocked_fields),
-                     "settled_choices": {name: STUDY.settlement.records(frame, fields) for name, frame in projections.items()},
+                     "training": fitted, "test_clocks": len(held), "return_cap_for_training_pct": RETURN_CAP,
+                     **records(projections, diagnostics, results, passed),
                      "protocol": "Match the earlier liquid incumbent and full-book leader by signal clock. Keep the same exact funded costs. "
                                  "Calibrate the incumbent score on pre-2026 pairs, accounting for the quarter sample of earlier low-score agreements. "
                                  "Estimate the difference between correcting and spoiling a win and the conditional net change clipped only during training. "
