@@ -1,0 +1,250 @@
+"""Seal joint Binance USD-M direction forecasts and settle them against the funded paper book."""
+
+from hashlib import sha256
+from io import BytesIO
+import json
+
+import joblib
+import numpy as np
+import pandas as pd
+
+import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_universe_calibration_paper as universe
+from score_entry_net_policy_audit import ROOT, TARGET, kst_now
+
+
+PLAN = ROOT / "results/.cache/binance_joint_direction_shadow.joblib"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_calibrated_joint_direction (
+    revision TEXT NOT NULL,
+    universe_revision TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    fill_at TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    long_contract TEXT NOT NULL,
+    short_contract TEXT NOT NULL,
+    forecast TEXT NOT NULL,
+    PRIMARY KEY (revision, signal_at),
+    FOREIGN KEY (universe_revision, signal_at) REFERENCES paper_calibrated_universe_pair(revision, signal_at),
+    CHECK (signal_at <= decided_at AND decided_at < fill_at)
+);
+"""
+FIELDS = ("long_expected_net", "short_expected_net", *(f"joint_{model}_{side}" for model in ("linear", "tree")
+                                                       for side in ("long", "short", "both")))
+ARMS = {"joint_tree": ("joint_tree", False), "joint_tree_positive_net": ("joint_tree", True),
+        "joint_linear": ("joint_linear", False), "joint_linear_positive_net": ("joint_linear", True)}
+
+
+def load(parent, path=PLAN):
+    if not path.is_file():
+        return None
+    saved = joblib.load(path)
+    meta = saved["metadata"]
+    if (meta["revision"] != universe.identity(meta) or meta["universe_revision"] != parent["revision"]
+            or meta["expanded_revision"] != parent["expanded_revision"] or any(meta[key] != parent[key] for key in universe.COSTS)
+            or meta["arms"] != {arm: list(rule) for arm, rule in ARMS.items()} or meta["score_floor"] != TARGET
+            or meta["model_sha256"] != sha256(saved["model_bytes"]).hexdigest()):
+        raise ValueError("Use the frozen joint forecast with its original directional leaders, policy rules and costs")
+    return {"metadata": meta, "model": joblib.load(BytesIO(saved["model_bytes"]))}
+
+
+def register(parent, *, path=PLAN, now=kst_now):
+    from score_entry_binance_candle_funded_direction_market_context import CHOICE, PRIOR, SCORE, observations, rare
+
+    if path.is_file():
+        return load(parent, path)
+    paid_raw, replay_raw = PRIOR.OUT.read_bytes(), rare.OUT.read_bytes()
+    paid, replay = json.loads(paid_raw), json.loads(replay_raw)
+    source_sha = sha256(paid_raw).hexdigest()
+    if (replay["sources"]["directional"] != source_sha
+            or any(report["status"] != "settled" or report["expanded_revision"] != parent["expanded_revision"]
+                   or any(report[key] != parent[key] for key in universe.COSTS) for report in (paid, replay))):
+        raise ValueError("Freeze the settled historical forecasts with the original leaders and four-hour costs")
+    rows = observations(paid, replay)
+    before = SCORE.REPLAY.BEFORE_2026
+    expected = PRIOR.PARSE(pd.DataFrame(replay["predictions"])).sort_values("signal_at").reset_index(drop=True)
+    earlier = rows.calendar.eq("prior_2025")
+    held = rows.calendar.eq("earlier_2026") & rows.signal_at.isin(expected.signal_at)
+    paired = CHOICE.pair(CHOICE.rescore.inputs(rows.loc[earlier | held]))
+    training = paired.loc[paired.calendar.eq("prior_2025")]
+    if SCORE.fit_receipt(training, before) != replay["fit"]:
+        raise ValueError("Reconstruct the same fully settled earlier clock pairs")
+    model = CHOICE.fit(training)
+    check = CHOICE.forecast(model, paired.loc[paired.calendar.eq("earlier_2026")]).reset_index(drop=True)
+    identity_fields = [*CHOICE.CLOCK, "long_contract", "short_contract", "long_probability", "short_probability", *CHOICE.PAYOFFS]
+    if not check[identity_fields].equals(expected[identity_fields]) or not np.allclose(
+            check[list(FIELDS)], expected[list(FIELDS)], rtol=0., atol=1e-10):
+        raise ValueError("The registered model must reproduce all historical held-out forecasts")
+    serialized = BytesIO()
+    joblib.dump(model, serialized, compress=3)
+    model_bytes = serialized.getvalue()
+    meta = {**{key: parent[key] for key in universe.COSTS}, "universe_revision": parent["revision"],
+            "expanded_revision": parent["expanded_revision"], "fit": replay["fit"], "historical_replay_clocks": len(check),
+            "directional_source_sha256": source_sha, "replay_sha256": sha256(replay_raw).hexdigest(),
+            "registered_at_kst": now().isoformat(), "model_sha256": sha256(model_bytes).hexdigest(),
+            "arms": {arm: list(rule) for arm, rule in ARMS.items()}}
+    meta["revision"] = universe.identity(meta)
+    storage.save_once(path, {"metadata": meta, "model_bytes": model_bytes})
+    return load(parent, path)
+
+
+def closed_inputs(parent, leaders, closed, signal, read_flow):
+    from score_entry_binance_candle_funded_direction_pair_choice import pair, rescore
+
+    rows = closed.set_index("contract", verify_integrity=True)
+    features = list(rescore.SCORE.expansion.FEATURES)
+    additions = ("trend_efficiency4", "trend_efficiency24", "atr_pct", *rescore.liquidity.ADD_FIELDS)
+    histories = {contract: rescore.measurements(read_flow(contract, signal, hours=72, min_hours=26))
+                 for contract in dict.fromkeys(row["contract"] for row in leaders)}
+    offers = []
+    for leader in leaders:
+        contract, side = leader["contract"], leader["verdict"]
+        candidate = rows.loc[contract]
+        history = histories[contract]
+        if (candidate.signal_at != signal or candidate.market_regime != leader["market_regime"]
+                or candidate.ticker != leader["ticker"] or history.index[-1] != signal - pd.Timedelta(hours=1)
+                or leader["sealed_at"] != parent["decided_at"]):
+            raise ValueError("Each joint input needs the same closed hour, contract and seal as its raw directional leader")
+        latest = history.iloc[-1]
+        offers.append({"signal_at": signal, "timestamp": pd.Timestamp(leader["fill_at"]), "complete_at": pd.Timestamp(leader["complete_at"]),
+                       "block_start": signal.to_period("M").start_time, "market_regime": leader["market_regime"],
+                       "contract": contract, "ticker": leader["ticker"], "verdict": side,
+                       "probability": leader["probability"], "net_pct": np.nan,
+                       "calendar": "forward", "scope": "forward", "cohort": "forward",
+                       **candidate[features].to_dict(), **latest[list(additions)].to_dict(),
+                       **{key: latest[f"{side.lower()}_{key}"] for key in rescore.liquidity.SIDE_FIELDS},
+                       "log_quote_volume": np.log(candidate.typical),
+                       "prior_log_odds": float(rescore.offsets(pd.Series([leader["probability"]])).iat[0]),
+                       **{f"regime_{state}": float(leader["market_regime"] == state) for state in rescore.SCORE.STATES}})
+    return pair(pd.DataFrame(offers)).iloc[[0]]
+
+
+def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
+    from score_entry_binance_candle_funded_direction_pair_choice import forecast
+
+    meta = plan["metadata"]
+    key = meta["revision"], signal.isoformat()
+
+    def saved():
+        return db.execute("SELECT decided_at FROM paper_calibrated_joint_direction WHERE revision=? AND signal_at=?", key).fetchone()
+
+    existing = saved()
+    if existing is not None:
+        return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"]}
+    entry = signal + pd.Timedelta(minutes=meta["entry_delay_minutes"])
+    if not pd.Timestamp(meta["registered_at_kst"]) < signal <= now() < entry:
+        return {"status": "outside_publication_window"}
+    pair_seal = db.execute("SELECT decided_at FROM paper_calibrated_universe_pair WHERE revision=? AND signal_at=?",
+                           (parent["revision"], key[1])).fetchone()
+    if pair_seal is None:
+        return {"status": "missing_raw_pair"}
+    leaders = [db.execute("""SELECT * FROM calibrated_paper_signal
+                             WHERE revision=? AND signal_at=? AND verdict=? AND admitted=0""",
+                          (universe.side_revision(parent, side), key[1], side)).fetchone() for side in universe.SIDE_HEADS]
+    exit_at = entry + pd.Timedelta(minutes=meta["hold_minutes"])
+    if any(row is None or row["fill_at"] != entry.isoformat() or row["complete_at"] != exit_at.isoformat() for row in leaders):
+        raise ValueError("Both raw directional leaders need the original paper fill and exit clocks")
+    data = closed_inputs(pair_seal, leaders, closed, signal, read_flow)
+    predicted = forecast(plan["model"], data).iloc[0]
+    payload = json.dumps({field: float(predicted[field]) for field in FIELDS}, allow_nan=False)
+    checked = max(exchange_clock(), pd.Timestamp(pair_seal["decided_at"]))
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        decided = max(now(), checked)
+        if decided < entry:
+            db.execute("INSERT OR IGNORE INTO paper_calibrated_joint_direction VALUES (?,?,?,?,?,?,?,?)",
+                       (key[0], parent["revision"], key[1], entry.isoformat(), decided.isoformat(), predicted.long_contract,
+                        predicted.short_contract, payload))
+        existing = saved()
+    if existing is None:
+        return {"status": "missed_paper_fill"}
+    return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"]}
+
+
+def paired_book(db, plan, parent, sides, observed):
+    meta = plan["metadata"]
+    raw = pd.read_sql_query("""SELECT s.*, p.decided_at AS raw_decided_at
+                              FROM paper_calibrated_joint_direction s LEFT JOIN paper_calibrated_universe_pair p
+                              ON s.universe_revision=p.revision AND s.signal_at=p.signal_at
+                              WHERE s.revision=? ORDER BY s.signal_at""", db, params=(meta["revision"],))
+    for key in ("signal_at", "fill_at", "decided_at", "raw_decided_at"):
+        raw[key] = pd.to_datetime(raw[key], format="ISO8601")
+    if (not raw.universe_revision.eq(parent["revision"]).all() or not raw.raw_decided_at.le(raw.decided_at).all()
+            or not raw.decided_at.lt(raw.fill_at).all() or not raw.signal_at.gt(pd.Timestamp(meta["registered_at_kst"])).all()):
+        raise ValueError("Compare only immutable joint forecasts sealed after registration and before their original fill")
+    offer = raw.drop(columns="forecast").join(pd.DataFrame.from_records(raw.forecast.map(json.loads), columns=FIELDS))
+    if not np.isfinite(offer[list(FIELDS)].to_numpy(dtype=float)).all():
+        raise ValueError("Every sealed forecast needs all of its original probabilities and projected payouts")
+    offer = offer.loc[offer.decided_at.le(observed)].copy()
+    offer["timestamp"] = offer.fill_at
+    offer["block_start"] = offer.signal_at.dt.to_period("M").dt.start_time
+    offer["complete_at"] = offer.timestamp + pd.Timedelta(minutes=meta["hold_minutes"])
+    for side, book in sides.items():
+        label = side.lower()
+        rows = book.set_index("signal_at", verify_integrity=True).reindex(offer.signal_at).set_axis(offer.index)
+        if (not offer[f"{label}_contract"].eq(rows.contract).all() or not rows.timestamp.eq(offer.timestamp).all()
+                or not rows.complete_at.eq(offer.complete_at).all() or not rows.sealed_at.eq(offer.raw_decided_at).all()):
+            raise ValueError("Each forward payout must belong to the original sealed leader and shared clock")
+        if side == "LONG":
+            offer["market_regime"] = rows.market_regime
+        elif not offer.market_regime.eq(rows.market_regime).all():
+            raise ValueError("The two settled directions must share their original market regime")
+        offer[f"{label}_ticker"] = rows.ticker
+        offer[f"{label}_probability"] = rows.probability
+        complete = offer.complete_at.le(observed) & rows.settled_at.le(observed)
+        offer[f"{label}_net_pct"] = rows.net_pct.where(complete)
+    return offer
+
+
+def summarize(db, plan, parent, sides, observed):
+    from score_entry_binance_candle_funded_direction_pair_choice import SCORE, STUDY, choose
+
+    if set(sides) != set(universe.SIDE_HEADS):
+        raise ValueError("Both raw directional journals are needed to review the joint forecasts")
+    offered = paired_book(db, plan, parent, sides, observed)
+    raw = choose(offered, "raw", 0., False).set_index("signal_at")
+    funded = offered.loc[offered[["long_net_pct", "short_net_pct"]].notna().all(axis=1)]
+
+    def results(booked, ranked):
+        exact = booked.loc[booked.signal_at.isin(funded.signal_at)]
+        control = raw.loc[exact.signal_at]
+        paid = STUDY.AUDIT.quality(exact)["verified"]
+        baseline = STUDY.AUDIT.quality(control)["verified"]
+        order = SCORE.REPLAY.concordance(ranked.loc[ranked.signal_at.isin(funded.signal_at)], ("market_regime", "verdict"))
+        gain = exact.set_index("signal_at").net_pct - control.net_pct
+        omit = {month.isoformat(): float(gain.loc[exact.block_start.ne(month).to_numpy()].sum()) for month in exact.block_start.unique()}
+        due_without_funding = int(booked.complete_at.le(observed).sum()) - len(exact)
+        return {"positions": len(booked), "due_without_both_funded": due_without_funding,
+                "verified": paid, "raw_same_clocks": baseline, "net_delta_same_clocks_pct": float(gain.sum()),
+                "losses_avoided": baseline["losses"] - paid["losses"], "net_delta_omitting_each_month_pct": omit,
+                "score_order": order, "passes_55_net_and_score": bool(
+                    due_without_funding == 0 and STUDY.frontier.robust_at_cost(exact) and order["ordering_supported"])}
+
+    comparisons = {}
+    for arm, (model, payoff_gate) in ARMS.items():
+        scored = choose(offered, model, TARGET, payoff_gate)
+        booked = STUDY.AUDIT.execute(scored.loc[scored.admitted], "probability")
+        ranked = STUDY.AUDIT.execute(scored, "probability")
+        comparisons[arm] = {"overall": results(booked, ranked), "by_regime": {
+            state: results(booked.loc[booked.market_regime.eq(state)], ranked.loc[ranked.market_regime.eq(state)])
+            for state in SCORE.STATES}}
+    recent = None
+    if not offered.empty:
+        last = offered.iloc[-1]
+        recent = {"signal_at_kst": last.signal_at.isoformat(), "decided_at_kst": last.decided_at.isoformat(),
+                  **{key: last[key] for key in ("market_regime", "long_contract", "short_contract")},
+                  **{field: float(last[field]) for field in FIELDS}}
+    return {"status": "observing", "mode": "paper_only", "revision": plan["metadata"]["revision"],
+            "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
+            "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--register", action="store_true", required=True)
+    args = parser.parse_args()
+    parent = joblib.load(universe.PLAN)["metadata"]
+    saved = register(parent)
+    print(json.dumps(saved["metadata"], ensure_ascii=False), flush=True)

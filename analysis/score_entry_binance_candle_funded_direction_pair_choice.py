@@ -42,32 +42,44 @@ def pair(book):
                          same_contract=joined.long_contract.eq(joined.short_contract).astype(float))
 
 
-def train(earlier, offered, *, inputs=INPUTS):
+def fit(earlier, *, inputs=INPUTS):
     wins = earlier.long_net_pct.gt(0).astype(int) + 2 * earlier.short_net_pct.gt(0).astype(int)
     weight = weighted_windows(earlier)
     raw = earlier[inputs].replace([np.inf, -np.inf], np.nan)
     lower, upper = raw.quantile(.01), raw.quantile(.99)
     median = raw.median().fillna(0.)
-    train_x, test_x = (rows[inputs].replace([np.inf, -np.inf], np.nan).clip(lower, upper, axis=1).fillna(median)
-                       for rows in (earlier, offered))
+    train_x = raw.clip(lower, upper, axis=1).fillna(median)
     with threadpool_limits(limits=1):
         scale = StandardScaler().fit(train_x, sample_weight=weight)
-        past, held = scale.transform(train_x), scale.transform(test_x)
+        past = scale.transform(train_x)
         linear = LogisticRegression(C=.08, max_iter=400).fit(past, wins, sample_weight=weight)
         tree = HistGradientBoostingClassifier(max_iter=65, max_leaf_nodes=8, min_samples_leaf=36, l2_regularization=8.,
                                               early_stopping=False, random_state=24).fit(past, wins, sample_weight=weight)
         value = Ridge(alpha=40.).fit(past, earlier[list(PAYOFFS)].clip(-rescore.PAYOFF_CAP, rescore.PAYOFF_CAP), sample_weight=weight)
-        expected = value.predict(held)
+    return {"inputs": list(inputs), "lower": lower, "upper": upper, "median": median, "scale": scale,
+            "linear": linear, "tree": tree, "value": value}
+
+
+def forecast(model, offered):
+    test_x = (offered[model["inputs"]].replace([np.inf, -np.inf], np.nan)
+              .clip(model["lower"], model["upper"], axis=1).fillna(model["median"]))
+    with threadpool_limits(limits=1):
+        held = model["scale"].transform(test_x)
+        expected = model["value"].predict(held)
         result = offered.assign(long_expected_net=expected[:, 0], short_expected_net=expected[:, 1])
-        for name, model in zip(MODELS, (linear, tree), strict=True):
-            probabilities = model.predict_proba(held)
-            if (not np.array_equal(model.classes_, [0, 1, 2, 3]) or not np.isfinite(probabilities).all()
+        for name, estimator in zip(MODELS, (model["linear"], model["tree"]), strict=True):
+            probabilities = estimator.predict_proba(held)
+            if (not np.array_equal(estimator.classes_, [0, 1, 2, 3]) or not np.isfinite(probabilities).all()
                     or not np.allclose(probabilities.sum(axis=1), 1., atol=1e-10, rtol=0.)):
                 raise ValueError("Use a probability for each jointly possible outcome")
             result[f"{name}_both"] = probabilities[:, 3]
             result[f"{name}_long"] = probabilities[:, 1] + probabilities[:, 3]
             result[f"{name}_short"] = probabilities[:, 2] + probabilities[:, 3]
     return result
+
+
+def train(earlier, offered, *, inputs=INPUTS):
+    return forecast(fit(earlier, inputs=inputs), offered)
 
 
 def choose(rows, model, cut, payoff_gate):
