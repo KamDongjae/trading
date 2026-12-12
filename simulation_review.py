@@ -1622,8 +1622,7 @@ def joint_opportunity_snapshot(root, paper):
         return {"status": "not_available"}
 
 
-def joint_exclusive_direction_snapshot(root, paper, *, transfer=False):
-    name = "joint_2024_transfer" if transfer else "joint_exclusive_direction"
+def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_direction"):
     path = root / "results" / f"score_entry_binance_candle_funded_{name}.json"
     try:
         report = read_json(path)
@@ -1641,7 +1640,7 @@ def joint_exclusive_direction_snapshot(root, paper, *, transfer=False):
                     "winning_score_higher_pct": item["score_order"]["score_order_pct"],
                     "same_clock": {key: clock[key] for key in ("net_delta_pct", "loss_to_win", "win_to_loss", "changed_direction")}}
 
-        training = {year: report[f"fit_{year}"] for year in ("2024", "2025")} if transfer else report["fit"]
+        training = {year: report[f"fit_{year}"] for year in ("2024", "2025")} if name == "joint_2024_transfer" else report["fit"]
         return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": training,
                 "joint_revision": report["joint_revision"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
                 "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
@@ -2017,7 +2016,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
                 "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
-                "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, transfer=True),
+                "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
+                "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
