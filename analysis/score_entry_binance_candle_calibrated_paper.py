@@ -349,7 +349,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 try:
                     joint_plan = joint_direction.load(universe_plan, joint_direction_path)
                     if joint_plan is not None:
-                        db.executescript(joint_direction.SCHEMA)
+                        joint_direction.setup(db)
                         joint_scan = {"status": "outside_publication_window"}
                 except (*ERRORS, EOFError) as error:
                     joint_plan = None
@@ -542,7 +542,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             universe_result["raw_directional_leaders"] = {**direction_result, "retryable_pricing_errors": side_errors}
             if joint_plan is not None:
                 try:
-                    joint_result = joint_direction.summarize(db, joint_plan, universe_plan, side_leaders, observed)
+                    joint_result = joint_direction.summarize(db, joint_plan, universe_plan, side_leaders, observed, now=now)
                 except (*ERRORS, pd.errors.DatabaseError) as error:
                     joint_result = {"status": "unavailable", "detail": str(error)}
             universe_result["joint_direction_shadow"] = {**joint_result, "scan": joint_scan}

@@ -119,18 +119,28 @@ def closed_inputs(parent, leaders, closed, signal, read_flow):
     return pair(pd.DataFrame(offers)).iloc[[0]]
 
 
+def setup(db):
+    import score_entry_binance_candle_joint_direction_policy as adaptive
+
+    db.executescript(SCHEMA + adaptive.SCHEMA)
+
+
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     from score_entry_binance_candle_funded_direction_pair_choice import forecast
+    import score_entry_binance_candle_joint_direction_policy as adaptive
 
     meta = plan["metadata"]
     key = meta["revision"], signal.isoformat()
 
     def saved():
-        return db.execute("SELECT decided_at FROM paper_calibrated_joint_direction WHERE revision=? AND signal_at=?", key).fetchone()
+        return db.execute("""SELECT joint.decided_at, admission.signal_at IS NOT NULL AS admitted
+                             FROM paper_calibrated_joint_direction joint LEFT JOIN paper_joint_policy_admission admission
+                             ON joint.revision=admission.revision AND joint.signal_at=admission.signal_at
+                             WHERE joint.revision=? AND joint.signal_at=?""", key).fetchone()
 
     existing = saved()
     if existing is not None:
-        return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"]}
+        return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"], "adaptive_admitted": bool(existing["admitted"])}
     entry = signal + pd.Timedelta(minutes=meta["entry_delay_minutes"])
     if not pd.Timestamp(meta["registered_at_kst"]) < signal <= now() < entry:
         return {"status": "outside_publication_window"}
@@ -145,20 +155,25 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     if any(row is None or row["fill_at"] != entry.isoformat() or row["complete_at"] != exit_at.isoformat() for row in leaders):
         raise ValueError("Both raw directional leaders need the original paper fill and exit clocks")
     data = closed_inputs(pair_seal, leaders, closed, signal, read_flow)
-    predicted = forecast(plan["model"], data).iloc[0]
+    design = forecast(plan["model"], data)
+    predicted = design.iloc[0]
     payload = json.dumps({field: float(predicted[field]) for field in FIELDS}, allow_nan=False)
     checked = max(exchange_clock(), pd.Timestamp(pair_seal["decided_at"]))
+    adaptive_scan = None
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
         if decided < entry:
-            db.execute("INSERT OR IGNORE INTO paper_calibrated_joint_direction VALUES (?,?,?,?,?,?,?,?)",
-                       (key[0], parent["revision"], key[1], entry.isoformat(), decided.isoformat(), predicted.long_contract,
-                        predicted.short_contract, payload))
+            inserted = db.execute("INSERT OR IGNORE INTO paper_calibrated_joint_direction VALUES (?,?,?,?,?,?,?,?)",
+                                  (key[0], parent["revision"], key[1], entry.isoformat(), decided.isoformat(), predicted.long_contract,
+                                   predicted.short_contract, payload)).rowcount
+            if inserted:
+                adaptive_scan = adaptive.admit(db, key[0], design, now, decided)
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
-    return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"]}
+    return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"],
+            "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan}
 
 
 def paired_book(db, plan, parent, sides, observed):
@@ -196,8 +211,9 @@ def paired_book(db, plan, parent, sides, observed):
     return offer
 
 
-def summarize(db, plan, parent, sides, observed):
+def summarize(db, plan, parent, sides, observed, *, now=kst_now):
     from score_entry_binance_candle_funded_direction_pair_choice import SCORE, STUDY, choose
+    import score_entry_binance_candle_joint_direction_policy as adaptive
 
     if set(sides) != set(universe.SIDE_HEADS):
         raise ValueError("Both raw directional journals are needed to review the joint forecasts")
@@ -234,9 +250,13 @@ def summarize(db, plan, parent, sides, observed):
         recent = {"signal_at_kst": last.signal_at.isoformat(), "decided_at_kst": last.decided_at.isoformat(),
                   **{key: last[key] for key in ("market_regime", "long_contract", "short_contract")},
                   **{field: float(last[field]) for field in FIELDS}}
-    return {"status": "observing", "mode": "paper_only", "revision": plan["metadata"]["revision"],
+    revision = plan["metadata"]["revision"]
+    checked = now()
+    policy = adaptive.review(db, revision, ARMS, offered, checked)
+    return {"status": "observing", "mode": "paper_only", "revision": revision,
             "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
-            "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons}
+            "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
+            "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 
 
 if __name__ == "__main__":
