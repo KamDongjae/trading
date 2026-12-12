@@ -50,7 +50,7 @@ def prefill_features(asset, market, minutes, side):
             "signed_adverse_range_pct": min(0., sign * (extreme / opened - 1.) * 100.)}
 
 
-def acquire(tape):
+def acquire(tape, *, readout=prefill_features, fields=tuple(FIXED_CUTS), flow=False):
     windows = {row.Index: prefill_minutes(row.signal_at, row.timestamp) for row in tape.itertuples()}
     utc_days = {index: tuple((minutes - minute.KST).strftime("%Y-%m-%d").unique()) for index, minutes in windows.items()}
     requests = {(contract, day) for row in tape.itertuples() for day in utc_days[row.Index]
@@ -59,7 +59,7 @@ def acquire(tape):
     available, failures, sources = {}, {}, {}
     print(f"Checking {len(requests)} USD-M symbol-days for {len(tape)} prior selections", flush=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for count, (key, bars, error, source) in enumerate(pool.map(partial(minute.acquire_day, ranges=True), sorted(requests)), 1):
+        for count, (key, bars, error, source) in enumerate(pool.map(partial(minute.acquire_day, ranges=True, flow=flow), sorted(requests)), 1):
             if bars is None:
                 failures["/".join(key)] = error
             else:
@@ -77,12 +77,12 @@ def acquire(tape):
             continue
         asset = pd.concat([available[row.contract, day] for day in days])
         market = pd.concat([available[MARKET, day] for day in days])
-        value = prefill_features(asset, market, windows[row.Index], row.verdict)
+        value = readout(asset, market, windows[row.Index], row.verdict)
         if value is None:
             missing[row.Index] = "incomplete_or_untraded_prefill_minutes"
             continue
         features[row.Index] = {**value, "last_feature_close": windows[row.Index][-1] + ONE_MINUTE}
-    feature_frame = pd.DataFrame.from_dict(features, orient="index", columns=[*FIXED_CUTS, "last_feature_close"])
+    feature_frame = pd.DataFrame.from_dict(features, orient="index", columns=[*fields, "last_feature_close"])
     rows = tape.join(feature_frame).assign(missing_prefill=pd.Series(missing, dtype=str))
     return rows, {"required_symbol_days": len(requests), "sources": sources, "failed_days": failures}
 

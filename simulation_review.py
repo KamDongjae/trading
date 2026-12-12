@@ -1568,6 +1568,34 @@ def four_action_choice_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def prefill_flow_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_prefill_flow.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("net_delta_same_count_pct", "losses_avoided", "passes_55_profit_and_score")},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+
+        def group(data):
+            return {"verified_signals": data["verified_signals"],
+                    "at_55": {name: compact(row) for name, row in data["at_55"].items()},
+                    "flow_vs_price_at_equal_count": {cut: compact(row) for cut, row in data["flow_vs_price_at_equal_count"].items()}}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "prefill_coverage_by_calendar": report["prefill_coverage_by_calendar"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {state: group(item) for state, item in markets.items()}
+                                for name, markets in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1931,6 +1959,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_tail_budget": direction_tail_budget_snapshot(root, report),
                 "direction_market_context": direction_market_context_snapshot(root, report),
                 "four_action_choice": four_action_choice_snapshot(root, report),
+                "prefill_flow": prefill_flow_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
