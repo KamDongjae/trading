@@ -1536,6 +1536,38 @@ def direction_market_context_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def four_action_choice_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_four_action_choice.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def outcome(item):
+            return {key: item[key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+
+        def market(group):
+            allowed = ("tree_win", "tree_win_native_only", "tree_positive_net", "tree_net_rank", "earlier_frozen_rule")
+            return {"clocks": group["clocks"], "raw_55": outcome(group["raw_at_55"]),
+                    "reversed_55": outcome(group["raw_at_55_reversed_same_contract"]),
+                    "previous_joint_tree": outcome(group["previous_joint_tree_at_55"]),
+                    "comparisons": {name: {**outcome(item["paid"]), "opposite_leader_positions": item["opposite_leader_positions"],
+                                           "net_delta_same_count_pct": item["net_delta_at_same_count_pct"],
+                                           "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                                           "passed": item["passes_with_same_count_improvement"]}
+                                    for name, item in group["comparisons"].items() if name in allowed}}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "rules_from_2025": {regime: {key: rule[key] for key in ("method", "cut")} for regime, rule in report["rules_from_2025"].items()},
+                "by_calendar": {name: {state: market(item) for state, item in calendar.items()}
+                                for name, calendar in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1898,6 +1930,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_pair_stops": direction_pair_stops_snapshot(root, report),
                 "direction_tail_budget": direction_tail_budget_snapshot(root, report),
                 "direction_market_context": direction_market_context_snapshot(root, report),
+                "four_action_choice": four_action_choice_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
