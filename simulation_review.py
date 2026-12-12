@@ -1675,6 +1675,23 @@ def joint_viability_paper_snapshot(paper):
             "overall": compact(observer["overall"]), "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
 
 
+def joint_disagreement_paper_snapshot(paper):
+    joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
+    observer = joint.get("disagreement_observer", {"status": "not_registered"})
+    if observer["status"] != "observing":
+        return observer
+
+    def compact(group):
+        return {**{key: group[key] for key in ("clocks", "disagreements", "funded_pairs", "due_without_both_funded", "changed_direction",
+                                               "changed_direction_below_55", "net_delta_pct", "passes_55_net_and_order")},
+                "winning_score_higher_pct": group["score_order"]["score_order_pct"],
+                **{name: {key: group[name][key] for key in ("n", "wins", "win_pct", "sum_net_pct")} for name in ("original", "trial")}}
+
+    return {**{key: observer[key] for key in ("status", "mode", "revision", "registered_at_kst", "latest", "unpaired_original_admissions")},
+            **{name: compact(observer[name]) for name in ("all_observations", "original_admitted_clocks")},
+            "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
+
+
 def rank_two_replay_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_rank_two_replay.json"
     try:
@@ -2096,6 +2113,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_regime_phase": joint_exclusive_direction_snapshot(root, report, name="joint_regime_phase"),
                 "joint_carry": joint_exclusive_direction_snapshot(root, report, name="joint_carry"),
                 "joint_disagreement": joint_exclusive_direction_snapshot(root, report, name="joint_disagreement"),
+                "joint_disagreement_paper": joint_disagreement_paper_snapshot(report),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),

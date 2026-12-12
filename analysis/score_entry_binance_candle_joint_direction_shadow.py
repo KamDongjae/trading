@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_joint_disagreement_paper as disagreement_paper
 import score_entry_binance_candle_joint_exclusive_paper as exclusive_paper
 import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
 import score_entry_binance_candle_joint_viability_paper as viability_paper
@@ -62,6 +63,10 @@ def load(parent, path=PLAN):
         result["viability"] = viability_paper.load(meta)
     except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
         result["viability_error"] = str(error)
+    try:
+        result["disagreement"] = disagreement_paper.load(meta, result.get("opportunity"))
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["disagreement_error"] = str(error)
     return result
 
 
@@ -139,7 +144,7 @@ def closed_inputs(parent, leaders, closed, signal, read_flow):
 def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
-    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA)
+    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA + disagreement_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -179,7 +184,7 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     adaptive_scan = None
     opportunity_scan = None
     exclusive_scan = None
-    viability_scan = None
+    observations = {"viability_scan": None, "disagreement_scan": None}
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -200,21 +205,23 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                             exclusive_scan = {"status": "unavailable", "detail": str(error)}
                         finally:
                             db.execute("RELEASE exclusive_direction")
-                if plan.get("viability") is not None:
-                    db.execute("SAVEPOINT viability_forecast")
+                for name, observer in (("viability", viability_paper), ("disagreement", disagreement_paper)):
+                    if plan.get(name) is None:
+                        continue
+                    db.execute("SAVEPOINT shadow_observation")
                     try:
-                        viability_scan = viability_paper.publish(db, plan["viability"], design, decided, now)
+                        observations[f"{name}_scan"] = observer.publish(db, plan[name], design, decided, now)
                     except (KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
-                        db.execute("ROLLBACK TO viability_forecast")
-                        viability_scan = {"status": "unavailable", "detail": str(error)}
+                        db.execute("ROLLBACK TO shadow_observation")
+                        observations[f"{name}_scan"] = {"status": "unavailable", "detail": str(error)}
                     finally:
-                        db.execute("RELEASE viability_forecast")
+                        db.execute("RELEASE shadow_observation")
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
     return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"],
             "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan,
-            "opportunity_scan": opportunity_scan, "exclusive_direction_scan": exclusive_scan, "viability_scan": viability_scan}
+            "opportunity_scan": opportunity_scan, "exclusive_direction_scan": exclusive_scan, **observations}
 
 
 def paired_book(db, plan, parent, sides, observed):
@@ -310,20 +317,23 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             exclusive = exclusive_paper.summarize(db, plan["exclusive"], offered, observed)
         except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
             exclusive = {"status": "unavailable", "detail": str(error)}
-    viability = {"status": "not_registered"}
-    if "viability_error" in plan:
-        viability = {"status": "unavailable", "detail": plan["viability_error"]}
-    elif plan.get("viability") is not None:
-        try:
-            viability = viability_paper.summarize(db, plan["viability"], offered, observed)
-        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
-            viability = {"status": "unavailable", "detail": str(error)}
+    observations = {}
+    for name, observer in (("viability", viability_paper), ("disagreement", disagreement_paper)):
+        result = {"status": "not_registered"}
+        if f"{name}_error" in plan:
+            result = {"status": "unavailable", "detail": plan[f"{name}_error"]}
+        elif plan.get(name) is not None:
+            try:
+                result = observer.summarize(db, plan[name], offered, observed)
+            except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
+                result = {"status": "unavailable", "detail": str(error)}
+        observations[f"{name}_observer"] = result
     return {"status": "observing", "mode": "paper_only", "revision": revision,
             "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
             "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
-            "viability_observer": viability,
+            **observations,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 
 
