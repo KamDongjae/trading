@@ -1622,6 +1622,33 @@ def joint_opportunity_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def joint_exclusive_direction_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_joint_exclusive_direction.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (joint is not None and joint != report["joint_revision"])):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            clock = item["on_original_same_clocks"]
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("exclusive_cases", "exclusive_direction_accuracy_pct", "passes_with_same_count_improvement")},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                    "same_clock": {key: clock[key] for key in ("net_delta_pct", "loss_to_win", "win_to_loss", "changed_direction")}}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "joint_revision": report["joint_revision"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
+                                              for method, tests in items.items()} for state, items in book.items()}
+                                for name, book in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -1987,6 +2014,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "four_action_choice": four_action_choice_snapshot(root, report),
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
+                "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),

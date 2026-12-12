@@ -3,12 +3,14 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+import sqlite3
 
 import joblib
 import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_joint_exclusive_paper as exclusive_paper
 import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
 import score_entry_binance_candle_universe_calibration_paper as universe
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
@@ -51,6 +53,10 @@ def load(parent, path=PLAN):
         result["opportunity"] = opportunity_paper.load(meta)
     except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
         result["opportunity_error"] = str(error)
+    try:
+        result["exclusive"] = exclusive_paper.load(meta, result.get("opportunity"))
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["exclusive_error"] = str(error)
     return result
 
 
@@ -128,7 +134,7 @@ def closed_inputs(parent, leaders, closed, signal, read_flow):
 def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
-    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA)
+    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -167,6 +173,7 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     checked = max(exchange_clock(), pd.Timestamp(pair_seal["decided_at"]))
     adaptive_scan = None
     opportunity_scan = None
+    exclusive_scan = None
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -178,11 +185,21 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                 adaptive_scan = adaptive.admit(db, key[0], design, now, decided)
                 if plan.get("opportunity") is not None:
                     opportunity_scan = opportunity_paper.publish(db, plan["opportunity"], design, decided, now)
+                    if plan.get("exclusive") is not None and opportunity_scan.get("paper_admitted"):
+                        db.execute("SAVEPOINT exclusive_direction")
+                        try:
+                            exclusive_scan = exclusive_paper.publish(db, plan["exclusive"], design, opportunity_scan, now)
+                        except (KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+                            db.execute("ROLLBACK TO exclusive_direction")
+                            exclusive_scan = {"status": "unavailable", "detail": str(error)}
+                        finally:
+                            db.execute("RELEASE exclusive_direction")
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
     return {"status": "sealed_before_fill", "decided_at_kst": existing["decided_at"],
-            "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan, "opportunity_scan": opportunity_scan}
+            "adaptive_admitted": bool(existing["admitted"]), "adaptive_scan": adaptive_scan,
+            "opportunity_scan": opportunity_scan, "exclusive_direction_scan": exclusive_scan}
 
 
 def paired_book(db, plan, parent, sides, observed):
@@ -270,10 +287,19 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             trial = opportunity_paper.summarize(db, plan["opportunity"], offered, observed)
         except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
             trial = {"status": "unavailable", "detail": str(error)}
+    exclusive = {"status": "not_registered"}
+    if "exclusive_error" in plan:
+        exclusive = {"status": "unavailable", "detail": plan["exclusive_error"]}
+    elif plan.get("exclusive") is not None:
+        try:
+            exclusive = exclusive_paper.summarize(db, plan["exclusive"], offered, observed)
+        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
+            exclusive = {"status": "unavailable", "detail": str(error)}
     return {"status": "observing", "mode": "paper_only", "revision": revision,
             "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
             "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
             "opportunity_filter": trial,
+            "exclusive_direction_comparison": exclusive,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 
 
