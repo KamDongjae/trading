@@ -1316,6 +1316,31 @@ def universe_protective_exit_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def universe_paired_switch_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_paired_switch.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def scores(items):
+            return {name: {**{key: result["selected"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "net_delta_pct_on_fixed_clocks": result["delta_net_pct"], "changed_contract": result["changed_contract"],
+                           "score_order_pct": result["score_order"]["score_order_pct"], "passed": result["passed"]}
+                    for name, result in items.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"]["time"],
+                "pair_support_by_regime": report["training"]["context"], "test_clocks": report["test_clocks"],
+                "blocked_by_earlier_support": len(report.get("blocked_by_earlier_support", [])),
+                "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                "by_scope": {scope: {"all": scores(group["all"]), "by_regime": {state: scores(book) for state, book in group["by_regime"].items()}}
+                             for scope, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def direction_comparison_snapshot(paired):
     def direction_results(item):
         fields = ("n", "wins", "win_pct", "mean_net_pct")
@@ -1608,6 +1633,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "universe_calibration": universe_calibration_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
+                "universe_paired_switch": universe_paired_switch_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "2026_extreme_scores": extreme_score_snapshot(root, report),

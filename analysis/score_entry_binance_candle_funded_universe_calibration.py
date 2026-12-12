@@ -92,13 +92,13 @@ def design(rows, means, scales, contextual):
     return np.column_stack([base, context, rows.verdict.eq("LONG"), *[rows.market_regime.eq(state) for state in SCORE.STATES]])
 
 
-def fit_calibration(past, contextual):
+def fit_calibration(past, contextual, *, sample_weight=None):
     values = past[list(STATS)].to_numpy()
     means, scales = values.mean(axis=0), values.std(axis=0)
     scales[scales == 0.] = 1.
     matrix = design(past, means, scales, contextual)
     target = past.net_pct.gt(0.).to_numpy(dtype=float)
-    weights = weighted_windows(past).to_numpy()
+    weights = weighted_windows(past).to_numpy() if sample_weight is None else np.asarray(sample_weight, dtype=float)
     prior = np.zeros(matrix.shape[1])
     prior[1] = 1.
     penalty = np.full(len(prior), MIN_CALIBRATION, dtype=float)
