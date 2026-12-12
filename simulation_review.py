@@ -1203,6 +1203,35 @@ def expanded_pair_selection_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def expanded_universe_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_universe.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def summarize(item):
+            selected = item["selected"]["verified"]
+            return {**{key: selected[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    **{key: item[key] for key in ("above_floor_when_fixed_contract_below", "unverified_positions", "changed_contract", "passed")},
+                    "win_score_order_pct": item["score_order"]["score_order_pct"],
+                    "net_delta_pct_on_fixed_contract_clocks": item["versus_fixed_contract_same_clocks"]["delta_net_pct"]}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "scanned_contract_clocks": report["scanned_contract_clocks"],
+                    "sealed_clocks": {name: len(rows) for name, rows in report["sealed_choices"].items()}}
+        if "heldouts" in report:
+            snapshot.update({"new_verified_receipts": report["funding_coverage"]["exact_funding"], "reused_receipts": report["reused_receipts"],
+                             "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                             "by_scope": {scope: {name: summarize(item) for name, item in result["fixed_floor"].items()}
+                                          for scope, result in report["heldouts"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def direction_comparison_snapshot(paired):
     def direction_results(item):
         fields = ("n", "wins", "win_pct", "mean_net_pct")
@@ -1491,6 +1520,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "exact_residual_score": funded_entry_score_snapshot(root, report, "exact_residual_score"),
                 "expanded_score_blend": expanded_score_blend_snapshot(root, report),
                 "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
+                "expanded_universe": expanded_universe_snapshot(root, report),
                 "unrecorded_direction": unrecorded_direction_snapshot(root, report),
                 "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
                 "2026_extreme_scores": extreme_score_snapshot(root, report),
