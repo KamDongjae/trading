@@ -130,7 +130,7 @@ def compare(raw, scored):
             "passes_score_win_and_profit": bool(STUDY.frontier.robust_at_cost(chosen) and order["ordering_supported"])}
 
 
-def settle(report, receipts):
+def paid_books(report, receipts):
     plans = report["sealed_books"]
     if STUDY.proof_hash(plans) != report["seal_sha256"]:
         raise ValueError("Use the same earlier and later leaders and pre-price score context on replay")
@@ -141,9 +141,14 @@ def settle(report, receipts):
     for name, records in plans.items():
         rows = STUDY.CALIBRATION.history.intervals(pd.DataFrame(records)).join(paid, on=universe.pair.KEYS, validate="one_to_one")
         books[name] = rows.assign(net_pct=rows.long_net_pct.where(rows.verdict.eq("LONG"), rows.short_net_pct))
+    return books, coverage, len(reused)
+
+
+def settle(report, receipts):
+    books, coverage, reused = paid_books(report, receipts)
     earlier, test = books["prior_2025"], books["held_2026"]
     if earlier.net_pct.isna().any() or test.net_pct.isna().any():
-        write_json(OUT, {**report, "status": "incomplete_pricing", "reused_receipts": len(reused), "funding_coverage": coverage})
+        write_json(OUT, {**report, "status": "incomplete_pricing", "reused_receipts": reused, "funding_coverage": coverage})
         return
     fit_proof = SCORE.fit_receipt(earlier, SCORE.REPLAY.BEFORE_2026)
     fitted = {name: fit_calibration(earlier, name == "market_context") for name in METHODS[1:]}
@@ -159,7 +164,7 @@ def settle(report, receipts):
         tests = [scope["by_regime"][state] for scope in by_scope.values() if state in scope["by_regime"]]
         eligible[state] = [name for name in METHODS[1:] if len(tests) >= 2 and all(case[name]["passes_score_win_and_profit"] for case in tests)]
     records = {name: STUDY.settlement.records(rows, [*FIELDS, "net_pct"]) for name, rows in forecasts.items()}
-    write_json(OUT, {**report, "status": "settled", "reused_receipts": len(reused), "funding_coverage": coverage, "fit": fit_proof,
+    write_json(OUT, {**report, "status": "settled", "reused_receipts": reused, "funding_coverage": coverage, "fit": fit_proof,
                      "calibration_models": fitted, "heldout_results": by_scope, "passes_all_eligible_samples_by_regime": eligible,
                      "settled_2026_predictions": records})
     print("Full-book probability calibration", len(earlier), len(test), eligible, flush=True)
