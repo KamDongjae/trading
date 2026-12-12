@@ -1646,7 +1646,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "adaptive_threshold_replay": adaptive_threshold_replay_snapshot(root, report),
                 "enlarged_seed_threshold_replay": adaptive_threshold_replay_snapshot(root, report, "enlarged_seed_threshold_replay"),
                 "unrecorded_2025_replay": earlier_unrecorded_replay_snapshot(root, report),
-                "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {}))}
+                "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {})),
+                "calibrated_universe_paper": report.get("calibrated_universe_paper", {"status": "not_registered"})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 

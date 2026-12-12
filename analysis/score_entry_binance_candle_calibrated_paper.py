@@ -27,6 +27,7 @@ import score_entry_binance_candle_funded_breadth_recovery as breadth
 import score_entry_binance_candle_funding_paper_costs as funding
 import score_entry_binance_candle_hourly_cache as hourly
 import score_entry_binance_candle_market_pressure as pressure
+import score_entry_binance_candle_universe_calibration_paper as universe_paper
 from score_entry_context import FEE, SLIP, entry_returns
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 from score_entry_binance_candle_funded_score_order_gate import concordance
@@ -170,6 +171,7 @@ def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_det
     offers = sides.best_offers(scores)
     if candidate_details is not None:
         candidate_details["closed_candidate"] = rows.loc[rows.contract.eq(choice.contract)]
+        candidate_details["closed_book"] = rows
         short = scores.loc[scores.contract.eq(offers["SHORT"]["contract"])].iloc[0]
         candidate_details["SHORT"] = short.copy()
         candidate_details["SHORT"].loc[["verdict", "probability"]] = ["SHORT", offers["SHORT"]["probability"]]
@@ -281,7 +283,8 @@ def summarize(paid, observed):
 
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
             comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
-            book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed, loss_veto_path=expanded.loss_veto.PLAN):
+            book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed, loss_veto_path=expanded.loss_veto.PLAN,
+            universe_path=universe_paper.PLAN):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -306,6 +309,9 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
     expanded_result = {"status": "not_registered"}
     loss_veto_plan = None
     loss_veto_scan = {"status": "not_registered"}
+    universe_plan = None
+    universe_scan = {"status": "not_registered"}
+    universe_result = {"status": "not_registered"}
     try:
         comparison = liquidity.load(timing, comparison_path)
     except ERRORS as error:
@@ -327,6 +333,14 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                     loss_veto_scan = {"status": "outside_publication_window"}
             except (*ERRORS, EOFError) as error:
                 loss_veto_scan = {"status": "unavailable", "detail": str(error)}
+            try:
+                universe_plan = universe_paper.load(expanded_plan["metadata"], universe_path)
+                if universe_plan is not None:
+                    db.executescript(universe_paper.SCHEMA)
+                    universe_scan = {"status": "outside_publication_window"}
+            except (*ERRORS, EOFError) as error:
+                universe_plan = None
+                universe_result = universe_scan = {"status": "unavailable", "detail": str(error)}
         try:
             btc_plan = btc_payoff.load(timing, btc_path)
             if btc_plan is not None:
@@ -382,6 +396,12 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                                                                            signal, now, exchange_clock)
                                             except ERRORS as error:
                                                 loss_veto_scan = {"status": "unavailable", "detail": str(error)}
+                                        if universe_plan is not None and "closed_book" in candidates:
+                                            try:
+                                                universe_scan = universe_paper.publish(db, universe_plan, expanded_plan["model"],
+                                                                                       candidates["closed_book"], signal, now, exchange_clock)
+                                            except ERRORS as error:
+                                                universe_scan = {"status": "unavailable", "detail": str(error)}
                         except ERRORS as error:
                             expanded_scan = {"status": "unavailable", "detail": str(error)}
                     if side_scan["status"] == "sealed_before_fill":
@@ -480,11 +500,23 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 risk["scan"] = loss_veto_scan
             except (*ERRORS, AttributeError) as error:
                 expanded_result = {"status": "unavailable", "detail": str(error), "scan": expanded_scan}
+        if universe_plan is not None:
+            universe_books, universe_errors = {}, []
+            try:
+                for arm in universe_paper.ARMS:
+                    revision = universe_paper.revision(universe_plan, arm)
+                    universe_errors.extend(settle(db, revision, observed, now, cached_quote))
+                    universe_books[arm] = funded_book(db, revision, observed, exchange_clock)
+                universe_result = universe_paper.summarize(db, universe_plan, universe_books, observed)
+            except (*ERRORS, pd.errors.DatabaseError) as error:
+                universe_result = {"status": "unavailable", "detail": str(error)}
+            universe_result["retryable_pricing_errors"] = universe_errors
+        universe_result = {**universe_result, "scan": universe_scan}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
                   **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
                   "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result,
                   "market_pressure_comparison": pressure_result, "order_book_comparison": book_result,
-                  "expanded_exit_paper": expanded_result}
+                  "expanded_exit_paper": expanded_result, "calibrated_universe_paper": universe_result}
     write_json(output, result)
     return result
 
