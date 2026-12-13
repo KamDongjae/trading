@@ -10,3 +10,17 @@ __pycache__/
 /claude_view/server_status.json
 /regime_state.json
 /claude_view/client_status.json
+
+# [2026-12-04 보안 점검] 이 저장소는 public 이고 auto_git_push.bat 이 *.txt / *.json 을 하위 폴더까지 add 한다.
+# API 키·잔고·포지션·실거래 로그는 절대 올라가지 않게 한다.
+.env
+binance_api_key.txt
+executor_config.json
+executor_state.json
+executor_log.txt
+executor.lock
+live_state.json
+live_log.txt
+live_trader.lock
+/claude_view/live_status.json
+/claude_view/live_log_tail.txt
