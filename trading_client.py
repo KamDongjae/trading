@@ -1360,7 +1360,7 @@ class TradingClient:
     # 2026-12-07 재학습(H24, 시장대비 순위 라벨) 홀드아웃 P 분위수 99% ≈ 급등 0.205 / 급락 0.388 → 각각 상위 약 1%.
     # 수수료 0.15% 넣은 walk-forward 4구간 시뮬(reports/chart_forecast_sim_log.txt): 숏≥0.35는 4구간 모두 플러스,
     # 개별 구간 확률과 방향별 합계를 모두 진입에 사용한다.
-    CF_SHORT_P = 0.48      # 2026-12-07 18:44 재학습(펀딩비·테이커 피처 추가) 홀드아웃 P급락 99% = 0.487
+    CF_SHORT_P = 0.48      # 진입 신호는 기존 모델(chart_forecast.pkl, predict_live include_entry_signals) 기준. 12-09 재학습 P급락 99% = 0.481
     CF_SINGLE_P = 0.50
     CF_SINGLE_DIRECTION_P = 0.65
     CF_DIRECTION_P = 0.70
