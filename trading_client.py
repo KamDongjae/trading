@@ -331,7 +331,9 @@ watch_current_min_score = FALLBACK_WATCH_MIN_SCORE
 current_interval = "1h"
 verdict_supported_flag = [False]  # [2026-10-11 추가] server_market.csv에 verdict 칸이 있으면 True
 current_regime = ""  # [2026-10-11 추가] 서버가 server_market.csv 맨 뒤 regime 칸에 써주는 현재 시장 레짐
-current_margin_mode = "cross"  # 서버 기본값과 동일. read_account_snapshot이 실제 값으로 갱신함
+current_margin_mode = None  # 첫 정상 계좌 스냅샷에서 서버 모드를 확인한다.
+ISOLATED_LIQUIDATION_LOSS_RATIO = 0.9  # 서버의 격리 강제청산 기준
+LIQUIDATION_WARNING_PCT = 70.0  # 강제청산에 필요한 손실 중 이미 소진된 비율
 bank_balance = 0.0
 bank_total_deposit = 0.0
 bank_total_spent = 0.0
@@ -347,6 +349,19 @@ def _f(v, default=0.0):
 
 def _net4_text(value):
     return f"{value:+.2f}%" if value is not None and isfinite(value) else "—"
+
+
+def _isolated_liquidation_price(entry_price, leverage, side):
+    move = ISOLATED_LIQUIDATION_LOSS_RATIO / leverage
+    return entry_price * (1 - move if side == 'long' else 1 + move)
+
+
+def _isolated_margin_used_pct(position):
+    amount = position['amount']
+    pnl = position['pnl']
+    if not all(map(isfinite, (amount, pnl))) or amount <= 0:
+        return 0.0
+    return min(100.0, max(0.0, -pnl / (amount * ISOLATED_LIQUIDATION_LOSS_RATIO) * 100))
 
 
 def format_price_adaptive(value, unit=""):
@@ -464,6 +479,7 @@ def read_account_snapshot():
     try:
         balance = 0
         ts = ""
+        reported_margin_mode = None
         pos_list = []
         with open(ACCOUNT_SNAPSHOT, 'r', newline='', encoding='utf-8') as f:
             reader = csv.reader(f)
@@ -476,7 +492,7 @@ def read_account_snapshot():
                     ts = row[1] if len(row) > 1 else ""
                 elif row[0] == 'margin_mode':
                     if len(row) > 1 and row[1] in ('cross', 'isolated'):
-                        current_margin_mode = row[1]
+                        reported_margin_mode = row[1]
                 elif row[0] == 'bank_balance':
                     bank_balance = round(_f(row[1]), 2)
                 elif row[0] == 'bank_total_deposit':
@@ -509,6 +525,7 @@ def read_account_snapshot():
                     })
         if parse_mode != 'positions' or not ts:
             return None
+        current_margin_mode = reported_margin_mode
         return balance, ts, pos_list
     except Exception:
         return None
@@ -661,7 +678,7 @@ class TradingClient:
                              relief="raised", bd=1, cursor="hand2", padx=6, pady=1)
         btn_reset.pack(side="left", padx=4)
         btn_reset.bind("<ButtonRelease-1>", lambda e: self.reset_balance())
-        self.btn_margin_mode = tk.Label(row1, text="크로스", bg="#1a7abf", fg="white",
+        self.btn_margin_mode = tk.Label(row1, text="마진 모드", bg="#666666", fg="white",
                                          font=("Arial", FONT_BTN, "bold"),
                                          relief="raised", bd=1, cursor="hand2", padx=6, pady=1)
         self.btn_margin_mode.pack(side="left", padx=4)
@@ -672,6 +689,8 @@ class TradingClient:
         row2.pack(fill="x", padx=4, pady=(1, 3))
         self.total_label = tk.Label(row2, text="총자산: $-", font=("Arial", FONT_BOLD_LABEL, "bold"), fg="black")
         self.total_label.pack(side="left", padx=LABEL_PADX)
+        self.liquidation_warning = tk.Label(row2, font=("Arial", FONT_SMALL, "bold"), fg="#aa2222")
+        self.liquidation_warning.pack(side="left")
         self.server_label = tk.Label(row2, text="서버: 연결 대기...", font=("Arial", FONT_SMALL), fg="gray")
         self.server_label.pack(side="left", padx=LABEL_PADX)
 
@@ -2102,6 +2121,8 @@ class TradingClient:
         fs = self.ui_font_base
         fs_small = max(fs - 1, 4)
         DARK_BG, FG, DIM = "#16181d", "#e8e8e8", "#9aa0a6"
+        isolated = current_margin_mode == 'isolated'
+        margin_tag = {'isolated': '격리', 'cross': '크로스'}.get(current_margin_mode, '마진 미확인')
 
         for t in list(self.pos_cards.keys()):
             if t not in [p['ticker'] for p in pos_list]:
@@ -2118,15 +2139,12 @@ class TradingClient:
             pnl = p['pnl']
             roe = p['pnl_rate_pct']
             is_long = (ptype == 'long')
-            LIQ_RATIO = 0.9  # 실제 청산은 수수료/유지증거금 때문에 이론값(1/배율)보다 일찍(약 90%) 발생
-            liq_dist = (1.0 / lev) * LIQ_RATIO
-            liq = entry * (1 - liq_dist) if is_long else entry * (1 + liq_dist)
-            # Margin Ratio: 실제 강제청산 기준(증거금의 90% 손실)을 100%로 스케일링
-            # → 서버의 강제청산 발동 시점과 정확히 일치하는 청산 위험도 게이지
-            risk = min(100.0, max(0.0, -pnl / (amt * LIQ_RATIO) * 100)) if amt > 0 else 0.0
+            liq = _isolated_liquidation_price(entry, lev, ptype) if isolated and lev > 0 else None
+            risk = _isolated_margin_used_pct(p) if isolated else 0.0
             size = amt * lev + pnl  # Size = 진입 시 명목가치 + 손익 (손실이면 줄고 이익이면 늘어남)
             pnl_color = "#0ecb81" if pnl >= 0 else "#f6465a"
-            risk_color = "#f6465a" if risk >= 70 else ("#f0b90b" if risk >= 30 else DIM)
+            warn_liquidation = risk >= LIQUIDATION_WARNING_PCT
+            risk_color = "#f6465a" if warn_liquidation else ("#f0b90b" if risk >= 30 else DIM)
             side_color = "#0ecb81" if is_long else "#f6465a"
             side_txt = "L" if is_long else "S"
             direction = "롱" if is_long else "숏"
@@ -2137,7 +2155,7 @@ class TradingClient:
                 card = tk.Frame(self.pos_inner, bg=DARK_BG, bd=1, relief="solid",
                                  highlightbackground="#2b2f36", highlightthickness=1)
 
-                # --- 헤더: 배지 + 티커 + Perp/Cross 태그 + 진입 시각 ---
+                # --- 헤더: 배지 + 티커 + 마진 모드 + 진입 시각 ---
                 hdr = tk.Frame(card, bg=DARK_BG, cursor="hand2")
                 hdr.pack(fill="x", padx=8, pady=(8, 4))
                 card._badge = tk.Label(hdr, font=("Arial", fs, "bold"), width=2, fg="white", cursor="hand2")
@@ -2159,9 +2177,9 @@ class TradingClient:
                 card._tag_perp = tk.Label(hdr, text="Perp", font=("Arial", fs_small, "bold"),
                                            bg="#2b2f36", fg=DIM, padx=6, pady=1)
                 card._tag_perp.pack(side="left", padx=(0, 4))
-                card._tag_cross = tk.Label(hdr, font=("Arial", fs_small, "bold"),
+                card._tag_margin = tk.Label(hdr, font=("Arial", fs_small, "bold"),
                                             bg="#2b2f36", fg=DIM, padx=6, pady=1)
-                card._tag_cross.pack(side="left")
+                card._tag_margin.pack(side="left")
                 card._tag_src = tk.Label(hdr, font=("Arial", fs_small, "bold"), padx=6, pady=1)  # [2026-11-23] 자동/수동
                 card._tag_src.pack(side="left", padx=(4, 0))
                 card._trend_light = tk.Label(hdr, font=("Arial", fs_small, "bold"), bg=DARK_BG, fg=DIM)
@@ -2208,7 +2226,7 @@ class TradingClient:
                     row2.grid_columnconfigure(i, weight=1, uniform="row2")
                 card._size_val = _cell(row2, 0, "Size ($)")
                 card._margin_val = _cell(row2, 1, "Margin ($)")
-                card._mratio_val = _cell(row2, 2, "Margin Ratio")
+                card._mratio_val = _cell(row2, 2, "청산 위험")
 
                 # --- Entry Price / Mark Price / Liq. Price ---
                 row3 = tk.Frame(card, bg=DARK_BG)
@@ -2239,7 +2257,7 @@ class TradingClient:
                         return
                     self.ticker_entry.delete(0, tk.END)
                     self.ticker_entry.insert(0, tk_)
-                for wdg in (card, hdr, card._badge, card._tag_perp, card._tag_cross,
+                for wdg in (card, hdr, card._badge, card._tag_perp, card._tag_margin,
                             card._trend_light, card._entry_time, pnl_row, pnl_col, card._pnl, roi_col, card._roe, row2, row3):
                     wdg.bind("<ButtonPress-1>", self._pos_press, add="+")
                     wdg.bind("<B1-Motion>", self._pos_motion, add="+")
@@ -2249,7 +2267,7 @@ class TradingClient:
 
             self._cfg(card._badge, text=side_txt, bg=side_color)
             self._cfg(card._title, text=t)
-            self._cfg(card._tag_cross, text=f"Cross {lev}x")
+            self._cfg(card._tag_margin, text=f"{margin_tag} {lev}x")
             if self._is_auto_pos(t, p):
                 self._cfg(card._tag_src, text="자동", bg="#1f3b57", fg="#7fb8ff")
             elif self._auto_pos_read_error:
@@ -2259,7 +2277,7 @@ class TradingClient:
             pred = self.predict_score(t, ptype, p.get('entry_score', 0))  # Predict Score(0~100)
             arrow = {"up": "▲", "down": "▼", "flat": "‒"}[pred['trend']]
             self._cfg(card._trend_light, text=f"P{pred['score']}{arrow}", fg=pred['tier_color'])
-            warn_txt = "!!!!" if risk >= 70 else ("PRED⚠" if pred['risk'] == 'HIGH' else "")
+            warn_txt = "청산 주의" if warn_liquidation else ("PRED⚠" if pred['risk'] == 'HIGH' else "")
             self._cfg(card._warn, text=warn_txt)
             entry_time = str(p.get('entry_time') or '').replace('T', ' ', 1)[:19]
             self._cfg(card._entry_time, text=f"진입 {entry_time}" if entry_time else "")
@@ -2275,14 +2293,16 @@ class TradingClient:
             self._cfg(card._roe, text=f"{roe:+.2f}%", fg=pnl_color)
             self._cfg(card._size_val, text=f"{size:,.2f}")
             self._cfg(card._margin_val, text=f"{amt:,.2f}")
-            self._cfg(card._mratio_val, text=f"{risk:.1f}%", fg=risk_color)
-            if is_krw_pos:
-                fmt = lambda v: format_price_adaptive(v, "원")
-            else:
-                fmt = (lambda v: f"{v:,.2f}") if entry >= 1 else (lambda v: f"{v:,.4f}")
+            risk_text = f"{risk:.1f}%" if isolated else ("계좌 기준" if current_margin_mode == 'cross' else "—")
+            self._cfg(card._mratio_val, text=risk_text, fg=risk_color)
+            fmt = lambda v: format_price_adaptive(v, "원" if is_krw_pos else "")
             self._cfg(card._entry_val, text=fmt(entry))
             self._cfg(card._mark_val, text=fmt(cur))
-            self._cfg(card._liq_val, text=fmt(liq))
+            liq_text = fmt(liq) if liq is not None else "—"
+            if liq is not None and isfinite(cur) and cur > 0:
+                distance_pct = max(0.0, (cur - liq if is_long else liq - cur) / cur * 100)
+                liq_text += f" · 약 {distance_pct:.1f}% 남음"
+            self._cfg(card._liq_val, text=liq_text, fg=risk_color)
 
         new_pos_order = [p['ticker'] for p in pos_list]
         now = time.time()
@@ -2355,6 +2375,8 @@ class TradingClient:
         acc = read_account_snapshot()
         if acc:
             self._account = acc
+            if current_margin_mode != self._last_margin_mode_shown:
+                self._highlight_margin_mode(current_margin_mode)
             if self._order_defaults_need_account:
                 self._fill_order_defaults()
             self._update_account_labels()
@@ -2362,12 +2384,12 @@ class TradingClient:
                 self._auto_close_check()
             except Exception as e:
                 print(f"자동정리 확인 실패: {e}")
+        else:
+            self._cfg(self.liquidation_warning, text="")
         try:
             self._write_claude_view()
         except Exception as e:
             print(f"claude_view 저장 실패: {e}")
-            if current_margin_mode != self._last_margin_mode_shown:
-                self._highlight_margin_mode(current_margin_mode)
         self.root.after(1000, self.poll_files)
 
     def _update_account_labels(self):
@@ -2378,6 +2400,13 @@ class TradingClient:
         self.cash_label.config(text=f"현금: ${balance:,.2f}")
         self._update_invested_pnl_labels(pos_list)  # [2026-11-25] 투입·수익은 포지션 탭 선택(전체/자동진입/사용자 진입) 기준
         self.total_label.config(text=f"총자산: ${total:,.2f}")
+        warning = ""
+        snapshot_time = self._entry_epoch(ts)
+        if current_margin_mode == 'isolated' and snapshot_time is not None and -2 <= time.time() - snapshot_time <= 30:
+            risk, ticker = max(((_isolated_margin_used_pct(p), p['ticker']) for p in pos_list), default=(0.0, ""))
+            if risk >= LIQUIDATION_WARNING_PCT:
+                warning = f"청산 주의 {ticker} {risk:.0f}%"
+        self._cfg(self.liquidation_warning, text=warning)
         # 외부통장 잔액 + (지금까지 실생활로 빠져나간 돈) - (지금까지 넣은 돈) = 진짜 순수익(트레이딩 성과)
         net_profit = (total + bank_balance) + bank_total_spent - bank_total_deposit
         self.bank_label.config(
@@ -3307,7 +3336,7 @@ class TradingClient:
         self._send_and_wait('reset', label="리셋")
 
     def toggle_margin_mode(self):
-        new_mode = 'isolated' if current_margin_mode == 'cross' else 'cross'
+        new_mode = 'cross' if current_margin_mode == 'isolated' else 'isolated'
         label = "크로스 마진" if new_mode == 'cross' else "격리 마진"
         if not messagebox.askyesno(
             "마진 모드 전환",
@@ -3317,14 +3346,15 @@ class TradingClient:
                "격리: 포지션별 배정 증거금의 90% 손실 시 그 포지션만 즉시 강제청산")
         ):
             return
-        self._highlight_margin_mode(new_mode)
         self._send_and_wait('set_margin_mode', ticker=new_mode, label=f"{label} 전환")
 
     def _highlight_margin_mode(self, mode):
         if mode == 'cross':
             self._cfg(self.btn_margin_mode, text="크로스", bg="#1a7abf", fg="white")
-        else:
+        elif mode == 'isolated':
             self._cfg(self.btn_margin_mode, text="격리", bg="#996600", fg="white")
+        else:
+            self._cfg(self.btn_margin_mode, text="마진 모드", bg="#666666", fg="white")
         self._last_margin_mode_shown = mode
 
     def open_position(self, position_type):
@@ -3371,6 +3401,10 @@ class TradingClient:
             warnings.append(f"최근 1분에 같은 방향 {recent}건 진입")
         if not warnings:
             return True
+        if current_margin_mode == 'isolated':
+            move_pct = ISOLATED_LIQUIDATION_LOSS_RATIO / leverage * 100
+            adverse_move = '하락' if direction == 'long' else '상승'
+            warnings.insert(0, f"격리 {leverage}배 신규 포지션은 진입가 대비 약 {move_pct:g}% {adverse_move} 시 강제청산")
         details = "\n".join(f"• {warning}" for warning in warnings)
         return messagebox.askyesno(
             "수동 진입 위험 확인",
@@ -4776,15 +4810,20 @@ class TradingClient:
             try:
                 entry_price = float(entry_price_entry.get())
                 amount = float(amount_entry.get())
-                lev = float(lev_entry.get() or DEFAULT_LEVERAGE)
-                if entry_price <= 0 or amount <= 0 or lev <= 0:
+                lev = int(lev_entry.get() or DEFAULT_LEVERAGE)
+                if not all(isfinite(value) and value > 0 for value in (entry_price, amount, lev)):
                     raise ValueError
                 fee = amount * lev * 0.0004  # FEE_RATE — 서버 상수와 동일 값
                 notional = amount * lev
-                liq = entry_price * (1 - 0.9 / lev) if dir_var.get() == "long" else entry_price * (1 + 0.9 / lev)
+                if current_margin_mode == 'isolated':
+                    liq = _isolated_liquidation_price(entry_price, lev, dir_var.get())
+                    liquidation = f"신규 격리 포지션 예상 청산가: ${format_price_adaptive(liq)}"
+                elif current_margin_mode == 'cross':
+                    liquidation = "크로스 청산은 계좌 전체 자산과 유지증거금 기준"
+                else:
+                    liquidation = "계좌 스냅샷에서 마진 모드를 확인하는 중"
                 preview_lbl.config(text=(f"명목가치: ${notional:,.2f}   예상 수수료: ${fee:,.2f}\n"
-                                          f"청산가: ${liq:,.4f}\n"
-                                          f"※ 격리마진 기준(포지션별 개별 청산) — 서버 CROSS_MARGIN_MODE 설정에 따름"))
+                                          f"{liquidation}"))
             except Exception:
                 preview_lbl.config(text="값을 정확히 입력하면 미리보기가 표시됩니다.")
 
@@ -4989,7 +5028,7 @@ class TradingClient:
                     "+ 박스 상단(8) + ATR 높을수록(9). "
                     f"컷 {pp_current_min_score}점 이상 보라. 검증: 12h/24h 70/68%(~10/4, 81건). "
                     "10배 기준 6시간 내 청산 7~17% — 카드의 권장 레버리지를 꼭 지킬 것."),
-            ("Predict Score (P##)", "포지션 카드의 'Cross Nx' 옆 P##▲▼ 표시. 지금 수익(PNL)과는 완전 별개로, "
+            ("Predict Score (P##)", "포지션 카드의 마진 모드·배율 옆 P##▲▼ 표시. 지금 수익(PNL)과는 완전 별개로, "
                         "'보유 방향이 앞으로도 유지될지'만 100점 만점(v2, 차감식)으로 예측한 값이다 — "
                         "가격 기울기(Slope) 30 + 가속도(Acceleration) 25 + CVD 방향일치 20 "
                         "+ EMA 방향일치 15 + Level(진입 당시 원본 점수) 10. "
@@ -5008,8 +5047,8 @@ class TradingClient:
                         "고정 코인은 [코인명]으로 표시되고 항상 맨 위."),
             ("포지션 패널", "화면 하단 검은 패널. 한 번에 최대 2개 표시, 나머지는 위아래 드래그로 스크롤. "
                           "카드 탭 → 티커 자동 입력, Close 버튼 → 즉시 청산, "
-                          "청산가는 증거금 90% 소진 지점(진입가 × (1∓0.9/배율)) — [2026-07-21] 기본이 "
-                          "격리마진(CROSS_MARGIN_MODE=False)으로 바뀌어서 포지션별로 이 지점에서 개별 청산됨. "
+                          "격리에서는 증거금 90% 손실 때 강제청산된다. 카드의 청산 위험은 그 기준을 100%로 표시하며, "
+                          "70%부터 화면 상단에도 경고가 표시된다. 크로스 청산은 계좌 전체 기준이다. "
                           "정렬 버튼 옆 '전체 / 자동진입 / 사용자 진입'을 고르면 카드와 함께 위쪽 '투입'·'수익' 금액도 "
                           "그 포지션만 합쳐서 보여줌(현금·총자산은 계좌 전체)."),
         ]
