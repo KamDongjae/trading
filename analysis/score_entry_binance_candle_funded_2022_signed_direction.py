@@ -299,6 +299,7 @@ def bounded_funding(report):
               **bound_summary(measured),
               "unresolved": [{**row,"signal_at": row["signal_at"].isoformat()} for row in receipts if row["status"] == "unresolved"],
               "per_clock": STUDY.settlement.records(measured, [*december.CLOCK, "contract", "verdict", "probability", *columns[1:]])}
+    result["loss_breakdown_at_55"] = admitted_loss_breakdown(report, result)
     write_json(OUT, {**report, "funding_mark_bounds": result})
     print("Funding mark bounds:", result["exact"], "exact +", result["bounded_additional"], "bounded. At 55", result["at_55"], flush=True)
 
@@ -339,6 +340,35 @@ def bound_summary(measured):
                                           for month in sorted(selected.block_start.unique())}}
 
 
+def admitted_loss_breakdown(report, bounds):
+    ranges = {row["signal_at"]: row for row in bounds["per_clock"]}
+    price_only = {row["signal_at"]: row["net_pct"] for row in report["coverage_exact"]["funding_errors"] if row["verdict"] == "LONG"}
+    fee, slip = report["fee_per_side"], report["slippage_per_side"]
+    counts = {state: {"net_win": 0, "wrong_price_direction": 0, "right_price_direction_below_cost": 0,
+                      "unresolved": 0} for state in STATES}
+    for row in report["orders"]:
+        if row["probability"] < TARGET:
+            continue
+        entry = row["signal_at"]
+        result = ranges[entry]
+        low, high = result["trial_net_low_pct"], result["trial_net_high_pct"]
+        if low is not None and low > 0.:
+            category = "net_win"
+        elif high is not None and high <= 0.:
+            long_net = row["long_net_pct"]
+            long_price = long_net - row["long_funding_pct"] if long_net is not None else price_only.get(entry)
+            if long_price is None:
+                category = "unresolved"
+            else:
+                ratio = (1. + fee + long_price / 100.) / (1. - fee) * (1. + slip) / (1. - slip)
+                desired_move = (ratio - 1.) * funding.SIDE[row["verdict"]]
+                category = "right_price_direction_below_cost" if desired_move > 0. else "wrong_price_direction"
+        else:
+            category = "unresolved"
+        counts[row["market_regime"]][category] += 1
+    return {"by_regime": counts, "all": {key: sum(view[key] for view in counts.values()) for key in next(iter(counts.values()))}}
+
+
 def summarize_saved_bounds(report):
     bounds = report["funding_mark_bounds"]
     if STUDY.proof_hash(report["plan"]) != report["seal_sha256"]:
@@ -349,7 +379,7 @@ def summarize_saved_bounds(report):
     measured = frozen.merge(verified[amounts], on="signal_at", validate="one_to_one")
     if len(measured) != len(frozen) or len(measured) != len(verified):
         raise ValueError("Funding ranges must cover the original reserve calendar")
-    updated = {**bounds, **bound_summary(measured)}
+    updated = {**bounds, **bound_summary(measured), "loss_breakdown_at_55": admitted_loss_breakdown(report, bounds)}
     write_json(OUT, {**report, "funding_mark_bounds": updated})
 
 
@@ -361,5 +391,5 @@ if __name__ == "__main__":
         current = settle(current)
     if current["status"] == "settled" and "funding_mark_bounds" not in current and "--prepare-only" not in sys.argv:
         bounded_funding(current)
-    elif "funding_mark_bounds" in current and "same_count_by_regime" not in current["funding_mark_bounds"]:
+    elif "funding_mark_bounds" in current and "loss_breakdown_at_55" not in current["funding_mark_bounds"]:
         summarize_saved_bounds(current)

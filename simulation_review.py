@@ -1036,7 +1036,8 @@ def historical_signed_direction_snapshot(root):
                     note["funding_mark_bounds"] = {key: bounds[key] for key in ("exact", "bounded_additional", "at_55",
                                                                                 "by_regime_at_55", "same_count_net_delta_range_pct_points")}
                     note["funding_mark_bounds"].update({key: bounds[key] for key in ("losses_reduced_range", "same_count_by_regime",
-                                                                                    "omitting_each_entry_month") if key in bounds})
+                                                                                    "omitting_each_entry_month", "loss_breakdown_at_55")
+                                                        if key in bounds})
             else:
                 note["at_55"] = report["results"]["regime_fixed_55"]["all"]["verified"]
                 readback = report.get("direction_readback", {})
