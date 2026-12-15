@@ -2325,6 +2325,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "rank_depth": funded_study_snapshot(root, report, "rank_depth"),
                 "peer_direction": funded_study_snapshot(root, report, "peer_direction"),
                 "return_scale": funded_study_snapshot(root, report, "return_scale"),
+                "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
                 "selected_direction": funded_study_snapshot(root, report, "selected_direction"),
                 "regime_coverage": funded_study_snapshot(root, report, "regime_coverage"),
