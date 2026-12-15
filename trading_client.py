@@ -27,6 +27,11 @@ try:
 except Exception as _e:
     sizing_rule = None
     print(f"⚠️ sizing_rule.py 를 못 불러옴 — 사용자 정의 진입 금액 사용 불가: {_e}")
+try:
+    import live_tab  # [2026-12-15 사용자 요청] 실전 탭(바이낸스 USDT 선물 조회 + API 키 등록)
+except Exception as _e:
+    live_tab = None
+    print(f"⚠️ live_tab.py 를 못 불러옴 — 실전 탭 사용 불가: {_e}")
 
 # ============================================================
 # 저장 경로
@@ -627,7 +632,7 @@ class TradingClient:
         self.FONT_SMALL = FONT_SMALL
 
         # 상단 정보
-        info_outer = tk.Frame(self.root, bd=1, relief="groove")
+        self.info_outer = info_outer = tk.Frame(self.root, bd=1, relief="groove")
         info_outer.pack(side="top", fill="x", padx=6, pady=(6, 2))
 
         # 외부 통장 (거래소 밖의 내 진짜 지갑) — 입금은 새 돈이 생기는 것, 출금은 실생활로 빠져나가 사라지는 것
@@ -695,8 +700,9 @@ class TradingClient:
         self.server_label.pack(side="left", padx=LABEL_PADX)
 
         # 버튼
-        btn_frame = tk.Frame(self.root)
+        self.btn_frame = btn_frame = tk.Frame(self.root)
         btn_frame.pack(side="bottom", fill="x", padx=4, pady=(2, 8))
+        self._mock_order_btns = []  # 실전 탭에서는 숨김(전부 모의 계좌용)
         lbl_font = ("Arial", FONT_BTN, "bold")
         for text, color, cmd in [
             ("롱 진입", "#44aa44", lambda e: self.open_position("long")),
@@ -710,13 +716,15 @@ class TradingClient:
                            font=lbl_font, width=BTN_WIDTH, relief="raised", bd=1, cursor="hand2")
             btn.pack(side="left", padx=BTN_PADX, ipady=BTN_IPADY)
             btn.bind("<ButtonRelease-1>", cmd)
+            self._mock_order_btns.append(btn)
+        self._mock_btn_pack = {"side": "left", "padx": BTN_PADX, "ipady": BTN_IPADY}
         btn_exit = tk.Label(btn_frame, text="종료", bg="#cc0000", fg="white", font=lbl_font,
                             width=BTN_EXIT_WIDTH, relief="raised", bd=1, cursor="hand2")
         btn_exit.pack(side="right", padx=BTN_PADX, ipady=BTN_IPADY)
         btn_exit.bind("<ButtonRelease-1>", lambda e: self.safe_exit())
 
         # 입력
-        input_frame = tk.Frame(self.root, bd=1, relief="groove")
+        self.input_frame = input_frame = tk.Frame(self.root, bd=1, relief="groove")
         input_frame.pack(side="bottom", fill="x", padx=6, pady=(2, 1))
         inp = tk.Frame(input_frame)
         inp.pack(padx=4, pady=4)
@@ -824,8 +832,14 @@ class TradingClient:
         self.btn_view_forecast = tk.Label(view_bar, text="예측", font=("Arial", self.FONT_SMALL, "bold"),
                                           bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2",
                                           padx=10, pady=3)
-        self.btn_view_forecast.pack(side="left", padx=(3, 0), fill="x", expand=True)
+        self.btn_view_forecast.pack(side="left", padx=3, fill="x", expand=True)
         self.btn_view_forecast.bind("<ButtonRelease-1>", lambda e: self.switch_view('forecast'))
+        # [2026-12-15 사용자 요청] 실전 탭 — 바이낸스 USDT 선물 실계좌(live_tab.py, 조회 전용)
+        self.btn_view_live = tk.Label(view_bar, text="실전", font=("Arial", self.FONT_SMALL, "bold"),
+                                      bg="#eeeeee", fg="black", relief="raised", bd=1, cursor="hand2",
+                                      padx=10, pady=3)
+        self.btn_view_live.pack(side="left", padx=(3, 0), fill="x", expand=True)
+        self.btn_view_live.bind("<ButtonRelease-1>", lambda e: self.switch_view('live'))
 
         # 거래소 토글 — 코인탭 전용(빗썸/업비트). 여기서 고른 거래소가 코인 목록/차트/
         # 롱숏진입 명령에 그대로 쓰인다(self.current_exchange).
@@ -938,6 +952,12 @@ class TradingClient:
         self._build_rank_panel()
         self._build_status_panel()  # [2026-11-26] 상황 탭
         self._build_forecast_panel()  # [2026-12-07] 예측 탭
+        self.live_panel = None  # [2026-12-15] 실전 탭 — 실패해도 모의 자동진입은 계속 돌게 따로 감쌈
+        if live_tab is not None:
+            try:
+                self.live_panel = live_tab.LivePanel(self.root, self.FONT_SMALL)
+            except Exception as e:
+                print(f"실전 탭 만들기 실패: {e}")
         self._latest_rows = {}  # [2026-10-05 추가] 정보 모달용 — 티커별 최신 row dict 캐시
         # [2026-10-12 추가] 롱/숏 진입 테두리(초록/빨강)가 켜진 시작 시각. 키=(거래소, 티커),
         # 값={'dir','since','seen'}. 신호가 꺼지면 지우고, 다시 켜지면 그 시각부터 다시 센다.
@@ -1193,12 +1213,20 @@ class TradingClient:
         """코인 목록 화면과 포지션 목록 화면을 서로 다른 화면처럼 완전히 분리해서 보여준다."""
         if mode == self.view_mode:
             return
+        if mode == 'live' and self.live_panel is None:
+            messagebox.showerror("실전 탭", "live_tab.py 를 불러오지 못했어. 클라이언트 콘솔 메시지를 확인해줘.")
+            return
+        if 'live' in (mode, self.view_mode):
+            self._set_mock_controls_visible(mode != 'live')
         self.view_mode = mode
         self.rank_panel.pack_forget()
         if hasattr(self, 'status_panel'):
             self.status_panel.pack_forget()  # [2026-11-26] 상황 탭
         if hasattr(self, 'forecast_panel'):
             self.forecast_panel.pack_forget()  # [2026-12-07] 예측 탭
+        if self.live_panel is not None:  # [2026-12-15] 실전 탭
+            self.live_panel.pack_forget()
+            self.live_panel.set_active(mode == 'live')
         if mode == 'coins':
             self._hide_pos_panel()
             self.pos_sort_bar.pack_forget()
@@ -1229,6 +1257,13 @@ class TradingClient:
             self.sortbar.pack_forget()
             self.exchange_bar.pack_forget()
             self.forecast_panel.pack(fill="both", expand=True, padx=4, pady=2)
+        elif mode == 'live':  # [2026-12-15] 실전 탭
+            self._hide_pos_panel()
+            self.pos_sort_bar.pack_forget()
+            self.tree_container.pack_forget()
+            self.sortbar.pack_forget()
+            self.exchange_bar.pack_forget()
+            self.live_panel.pack(fill="both", expand=True, padx=4, pady=2)
         else:
             self.tree_container.pack_forget()
             self.sortbar.pack_forget()
@@ -1238,6 +1273,17 @@ class TradingClient:
             _, _, pos_list = self._account
             self._render_pos_panel(pos_list)
         self._highlight_view_buttons()
+
+    def _set_mock_controls_visible(self, visible):
+        """[2026-12-15] 실전 탭에서는 모의 계좌 잔고·입력칸·주문 버튼을 숨긴다(실전 주문으로 착각 방지)."""
+        if visible:
+            self.info_outer.pack(side="top", fill="x", padx=6, pady=(6, 2), before=self.btn_frame)
+            self.input_frame.pack(side="bottom", fill="x", padx=6, pady=(2, 1), after=self.btn_frame)
+            for b in self._mock_order_btns:
+                b.pack(**self._mock_btn_pack)
+        else:
+            for w in (self.info_outer, self.input_frame, *self._mock_order_btns):
+                w.pack_forget()
 
     def set_pos_sort(self, key):
         """포지션 탭 정렬 버튼 클릭 — 같은 버튼 다시 누르면 오름/내림차순 반전."""
@@ -1346,7 +1392,8 @@ class TradingClient:
 
     def _highlight_view_buttons(self):
         for mode, b in (('coins', self.btn_view_coins), ('rank', self.btn_view_rank),
-                        ('positions', self.btn_view_positions), ('status', self.btn_view_status)):
+                        ('positions', self.btn_view_positions), ('status', self.btn_view_status),
+                        ('live', self.btn_view_live)):
             if self.view_mode == mode:
                 self._cfg(b, bg="#1a7abf", fg="white")
             else:
