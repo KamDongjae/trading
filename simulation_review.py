@@ -335,7 +335,7 @@ def final_review_evidence(payload, *, short=False):
     if "account_source_error" in loss:
         loss_summary["account_source_error"] = loss["account_source_error"]
     account = proposal.get("auto_entry_losses", {})
-    account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "matched_records",
+    account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "account_snapshot_kst", "matched_records",
                                                     "realized_loss_count", "unrealized_loss_count") if key in account}
     basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
                                           "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
@@ -359,6 +359,27 @@ def finalize_review(author, instruction, payload, fields):
               flush=True)
         return ask(author, instruction + " 답변은 각 항목의 결정과 근거를 짧게 적으세요.",
                    final_review_evidence(payload, short=True), fields, timeout=FINAL_REVIEW_RETRY_TIMEOUT)
+
+
+def critique_review(critic, instruction, payload, fields):
+    evidence = final_review_evidence({**payload, "gpt": {}}, short=True)
+    del evidence["gpt"]
+    loss = payload["result"].get("loss_cases") or {}
+    proposal = payload["claude"]
+    account = proposal.get("auto_entry_losses") or {}
+    examples = {key: account[key][:4] for key in (
+        "loss_examples", "comparison_examples", "observed_breach_examples") if key in account}
+    model = loss.get("model_5x") or {}
+    samples = {key: model[key][:4] for key in ("classification_changes", "matched_account_examples") if key in model}
+    diagnostics = {key: loss[key] for key in ("feature_medians", "by_month", "filter_note") if key in loss}
+    with_examples = {**evidence, "account_examples": examples, "model_examples": samples, "loss_diagnostics": diagnostics,
+                     "claude": {**evidence["claude"], **{key: proposal[key] for key in ("proposal", "loss_analysis") if key in proposal}}}
+    try:
+        return ask(critic, instruction, with_examples, fields)
+    except subprocess.TimeoutExpired:
+        print(f"Critique timed out for {payload['result']['run_id']}; retrying with the decision inputs only", flush=True)
+        return ask(critic, instruction + " 각 항목의 결론과 수치 근거를 짧게 답하세요.",
+                   evidence, fields, timeout=FINAL_REVIEW_RETRY_TIMEOUT)
 
 
 def git(directory, *arguments, input_text=None):
@@ -665,8 +686,11 @@ def review(root, result, strategy_path, pending_path):
     note = solo_note(author, critic)
     reviewed_result = review_result_evidence(result)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
-    if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
-            or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()):
+    refreshed_account = (result.get("loss_cases") or {}).get("account_refresh")
+    regenerate_proposal = (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
+                           or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()
+                           or (refreshed_account is not None and proposal.get("account_refresh") != refreshed_account))
+    if regenerate_proposal:
         breach_path = root / "results" / "auto_entry_loss_breaches.json"
         prior_breaches = read_json(breach_path) if breach_path.exists() else []
         loss_evidence, breaches = collect_auto_entry_losses(root, datetime.now(KST), prior_breaches)
@@ -692,6 +716,8 @@ def review(root, result, strategy_path, pending_path):
             raise ValueError("Claude proposed a cut outside the simulation candidates")
         proposal = {"date": date, "run_id": run_id, **proposal, "auto_entry_losses": loss_evidence,
                     "author": AGENT_NAMES[author], "mode": status["mode"]}
+        if refreshed_account is not None:
+            proposal["account_refresh"] = refreshed_account
         try:
             proposal["entry_rule"] = normalize_rule(proposal["entry_rule"])
         except ValueError as error:
@@ -714,9 +740,10 @@ def review(root, result, strategy_path, pending_path):
                 and not is_manual_cleanup_plan(previous_change.get("plan"))):
             previous_code_change = {key: previous_change.get(key) for key in ("run_id", "file", "plan", "error")}
     reply = read_json(reply_path) if reply_path.exists() else {}
-    if (reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
-            or "loss_review" not in reply or not reply.get("includes_account_losses")):
-        reply = ask(critic,
+    if (regenerate_proposal or reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
+            or "loss_review" not in reply or not reply.get("includes_account_losses")
+            or (refreshed_account is not None and reply.get("account_refresh") != refreshed_account)):
+        reply = critique_review(critic,
                     note + RETURN_REVIEW_FOCUS + "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
                     "승인할 cut을 실험 후보에서 하나 고르세요. 변경을 승인하지 않으면 "
@@ -743,6 +770,8 @@ def review(root, result, strategy_path, pending_path):
         reply = {"date": date, "run_id": run_id, **reply, "includes_account_losses": True,
                  "author": AGENT_NAMES[critic], "mode": status["mode"],
                  "independent_cross_review": not solo}
+        if refreshed_account is not None:
+            reply["account_refresh"] = refreshed_account
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
