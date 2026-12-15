@@ -1,22 +1,50 @@
 @echo off
+setlocal
 chcp 65001 > nul
-rem 코드/조건식/리포트 변경분을 자동으로 commit + push 한다.
-rem 데이터(csv, data_archive), 백업 zip, .bak 파일은 올리지 않는다.
-rem [2026-10-12] 새 변경이 없어도 push를 시도한다 — 이전 push가 실패해서 로컬에만 남은 commit을 다시 올리기 위해.
-cd /d C:\Users\K\Desktop\trading
+cd /d "%~dp0" || exit /b 1
+if not exist "results\." mkdir "results" || exit /b 1
+rem Git이 작업 트리를 갱신하는 동안 추적 중인 파일을 로그로 열지 않는다.
+set "push_log=results\git_push_log.txt"
+set "GIT_TERMINAL_PROMPT=0"
+set "GCM_INTERACTIVE=never"
 
-echo [%date% %time%] auto push start >> git_push_log.txt
-git pull --rebase --autostash >> git_push_log.txt 2>&1
+echo [%date% %time%] auto push start >> "%push_log%"
+call :sync >> "%push_log%" 2>&1
+set "push_result=%errorlevel%"
+echo [%date% %time%] push done (code %push_result%) >> "%push_log%"
+exit /b %push_result%
 
-git add *.py *.txt *.md *.bat *.json restart_all.ps1 restart_if_changed.ps1 watch_trading_services.ps1 reports analysis backups ":(exclude)reports/service_watchdog.log" >> git_push_log.txt 2>&1
-git reset -q -- collector_log.txt git_push_log.txt >> git_push_log.txt 2>&1
+:sync
+git diff --cached --quiet
+if errorlevel 2 exit /b %errorlevel%
+if errorlevel 1 (
+    echo Index already contains staged changes. Auto push stopped.
+    exit /b 1
+)
+git pull --rebase --autostash || exit /b 1
+
+rem 공유용 코드, 설정, 모의매매 리포트를 올린다. 기기 백업과 포지션 상태는 로컬에 보관한다.
+set "push_paths=results\.auto-git-paths-%RANDOM%-%RANDOM%.nul"
+git ls-files -z --modified --others --exclude-standard -- *.py *.txt *.md *.bat *.json restart_all.ps1 restart_if_changed.ps1 watch_trading_services.ps1 reports analysis ^
+    ":(exclude).codex-attachments/" ":(exclude)backups/" ":(exclude)claude_view/auto_entry_positions.json" ":(exclude)reports/service_watchdog.log" ^
+    ":(exclude)strategies/binance_v3_short.json" ":(exclude)strategies/binance_v3_short_entry.py" ^
+    ":(exclude)collector_log.txt" ":(exclude)git_push_log.txt" > "%push_paths%"
+if errorlevel 1 (
+    del /q "%push_paths%"
+    exit /b 1
+)
+git --literal-pathspecs add --pathspec-from-file="%push_paths%" --pathspec-file-nul
+set "stage_result=%errorlevel%"
+del /q "%push_paths%"
+if not "%stage_result%"=="0" exit /b %stage_result%
 
 git diff --cached --quiet
-if %errorlevel%==0 (
-    echo [%date% %time%] no new changes >> git_push_log.txt
+if errorlevel 2 exit /b %errorlevel%
+if errorlevel 1 (
+    git commit -m "auto: update %date% %time%" || exit /b 1
 ) else (
-    git commit -m "auto: update %date% %time%" >> git_push_log.txt 2>&1
+    echo [%date% %time%] no new changes
 )
 
-git push >> git_push_log.txt 2>&1
-echo [%date% %time%] push done (code %errorlevel%) >> git_push_log.txt
+git push
+exit /b %errorlevel%
