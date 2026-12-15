@@ -29,6 +29,11 @@ CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, d
 CODE_REVIEWER = "claude"
 CODE_REVIEW_ROUNDS = 2  # [2026-12-08 사용자 요청] GPT 거부 시 해결책 받아 1회 재수정·재검토
 CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
+ISOLATED_IMPORT_GUIDANCE = (
+    "Python -I 가져오기 검증을 쓸 때는 작업 폴더에서 검토 대상 파일의 절대 경로를 구하고 "
+    "importlib.util.spec_from_file_location으로 그 파일을 지정하세요. "
+    "-I에서는 현재 폴더가 모듈 검색 경로에 자동으로 들어가지 않습니다. "
+)
 # [2026-12-09 사용자 요청] 회차마다 양쪽 참여 가능 여부 확인. 5분은 '미응답' 기준(짧은 확인 질문에 5분 안에
 # 답이 없거나 CLI 오류)이고, 정상 진행 중인 긴 작업(코드 편집 CODE_EDIT_TIMEOUT 등)에는 적용하지 않음.
 # 한쪽만 응답하면 그쪽이 작성·검토를 별도 세션으로 나눠 단독 진행(기준·3배 상한·1000줄 제한 그대로),
@@ -513,7 +518,7 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
         note = solo_note(editor_name, reviewer_name)
         edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if editor_name == "claude" else
                      "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
-                     "서비스 실행이나 재시작 명령은 쓰지 마세요.")
+                     "서비스 실행이나 재시작 명령은 쓰지 마세요. " + ISOLATED_IMPORT_GUIDANCE)
         feedback = None
         for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
             if feedback is None:
@@ -542,6 +547,7 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                           "[2026-12-08 사용자 결정] 여기서 '실제 거래'는 live_trader*.py·binance_executor.py의 실제 돈 주문만 뜻합니다. "
                           "trading_client.py의 모의 자동진입(모의 계좌 진입·정리, send_command('close_tracked') 등 서버 모의 명령)은 "
                           "실거래가 아니므로 그 자체로는 거부 사유가 아닙니다. 모의 동작의 정확성·회귀 위험은 그대로 검토하세요. "
+                          + ISOLATED_IMPORT_GUIDANCE +
                           "REJECT일 때는 이유만 쓰지 말고, fix에 거부 사유마다 그 문제를 해결하는 구체적 대안을 "
                           "적으세요(어느 함수·상수를 어떻게 바꾸면 APPROVE할 수 있는지, 기본값·조건·검증 방법까지). "
                           "합의안의 목적을 살리는 방향으로 제시하세요. APPROVE면 fix는 '없음'.",
@@ -845,7 +851,7 @@ def review(root, result, strategy_path, pending_path):
                 "운영 계좌 손실 근거와 합의된 코드 수정 범위, 대상 모듈, 검증 기준을 적으세요. "
                 "합의되지 않은 코드 제안은 남은 쟁점으로 표시하세요. "
                 "previous_code_change가 rejected면 거기 적힌 검토자 해결책을 반영해 지시서를 고쳐 다시 시도하세요"
-                "(같은 사유로 또 거부되지 않게). "
+                "(같은 사유로 또 거부되지 않게). " + ISOLATED_IMPORT_GUIDANCE +
                 "code_change에는 Claude와 GPT가 둘 다 동의한 코드 수정만 구현 지시서로 적으세요"
                 "(대상 파일, 바꿀 함수·상수, 바뀔 동작, 되돌리는 법). 이 지시서는 곧바로 GPT가 구현하고 "
                 "Claude가 diff를 검토한 뒤 git에 올립니다. " + CODE_MAP + " code_target에는 대상 파일 하나(" + ", ".join(sorted(CODE_TARGETS)) + " 중)를 쓰세요. "
