@@ -7,6 +7,7 @@ rem Git이 작업 트리를 갱신하는 동안 추적 중인 파일을 로그�
 set "push_log=results\git_push_log.txt"
 set "GIT_TERMINAL_PROMPT=0"
 set "GCM_INTERACTIVE=never"
+set "LC_ALL=C"
 
 echo [%date% %time%] auto push start >> "%push_log%"
 call :sync >> "%push_log%" 2>&1
@@ -46,5 +47,25 @@ if errorlevel 1 (
     echo [%date% %time%] no new changes
 )
 
-git push
+call :push_with_retry
+exit /b %errorlevel%
+
+:push_with_retry
+set "push_attempt_log=results\.auto-git-push-%RANDOM%-%RANDOM%.txt"
+git push --porcelain > "%push_attempt_log%" 2>&1
+set "first_push_result=%errorlevel%"
+type "%push_attempt_log%"
+if "%first_push_result%"=="0" (
+    del /q "%push_attempt_log%"
+    exit /b 0
+)
+findstr /L /C:"[rejected] (fetch first)" /C:"[rejected] (non-fast-forward)" "%push_attempt_log%" > nul
+set "remote_advanced=%errorlevel%"
+del /q "%push_attempt_log%"
+if not "%remote_advanced%"=="0" exit /b %first_push_result%
+
+rem The independent review publisher may update the remote after the first pull.
+echo [%date% %time%] remote advanced during auto push, rebasing and retrying once
+git pull --rebase --autostash || exit /b 1
+git push --porcelain
 exit /b %errorlevel%
