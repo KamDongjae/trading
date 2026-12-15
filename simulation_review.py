@@ -2270,6 +2270,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
                 "rank_depth": funded_study_snapshot(root, report, "rank_depth"),
                 "peer_direction": funded_study_snapshot(root, report, "peer_direction"),
+                "return_scale": funded_study_snapshot(root, report, "return_scale"),
                 "joint_policy_replay": funded_study_snapshot(root, report, "joint_policy_replay"),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
