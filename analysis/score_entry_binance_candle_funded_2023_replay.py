@@ -139,6 +139,31 @@ def comparison(rows):
             "different_directions": int(current.verdict.ne(current.original_side).sum())}
 
 
+def direction_readback(report):
+    plan = report["sealed_plan"]
+    if STUDY.proof_hash(plan) != report["seal_sha256"]:
+        raise ValueError("Use the original direction forecasts for the historical readback")
+    settled = report["settled_orders"]
+    if [{field: row[field] for field in FIELDS} for row in settled] != plan["orders"]:
+        raise ValueError("The funded direction readback must match every sealed action")
+    rows = pd.DataFrame(settled, columns=[*FIELDS, *STUDY.settlement.CASHFLOW_FIELDS])
+    score_long = rows.verdict.eq("LONG")
+    strength_long = rows.signed_strength.ge(0.)
+    raw_payoff = rows.long_net_pct.where(score_long, rows.short_net_pct)
+    if not np.allclose(rows.net_pct.astype(float), raw_payoff.astype(float), equal_nan=True, rtol=0., atol=1.e-10):
+        raise ValueError("The selected and paired receipts disagree on the selected action's cashflow")
+    opposed = rows.loc[score_long.ne(strength_long)]
+    switched = opposed.assign(verdict=np.where(strength_long.loc[opposed.index], "LONG", "SHORT"),
+                              probability=opposed.p_long.where(strength_long, opposed.p_short),
+                              net_pct=opposed.long_net_pct.where(strength_long, opposed.short_net_pct),
+                              original_side=opposed.verdict, original_net_pct=opposed.net_pct)
+    return {"status": "post_settlement_diagnostic", "signed_strength": "unadjusted standardized return estimate",
+            "selected_score_with_agreement": metrics(rows.loc[score_long.eq(strength_long)]),
+            "selected_score_disagreements": metrics(opposed), "strength_direction_on_identical_disagreements": metrics(switched),
+            "same_count_disagreements": comparison(switched),
+            "strength_direction_meets_55_on_disagreements": int(switched.probability.ge(TARGET).sum())}
+
+
 def settle(report):
     plan, excluded = report["sealed_plan"], report["excluded"]
     if STUDY.proof_hash(plan) != report["seal_sha256"] or STUDY.proof_hash(excluded) != report["exclusion_sha256"]:
@@ -161,8 +186,10 @@ def settle(report):
               "regime_prior_adaptive": metrics(paid.loc[adaptive]), "same_count_prior_adaptive": comparison(paid.loc[adaptive]),
               "score_side_conflicts": int((paid.verdict.eq("LONG") != paid.signed_strength.ge(0)).sum()),
               "cannot_certify_across_months": True}
-    write_json(OUT, {**report, "status": "funded_historical_replay", "coverage_exact": coverage, "results": result,
-                     "settled_orders": STUDY.settlement.records(paid, [*FIELDS, *STUDY.settlement.CASHFLOW_FIELDS])})
+    updated = {**report, "status": "funded_historical_replay", "coverage_exact": coverage, "results": result,
+               "settled_orders": STUDY.settlement.records(paid, [*FIELDS, *STUDY.settlement.CASHFLOW_FIELDS])}
+    updated["direction_readback"] = direction_readback(updated)
+    write_json(OUT, updated)
     print("Exact verification", coverage["exact_funding"], "/", len(rows), "fixed 55", result["regime_fixed_55"]["all"], flush=True)
 
 
@@ -174,3 +201,5 @@ if __name__ == "__main__":
     sealed = existing if existing is not None else prepare()
     if sealed is not None and sealed["status"] == "sealed_before_pricing" and not args.prepare_only:
         settle(sealed)
+    elif sealed is not None and sealed["status"] == "funded_historical_replay" and "direction_readback" not in sealed:
+        write_json(OUT, {**sealed, "direction_readback": direction_readback(sealed)})

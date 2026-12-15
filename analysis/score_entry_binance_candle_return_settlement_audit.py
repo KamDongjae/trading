@@ -21,7 +21,7 @@ from score_entry_binance_candle_four_action_paper import PAYOUTS
 from score_entry_binance_candle_universe_calibration_paper import COSTS, side_revision
 from score_entry_binance_funding_payments import BOUNDARY, MAX_PRIOR_AGE, parse_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
-from score_entry_net_policy_audit import ROOT, STATES, TARGET, kst_now
+from score_entry_net_policy_audit import ROOT, STATES, TARGET, kst_now, observed_target, score_win_order
 from simulation_review import write_json
 
 
@@ -181,10 +181,51 @@ def verify_pair(db, fixed, trial, now, *, signal=None, quote=fetch_closed, clock
     return matched
 
 
+def disjoint_signals(paired, hold):
+    """Reserve the first available window on the sealed calendar, before considering receipts."""
+    reserved = []
+    next_fill = None
+    for row in paired:
+        fill = pd.Timestamp(row["fill_at"])
+        if next_fill is None or fill >= next_fill:
+            reserved.append(row["signal_at"])
+            next_fill = fill + hold
+    return reserved
+
+
+def paired_metrics(proofs):
+    common = [proof for proof in proofs if all(proof[arm]["probability"] >= TARGET for arm in ("fixed", "trial"))]
+    summary = {"verified_clocks": len(proofs), "both_admitted_at_55": len(common)}
+    for arm in ("fixed", "trial"):
+        outcomes = pd.Series([proof[arm]["net_pct"] for proof in proofs if proof[arm]["probability"] >= TARGET], dtype=float)
+        joint = pd.Series([proof[arm]["net_pct"] for proof in common], dtype=float)
+        actions = pd.DataFrame([{"signal_at": proof["signal_at_kst"], **action}
+                                for proof in proofs for action in proof[f"{arm}_funded_actions"]],
+                               columns=["signal_at", "contract", "probability", "net_pct"])
+        summary[arm] = {"at_55": {**observed_target(outcomes), "losses": int(outcomes.le(0.).sum())},
+                        "on_both_admitted_clocks": {**observed_target(joint), "losses": int(joint.le(0.).sum())},
+                        "paid_direction_order": score_win_order(actions, "probability", ("signal_at", "contract"))}
+    summary["trial_minus_fixed_on_both_admitted_pct_points"] = (
+        sum(proof["trial"]["net_pct"] - proof["fixed"]["net_pct"] for proof in common) if common else None)
+    return summary
+
+
+def disjoint_summary(reservations, due, verified):
+    proofs = [verified[signal] for signal in reservations if signal in verified]
+    due_signals = {row["signal_at"] for row in due}
+    return {"rule": "first sealed fill, then first fill at or after each four-hour exit",
+            "reserved_clocks": len(reservations), "due_clocks": sum(signal in due_signals for signal in reservations),
+            "due_without_independent_receipt": sum(signal in due_signals and signal not in verified for signal in reservations),
+            "first_reserved_signal_kst": reservations[0] if reservations else None,
+            "latest_verified_signal_kst": proofs[-1]["signal_at_kst"] if proofs else None,
+            "all": paired_metrics(proofs),
+            "by_regime": {state: paired_metrics([proof for proof in proofs if proof["market_regime"] == state]) for state in STATES}}
+
+
 def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, clock):
     db.execute(PAIR_SCHEMA)
     keys = fixed["revision"], trial["revision"]
-    paired = db.execute("""SELECT trial.signal_at, j.fill_at, outcome.verified_at, audit.market_regime
+    paired = db.execute("""SELECT trial.signal_at, j.fill_at, outcome.verified_at, audit.evidence
                            FROM paper_joint_return_scale_forecast trial
                            JOIN paper_joint_return_scale_forecast fixed ON fixed.joint_revision=trial.joint_revision
                                AND fixed.signal_at=trial.signal_at AND fixed.revision=?
@@ -193,15 +234,18 @@ def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, cl
                                AND outcome.verified_at<=?
                            LEFT JOIN paper_joint_score_pair_audit audit ON audit.fixed_revision=fixed.revision
                                AND audit.trial_revision=trial.revision AND audit.signal_at=trial.signal_at AND audit.observed_at<=?
-                           WHERE trial.revision=? AND trial.joint_revision=? AND trial.sealed_at<=?
-                           ORDER BY trial.signal_at DESC""",
+                           WHERE trial.revision=? AND trial.joint_revision=? AND trial.sealed_at<=? AND fixed.sealed_at<=?
+                           ORDER BY j.fill_at, trial.signal_at""",
                         (keys[0], checked.isoformat(), checked.isoformat(), keys[1], trial["joint_revision"],
-                         observed.isoformat())).fetchall()
+                         observed.isoformat(), observed.isoformat())).fetchall()
     hold = pd.Timedelta(minutes=trial["hold_minutes"])
+    reservations = disjoint_signals(paired, hold)
+    reserved_signals = set(reservations)
     due = [row for row in paired if pd.Timestamp(row["fill_at"]) + hold <= observed]
-    verified = {row["signal_at"]: row["market_regime"] for row in due if row["market_regime"] is not None}
+    verified = {row["signal_at"]: json.loads(row["evidence"]) for row in due if row["evidence"] is not None}
     funded = [row for row in due if row["verified_at"] is not None]
     todo = [row for row in funded if row["signal_at"] not in verified]
+    todo.sort(key=lambda row: row["signal_at"] not in reserved_signals)
     errors = []
     for row in todo[:2]:
         try:
@@ -211,23 +255,21 @@ def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, cl
             with db:
                 db.execute("INSERT OR IGNORE INTO paper_joint_score_pair_audit VALUES (?,?,?,?,?,?)",
                            (*keys, row["signal_at"], checked.isoformat(), proof["market_regime"], json.dumps(proof, allow_nan=False)))
-                saved = db.execute("""SELECT market_regime FROM paper_joint_score_pair_audit
+                saved = db.execute("""SELECT evidence FROM paper_joint_score_pair_audit
                                       WHERE fixed_revision=? AND trial_revision=? AND signal_at=? AND observed_at<=?""",
                                    (*keys, row["signal_at"], checked.isoformat())).fetchone()
             if saved is not None:
-                verified[row["signal_at"]] = saved["market_regime"]
+                verified[row["signal_at"]] = json.loads(saved["evidence"])
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException, sqlite3.Error) as error:
             errors.append({"signal_at_kst": row["signal_at"], "detail": str(error)})
-    by_regime = Counter(verified.values())
+    by_regime = Counter(proof["market_regime"] for proof in verified.values())
     summary = {"status": "verified_samples" if verified else "awaiting_independent_pair",
                "matched_clocks": len(paired), "awaiting_four_hours": len(paired) - len(due), "funded_clocks": len(funded),
                "independently_verified_clocks": len(verified), "funded_awaiting_independent_audit": len(funded) - len(verified),
                "verified_by_regime": {state: by_regime[state] for state in STATES},
-               "retryable_errors": errors}
+               "retryable_errors": errors, "disjoint_four_hour_cohort": disjoint_summary(reservations, due, verified)}
     if verified:
-        payload = db.execute("""SELECT evidence FROM paper_joint_score_pair_audit
-                                WHERE fixed_revision=? AND trial_revision=? AND signal_at=?""", (*keys, max(verified))).fetchone()
-        latest = json.loads(payload["evidence"])
+        latest = verified[max(verified)]
         summary["latest"] = {key: latest[key] for key in
                              ("signal_at_kst", "complete_at_kst", "observed_at_kst", "market_regime", "fixed", "trial")}
     return summary
