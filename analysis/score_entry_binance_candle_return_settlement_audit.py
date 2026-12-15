@@ -193,6 +193,31 @@ def disjoint_signals(paired, hold):
     return reserved
 
 
+def realized_price_directions(proofs, arm):
+    counts = Counter()
+    for proof in proofs:
+        choice = proof[arm]
+        if choice["probability"] < TARGET:
+            continue
+        contract = proof.get("contracts", {}).get(choice["contract"])
+        if contract is None:
+            counts["missing_boundary_prices"] += 1
+            continue
+        movement = contract["exit_close"] - contract["entry_open"]
+        if movement == 0.:
+            counts["flat"] += 1
+        elif (movement > 0.) == (choice["direction"] == "LONG"):
+            counts["right"] += 1
+            counts["right_but_net_nonpositive"] += int(choice["net_pct"] <= 0.)
+        else:
+            counts["wrong"] += 1
+            counts["wrong_but_net_positive"] += int(choice["net_pct"] > 0.)
+    directional = counts["right"] + counts["wrong"]
+    return {**{key: counts[key] for key in ("right", "wrong", "flat", "missing_boundary_prices",
+                                            "right_but_net_nonpositive", "wrong_but_net_positive")},
+            "direction_accuracy_pct_excluding_flat": 100. * counts["right"] / directional if directional else None}
+
+
 def paired_metrics(proofs):
     common = [proof for proof in proofs if all(proof[arm]["probability"] >= TARGET for arm in ("fixed", "trial"))]
     summary = {"verified_clocks": len(proofs), "both_admitted_at_55": len(common)}
@@ -204,6 +229,7 @@ def paired_metrics(proofs):
                                columns=["signal_at", "contract", "probability", "net_pct"])
         summary[arm] = {"at_55": {**observed_target(outcomes), "losses": int(outcomes.le(0.).sum())},
                         "on_both_admitted_clocks": {**observed_target(joint), "losses": int(joint.le(0.).sum())},
+                        "realized_price_direction_at_55": realized_price_directions(proofs, arm),
                         "paid_direction_order": score_win_order(actions, "probability", ("signal_at", "contract"))}
     summary["trial_minus_fixed_on_both_admitted_pct_points"] = (
         sum(proof["trial"]["net_pct"] - proof["fixed"]["net_pct"] for proof in common) if common else None)

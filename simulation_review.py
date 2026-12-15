@@ -104,6 +104,7 @@ RETURN_REVIEW_FOCUS = (
     "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
+    "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
@@ -341,6 +342,7 @@ def review_result_evidence(result):
                                                                     "minimum_verified_positions_per_rule", "minimum_verified_months_per_rule",
                                                                     "training_readiness") if key in adaptive},
             "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
+            "raw_price_direction_observer": joint.get("raw_price_direction_observer", {"status": "not_registered"}),
             "return_scale_observer": {
                 **{key: return_scale[key] for key in ("status", "revision", "overall") if key in return_scale},
                 "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "awaiting_four_hours", "due_without_receipts",

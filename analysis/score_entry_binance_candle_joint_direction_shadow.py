@@ -16,6 +16,7 @@ import score_entry_binance_candle_joint_disagreement_paper as disagreement_paper
 import score_entry_binance_candle_joint_exclusive_paper as exclusive_paper
 import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
 import score_entry_binance_candle_joint_viability_paper as viability_paper
+import score_entry_binance_candle_raw_price_direction_paper as price_direction_paper
 import score_entry_binance_candle_return_scale_paper as return_scale_paper
 import score_entry_binance_candle_universe_calibration_paper as universe
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
@@ -78,6 +79,10 @@ def load(parent, path=PLAN):
         result["admission_recalibration"] = admission_paper.load(result.get("return_scale"))
     except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
         result["admission_recalibration_error"] = str(error)
+    try:
+        result["raw_price_direction"] = price_direction_paper.load(result.get("return_scale"))
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["raw_price_direction_error"] = str(error)
     return result
 
 
@@ -156,7 +161,8 @@ def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
     db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA
-                     + disagreement_paper.SCHEMA + four_action_paper.SCHEMA + return_scale_paper.SCHEMA)
+                     + disagreement_paper.SCHEMA + four_action_paper.SCHEMA + return_scale_paper.SCHEMA
+                     + price_direction_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -196,7 +202,8 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     adaptive_scan = None
     opportunity_scan = None
     exclusive_scan = None
-    observations = {"viability_scan": None, "disagreement_scan": None, "return_scale_scan": None, "admission_recalibration_scan": None}
+    observations = {"viability_scan": None, "disagreement_scan": None, "return_scale_scan": None,
+                    "admission_recalibration_scan": None, "raw_price_direction_scan": None}
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -247,6 +254,15 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                         observations["admission_recalibration_scan"] = {"status": "unavailable", "detail": str(error)}
                     finally:
                         db.execute("RELEASE admission_recalibration_observation")
+                if plan.get("raw_price_direction") is not None:
+                    db.execute("SAVEPOINT raw_price_direction_observation")
+                    try:
+                        observations["raw_price_direction_scan"] = price_direction_paper.publish(db, plan["raw_price_direction"], data, leaders, now)
+                    except (KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+                        db.execute("ROLLBACK TO raw_price_direction_observation")
+                        observations["raw_price_direction_scan"] = {"status": "unavailable", "detail": str(error)}
+                    finally:
+                        db.execute("RELEASE raw_price_direction_observation")
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
@@ -357,6 +373,14 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
                 report = {"status": "unavailable", "detail": str(error)}
         score_observations[f"{name}_observer"] = report
+    raw_price = {"status": "not_registered"}
+    if "raw_price_direction_error" in plan:
+        raw_price = {"status": "unavailable", "detail": plan["raw_price_direction_error"]}
+    elif plan.get("raw_price_direction") is not None:
+        try:
+            raw_price = price_direction_paper.summarize(db, plan["raw_price_direction"], parent, offered, observed, checked)
+        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
+            raw_price = {"status": "unavailable", "detail": str(error)}
     trial = {"status": "not_registered"}
     if "opportunity_error" in plan:
         trial = {"status": "unavailable", "detail": plan["opportunity_error"]}
@@ -390,6 +414,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
             "four_action_observation": four_action,
+            "raw_price_direction_observer": raw_price,
             **score_observations,
             **observations,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
