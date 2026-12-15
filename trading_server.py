@@ -873,7 +873,7 @@ def load_from_csv():
                             "entry_time": entry_time,
                             "entry_score": float(row[7]) if len(row) >= 8 and row[7] != '' else 0,
                             "entry_source": row[8] if len(row) >= 9 else '',
-                            "initial_margin": float(row[9] or 0) if len(row) >= 10 else 0,
+                            "initial_margin": float(row[9] or 0) if len(row) >= 14 and row[10] in ('0', '1') else 0,
                             "loss_added": len(row) >= 11 and row[10] == '1',
                             "exchange": row[11] if len(row) >= 12 else 'bithumb',
                             "price_currency": row[12] if len(row) >= 13 else 'usd',
@@ -6592,7 +6592,7 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
     return True, (f"{ticker} {direction} 진입(수동) @ ${pfmt} "
                   f"(증거금 ${amount_won:,.2f}, 수수료 ${entry_fee:,.2f}, 청산가(격리기준) ${liq:,.4f})")
 
-def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_price_drop=True):
+def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_price_drop=True, *, expected_entry_price=0):
     """[2026-07-26 변경] price_currency=='krw'인 포지션(바이낸스 미상장 코인)은 원화 손익을
     청산 시점 환율(get_usd_krw_rate, 전날 종가 기준)로 달러 환산해서 계좌에 반영한다.
     [2026-08-02 추가] 가격 캐시가 순간적으로 비어있는 경우(백그라운드 시세갱신 스레드와의
@@ -6609,6 +6609,8 @@ def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_pri
             entry_time = entry_time.strftime('%Y-%m-%d %H:%M:%S')
         if not expected_entry_time or entry_time != expected_entry_time or pos.get('position_type') != expected_side:
             return False, "자동정리 대상의 진입 시각 또는 방향이 다릅니다"
+        if expected_entry_price > 0 and not math.isclose(pos['entry_price'], expected_entry_price, rel_tol=1e-9):
+            return False, "평균 진입가가 변경됨 — 다음 스냅샷으로 자동정리 재판정"
     price, auto_fixed = _pos_current_price_with_fallback(ticker, pos)
     for _ in range(2):
         if price and price > 0:
@@ -6882,13 +6884,21 @@ def check_loss_adds():
         if balance < initial * (1 + pos['leverage'] * FEE_RATE):
             continue
         mark = _pos_current_price(ticker, pos)
-        if not math.isfinite(mark) or mark <= 0:
+        if not mark or not math.isfinite(mark) or mark <= 0:
             continue
-        roi = _pos_pnl(pos, mark) / pos['amount'] * 100
-        if (not CROSS_MARGIN_MODE and roi <= -90) or not roi <= LOSS_ADD_ROI_PCT + 1e-9:
+        entry = pos['entry_price']
+        if not math.isfinite(entry) or entry <= 0:
             continue
-        ok, message = srv_open(ticker, pos['position_type'], initial, pos['leverage'],
-                               exchange=pos.get('exchange', 'bithumb'), loss_add_mark=mark)
+        move = (mark - entry) / entry
+        roi = move * pos['leverage'] * (100 if pos['position_type'] == 'long' else -100)
+        if roi > LOSS_ADD_ROI_PCT + 1e-9 or (not CROSS_MARGIN_MODE and _pos_pnl(pos, mark) <= -pos['amount'] * 0.9):
+            continue
+        try:
+            ok, message = srv_open(ticker, pos['position_type'], initial, pos['leverage'],
+                                   exchange=pos.get('exchange', 'bithumb'), loss_add_mark=mark)
+        except OSError as exc:
+            print(f"{ticker} 자동 물타기 상태 저장 실패: {exc}")
+            continue
         if ok:
             print(f"자동 물타기 1회 ({roi:.2f}%): {message}")
 
@@ -7059,7 +7069,8 @@ def process_commands():
                 # Old servers reject this command rather than closing an unrelated position.
                 expected_time = row[8] if len(row) > 8 else ''
                 ok, msg = srv_close(ticker, expected_entry_time=expected_time, expected_side=ptype,
-                                    allow_no_price_drop=(action != 'close_tracked_keep_history'))
+                                    allow_no_price_drop=(action != 'close_tracked_keep_history'),
+                                    expected_entry_price=entry_price)
             elif action == 'close_all':
                 ok, msg = srv_close_all()
             elif action == 'reset':

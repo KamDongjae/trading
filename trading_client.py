@@ -1062,7 +1062,7 @@ class TradingClient:
         history = read_history_csv()
         for rec in reversed(history):
             values = (
-                "청산",
+                "추가 진입" if rec['type'] == '자동 물타기' else "청산",
                 "✔" if (rec['entry_source'] == 'auto' or (not rec['entry_source'] and self._is_auto_entry(
                     auto_idx, rec['ticker'], rec['direction'], rec.get('entry_time', '')))) else "",
                 rec['type'],
@@ -4494,6 +4494,7 @@ class TradingClient:
             try:
                 cmd_id = send_command('close_tracked', t, position_type=info['side'],
                                       exchange=info.get('ex', self.current_exchange),
+                                      entry_price=price if exit_hit else 0,
                                       expected_entry_time=info['entry_time'])
             except Exception as e:
                 self._auto_log(info.get('ex', ''), t, info.get('side', ''), "fail", f"정리 명령 실패: {e}", action='close')

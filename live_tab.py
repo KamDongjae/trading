@@ -494,6 +494,9 @@ class LivePanel(tk.Frame):
         parts = [f"{datetime.fromtimestamp(t['t'] + t['hold_h'] * 3600):%m-%d %H:%M}"] if t["hold_h"] else []
         if t["stop_pct"]:
             parts.append(f"-{t['stop_pct']:g}%")
+        addition = t.get('loss_add')
+        if addition:
+            parts.append('물타기 1회' if addition.get('filled_qty') else '물타기 확인 중')
         return " / ".join(parts) or "안 함"
 
     # ── 저장·잠금 ──
@@ -599,7 +602,8 @@ class LivePanel(tk.Frame):
         key = f"{plan['symbol']}|{plan['side']}"
         what = f"{plan['symbol']} {'롱' if plan['side'] == 'long' else '숏'}"
         self._tracked[key] = {"t": time.time(), "hold_h": self.cfg["hold_h"], "stop_pct": self.cfg["stop_pct"],
-                              "src": src, "entry": None}
+                              "src": src, "entry": None, "account": live_trader.account_token(api),
+                              "initial_leverage": plan['lev']}
         try:
             self._save_state()
         except OSError as e:
@@ -615,6 +619,8 @@ class LivePanel(tk.Frame):
             qty, price = res
             if key in self._tracked:
                 self._tracked[key]["entry"] = price or None
+                self._tracked[key]["qty"] = qty
+                self._tracked[key]["initial_margin"] = qty * price / plan['lev']
             self._try_save()
             msg = f"수량 {qty:g} · 평균가 {_price(price)} · {plan['lev']}배 · 증거금 약 {plan['margin']:,.2f}"
             self._log(src, what, "진입", msg)
@@ -728,11 +734,57 @@ class LivePanel(tk.Frame):
         if src == "수동":
             messagebox.showerror(f"{what} 청산 실패", self._why(err))
 
+    def _start_loss_add(self, key, tracked, pos):
+        order_id = live_trader.new_loss_add_id()
+        tracked['loss_add'] = {'id': order_id}
+        try:
+            self._save_state()
+        except OSError as exc:
+            tracked.pop('loss_add')
+            tracked['add_retry_at'] = time.time() + ERROR_RETRY_SEC
+            self._log('자동 물타기', key, '건너뜀', f'상태 저장 실패: {exc}')
+            return False
+        self._ordering = True
+        self._set_order_info(f"{pos['symbol']} 자동 물타기 1회 주문 중", '#b36b00')
+        args = (self.api, pos['symbol'], pos['side'].upper(), tracked['initial_margin'],
+                tracked['initial_leverage'], tracked['entry'], tracked['qty'], order_id)
+        self._order_run(live_trader.execute_loss_add, args,
+                        lambda res, err: self._loss_add_done(key, tracked, res, err))
+        return True
+
+    def _loss_add_done(self, key, tracked, res, err):
+        if isinstance(err, live_trader.LossAddUnavailable):
+            tracked.pop('loss_add', None)
+            tracked['add_retry_at'] = time.time() + ERROR_RETRY_SEC
+            status, detail = '건너뜀', str(err)
+        elif err is not None:
+            status, detail = '확인 필요', self._why(err)
+        else:
+            qty = float(res.get('executedQty') or 0)
+            if qty > 0:
+                tracked['loss_add']['filled_qty'] = qty
+                status, detail = '체결', f"수량 {qty:g} · 평균가 {_price(float(res.get('avgPrice') or 0))}"
+            else:
+                status, detail = '미체결', str(res.get('status') or '상태 미확인')
+        self._try_save()
+        self._log('자동 물타기', key, status, detail)
+        self._order_end(f"{key} 자동 물타기 {status} · {detail}", '#2fa84f' if status == '체결' else '#b36b00')
+
+    def _recover_loss_add(self, key, tracked, res, err):
+        self._ordering = False
+        if err is None and self._tracked.get(key) is tracked:
+            qty = float(res.get('executedQty') or 0)
+            if qty > 0:
+                tracked['loss_add']['filled_qty'] = qty
+                self._try_save()
+                self._log('자동 물타기', key, '체결 확인', f'수량 {qty:g}')
+
     def _manage(self, positions):
         """방금 조회한 실제 포지션으로 추적 목록을 맞추고, 시간·손절에 걸린 것을 청산한다."""
         if self._lock_sock is None:
             return
         now, live, changed = time.time(), {f"{p['symbol']}|{p['side']}": p for p in positions}, False
+        account = live_trader.account_token(self.api)
         for key, t in list(self._tracked.items()):
             if key in self._closing:
                 continue
@@ -751,6 +803,25 @@ class LivePanel(tk.Frame):
             t.pop("miss", None)
             t.pop("miss_at", None)
             t["roi"] = p["roi"]
+            addition = t.get('loss_add')
+            if addition and not addition.get('applied') and t.get('account') == account:
+                if self._ordering:
+                    continue
+                base_qty = t['qty']
+                filled_qty = addition.get('filled_qty')
+                if filled_qty and math.isclose(p['qty'], base_qty + filled_qty, rel_tol=1e-9):
+                    t.update(entry=p['entry'], qty=p['qty'])
+                    addition['applied'] = True
+                    changed = True
+                elif not filled_qty and p['qty'] > base_qty:
+                    # Restart or timeout after the market order. Only look up the original ID.
+                    self._ordering = True
+                    self._order_run(self.api.query_order, (p['symbol'], addition['id']),
+                                    lambda res, err, k=key, tr=t: self._recover_loss_add(k, tr, res, err))
+                    continue
+                elif filled_qty and math.isclose(p['qty'], base_qty, rel_tol=1e-9):
+                    # The position snapshot has not caught up with the confirmed fill yet.
+                    continue
             if not t["entry"]:
                 t["entry"] = p["entry"]
                 changed = True
@@ -761,6 +832,14 @@ class LivePanel(tk.Frame):
                 self._log("정리", key, "추적 해제", msg)
                 self._set_order_info(f"{key.split('|')[0]} {msg}", "#e04040")
                 continue
+            expired = t['hold_h'] and now - t['t'] >= t['hold_h'] * 3600
+            if (not expired and not self._ordering and self._state_ok and not addition
+                    and t.get('account') == account and t.get('initial_margin', 0) > 0
+                    and math.isclose(p['qty'], t.get('qty', 0), rel_tol=1e-9)
+                    and now >= t.get('add_retry_at', 0) and p['roi'] is not None
+                    and p['roi'] <= live_trader.LOSS_ADD_ROI_PCT + 1e-9):
+                if self._start_loss_add(key, t, p):
+                    continue
             gain = (p["mark"] / p["entry"] - 1) * (100 if p["side"] == "long" else -100)
             why = None
             if t["stop_pct"] and gain <= -t["stop_pct"]:

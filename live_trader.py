@@ -350,16 +350,18 @@ class BinanceFutures:
             amt = float(p.get("positionAmt", 0))
             if amt == 0:
                 continue
+            mark = float(p.get('markPrice') or 0)
+            margin = float(p.get('positionInitialMargin') or 0)
+            leverage = int(p.get('leverage') or 0) or (max(1, round(abs(amt) * mark / margin)) if margin > 0 else None)
             out.setdefault(p["symbol"], []).append({
                 "side": "LONG" if amt > 0 else "SHORT",
                 "qty": abs(amt),
                 "entry": float(p.get("entryPrice", 0)),
-                "mark": float(p.get("markPrice", 0)),
+                "mark": mark,
                 "upnl": float(p.get("unRealizedProfit", 0) or p.get("unrealizedProfit", 0) or 0),
                 "positionSide": p.get("positionSide", "BOTH"),
                 "liq": float(p.get("liquidationPrice") or 0),
-                "lev": (max(1, round(abs(amt) * float(p["markPrice"]) / float(p["positionInitialMargin"])))
-                        if float(p.get("positionInitialMargin") or 0) > 0 else None),
+                "lev": leverage,
             })
         return out
 
@@ -585,12 +587,14 @@ class Trader:
         return f"현금의 {self.margin_pct:g}%" if self.margin_pct else f"{self.margin:g} USDT"
 
     # --- 저장 ---
-    def save_state(self):
+    def save_state(self, *, required=False):
         with self.lock:
             self.state["seen"] = sorted(self.seen)[-3000:]
             try:
                 atomic_write_json(STATE_FILE, self.state)
             except Exception as e:
+                if required:
+                    raise
                 log(f"⚠️ 상태 저장 실패: {e}")
 
     def write_trade(self, t):
@@ -886,6 +890,8 @@ class Trader:
         t = {"event_id": eid, "symbol": symbol, "direction": direction, "reason": reason, "regime": regime,
              "mode": "dry" if self.dry else "live", "leverage": lev, "margin": margin, "qty": fmt_qty(qty),
              "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "entry_price": entry,
+             "initial_margin": margin if self.dry else float(qty) * entry / lev,
+             "account": None if self.dry else account_token(self.bn),
              "hold_hours": hold, "status": "open"}
         with self.lock:
             self.state["trades"][eid] = t
@@ -933,22 +939,87 @@ class Trader:
         now = datetime.now()
         for eid, t in opens.items():
             try:
-                if (not self.dry and not [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]
+                live_pos = next((p for p in pos.get(t['symbol'], []) if p['side'] == t['direction']), None)
+                if (not self.dry and not live_pos
                         and self._still_missing(t["symbol"], t["direction"])):
                     log(f"ℹ️ {t['symbol']} {t['direction']} 포지션이 거래소에 없음 → 강제청산/수동청산으로 기록")
                     self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
                     continue
+                if live_pos and t.get('loss_add') and not t.get('loss_added'):
+                    self._restore_loss_add(t, live_pos)
                 held = (now - datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
                 if held >= float(t.get("hold_hours", self.hold_h)):
                     self.close_trade(eid, t, f"{float(t.get('hold_hours', self.hold_h)):g}h 보유 만료")
                 elif self.dry:
                     mark = self.bn.mark_price(t["symbol"])
                     sign = 1 if t["direction"] == "LONG" else -1
-                    if (mark / float(t["entry_price"]) - 1) * 100 * sign * float(t["leverage"]) <= -90:
+                    roi = (mark / float(t['entry_price']) - 1) * 100 * sign * t['leverage']
+                    if roi <= -90:
                         self.close_trade(eid, t, "강제청산(가상)", mark)
+                    elif roi <= LOSS_ADD_ROI_PCT + 1e-9 and not t.get('loss_added'):
+                        self._dry_loss_add(t, mark)
+                elif live_pos and not t.get('loss_add') and t.get('account') == account_token(self.bn):
+                    initial = t.get('initial_margin', 0)
+                    base = live_pos['qty'] * live_pos['entry'] / t['leverage']
+                    if (initial > 0 and base > 0 and live_pos['upnl'] / base * 100 <= LOSS_ADD_ROI_PCT + 1e-9
+                            and time.time() >= t.get('add_retry_at', 0)):
+                        self._live_loss_add(t)
             except Exception as e:
                 log(f"⚠️ {t.get('symbol')} 관리 중 오류: {e}")
         self.save_state()
+
+    def _dry_loss_add(self, trade, mark):
+        if not math.isfinite(mark) or mark <= 0:
+            return
+        margin = trade.get('initial_margin', trade['margin'])
+        cash = self.cash()
+        if cash < margin:
+            return
+        try:
+            qty = float(loss_add_quantity(self.bn.symbols[trade['symbol']], margin, trade['leverage'], mark))
+        except LossAddUnavailable:
+            return
+        prior = dict(trade)
+        old_qty = float(trade['qty'])
+        trade.update(qty=fmt_qty(Decimal(str(old_qty + qty))), margin=trade['margin'] + margin,
+                     entry_price=(old_qty * trade['entry_price'] + qty * mark) / (old_qty + qty), loss_added=True)
+        self.state['dry_cash'] = round(cash - margin, 4)
+        try:
+            self.save_state(required=True)
+        except Exception:
+            trade.update(prior)
+            trade.pop('loss_added', None)
+            self.state['dry_cash'] = cash
+            raise
+        log(f"[모의] {trade['symbol']} {trade['direction']} 자동 물타기 1회 ${margin:.2f}")
+
+    def _live_loss_add(self, trade):
+        order_id = new_loss_add_id()
+        trade['loss_add'] = order_id
+        try:
+            self.save_state(required=True)
+        except Exception:
+            trade.pop('loss_add', None)
+            raise
+        try:
+            fill = execute_loss_add(self.bn, trade['symbol'], trade['direction'], trade['initial_margin'],
+                                    trade['leverage'], trade['entry_price'], float(trade['qty']), order_id)
+        except LossAddUnavailable as exc:
+            trade.pop('loss_add', None)
+            trade['add_retry_at'] = time.time() + 30
+            log(f"{trade['symbol']} 자동 물타기 건너뜀: {exc}")
+        else:
+            log(f"{trade['symbol']} 자동 물타기 1회 주문 {fill.get('status')} · 수량 {fill.get('executedQty')}")
+
+    def _restore_loss_add(self, trade, position):
+        base_qty = float(trade['qty'])
+        if trade.get('account') != account_token(self.bn) or position['qty'] <= base_qty:
+            return
+        fill = self.bn.query_order(trade['symbol'], trade['loss_add'])
+        executed = float(fill.get('executedQty') or 0)
+        if executed > 0 and math.isclose(position['qty'], base_qty + executed, rel_tol=1e-9):
+            trade.update(qty=fmt_qty(Decimal(str(position['qty']))), entry_price=position['entry'],
+                         margin=position['qty'] * position['entry'] / trade['leverage'], loss_added=True)
 
     @_locked
     def close_trade(self, eid, t, why, mark=None):
