@@ -99,6 +99,7 @@ RETURN_REVIEW_FOCUS = (
     "paired_settlement_audit에서 같은 시각의 두 점수가 독립 가격과 펀딩 대조를 마쳤는지 확인하세요. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
+    "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
@@ -320,7 +321,7 @@ def review_result_evidence(result):
     rank_depth = universe.get("candidate_rank_comparison", {}).get("rank_depth_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
-                                          "all_official_observations", "score_order") if key in paper}
+                                          "all_official_observations", "score_order", "independent_holdout_inventory") if key in paper}
     summary["calibrated_liquid_universe"] = {
         **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
                                           "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper",
@@ -962,6 +963,24 @@ def review(root, result, strategy_path, pending_path):
         archive_discussion(discussion, "code_change", outcome)
 
 
+def funded_holdout_inventory_snapshot(root, slot):
+    path = root / "results" / "verification" / f"binance_funded_holdout_inventory_{slot.date()}.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        inventory = read_json(path)
+        if inventory["status"] != "holdout_inventory_before_pricing" or inventory["hold_minutes"] != 240:
+            return {"source": source, "status": "source_mismatch"}
+        counts = {year: {name: report["by_regime"][name] for name in ("outside_declared_actions", "disjoint")}
+                  for year, report in inventory["by_year"].items()}
+        return {"source": source, "status": inventory["status"], "observed_at_kst": inventory["observed_at_kst"], "by_year": counts,
+                "summary_sources_without_action_times": [row["source"] for row in inventory["known_summary_ranges"]
+                                                        if row["explicit_action_windows"] == 0]}
+    except FileNotFoundError:
+        return {"source": source, "status": "not_available"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return {"source": source, "status": "unavailable", "detail": type(error).__name__}
+
+
 def funded_four_hour_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_funding_paper_costs.json"
     source = path.relative_to(root).as_posix()
@@ -993,6 +1012,7 @@ def funded_four_hour_snapshot(root, slot):
             "all_official_observations": outcome(official.get("groups", {}).get("all", {})),
             "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
             "calibrated_liquid_universe": calibrated,
+            "independent_holdout_inventory": funded_holdout_inventory_snapshot(root, slot),
             "paired_observation": {"journal_status": observer.get("status"),
                                    "all": outcome(observer.get("groups", {}).get("all", {})),
                                    "above_floor": outcome(observer.get("groups", {}).get("above_55", {})),
