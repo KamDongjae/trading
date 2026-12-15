@@ -22,6 +22,9 @@ COMPARISONS = {
 COMBINATIONS = {ast.BitAnd: operator.and_, ast.BitOr: operator.or_}
 
 
+LOSS_ADD_ROI_PCT = -60.0
+
+
 def short_tuning(root):
     try:
         data = json.loads((Path(root) / SHORT_TUNING_PATH).read_text(encoding="utf-8"))

@@ -19,7 +19,7 @@ import json
 import io
 import hashlib
 from pathlib import Path
-from strategy_rules import short_tuning
+from strategy_rules import LOSS_ADD_ROI_PCT, short_tuning
 
 SERVER_SOURCE_ID = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 import matplotlib
@@ -775,7 +775,9 @@ def _account_rows(cash, holdings):
         yield [ticker, pos.get('entry_price', 0), pos.get('amount', 0),
                pos.get('leverage', 5), pos.get('position_type', 'long'), pos.get('entry_fee', 0),
                pos.get('entry_time', datetime.now()).strftime('%Y-%m-%d %H:%M:%S'),
-               pos.get('entry_score', 0), pos.get('entry_source', '')]
+               pos.get('entry_score', 0), pos.get('entry_source', ''),
+               pos.get('initial_margin', 0), int(bool(pos.get('loss_added'))),
+               pos.get('exchange', 'bithumb'), pos.get('price_currency', 'usd'), pos.get('entry_fx_rate')]
 
 def save_to_csv():
     if os.path.exists(POSITION_RESET_JOURNAL):
@@ -871,6 +873,11 @@ def load_from_csv():
                             "entry_time": entry_time,
                             "entry_score": float(row[7]) if len(row) >= 8 and row[7] != '' else 0,
                             "entry_source": row[8] if len(row) >= 9 else '',
+                            "initial_margin": float(row[9] or 0) if len(row) >= 10 else 0,
+                            "loss_added": len(row) >= 11 and row[10] == '1',
+                            "exchange": row[11] if len(row) >= 12 else 'bithumb',
+                            "price_currency": row[12] if len(row) >= 13 else 'usd',
+                            "entry_fx_rate": float(row[13]) if len(row) >= 14 and row[13] else None,
                         }
                     except: pass
         print(f"✅ 로드 완료 | 포지션 {len(positions)}개")
@@ -6333,7 +6340,8 @@ def srv_get_candles(ticker, interval=None, exchange='bithumb'):
         return False, f"차트 데이터 저장 실패: {e}"
     return True, f"차트 데이터 준비 완료 ({interval}): {path}"
 
-def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', force=False, entry_source='manual'):
+def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', force=False, entry_source='manual',
+             *, loss_add_mark=None):
     """[2026-07-26 변경] 바이낸스 미상장 코인도 거래 가능하게 확장했다. 바이낸스 USD가
     없으면 그 거래소(빗썸/업비트)의 KRW 시세로 대신 체결한다 — 증거금(amount_won)은
     지금까지와 동일하게 USD로 결제되고, 포지션의 진입가/현재가/미실현손익은 KRW로
@@ -6344,6 +6352,8 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
     existing = positions.get(ticker)
     if existing and existing.get('position_type') != position_type:
         return False, "반대 방향 포지션이 이미 있습니다 (먼저 청산 후 진입하세요)"
+    if loss_add_mark is not None and (not existing or existing.get('loss_added')):
+        return False, "추가 진입 대상 없음"
     if amount_won <= 0: return False, "금액이 올바르지 않습니다"
     if leverage <= 0: leverage = DEFAULT_LEVERAGE
     if force and position_type == "long":
@@ -6372,7 +6382,11 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
     with data_lock:
         current_price_usd = latest_prices_usd.get(ticker, 0)
         current_price_krw = latest_prices_upbit.get(ticker, 0) if exchange == 'upbit' else latest_prices.get(ticker, 0)
-    if current_price_usd > 0:
+    if loss_add_mark is not None:
+        current_price = loss_add_mark
+        price_currency = existing.get('price_currency', 'usd')
+        fx_rate = existing.get('entry_fx_rate')
+    elif current_price_usd > 0:
         price_currency = 'usd'
         current_price = current_price_usd
         fx_rate = None
@@ -6397,8 +6411,8 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         if not ref or not live or not -LONG_STOP_PCT < (live/ref-1)*100 <= LONG_ENTRY_MAX_R1_PCT:
             return False, "롱 대기: 확정봉 이후 가격 이탈"
     fill_price = current_price * (1 + SLIPPAGE_RATE) if position_type == "long" else current_price * (1 - SLIPPAGE_RATE)
-    balance -= total_cost
-    if balance < 0 and not force: balance = 0
+    new_balance = balance - total_cost
+    if new_balance < 0 and not force: new_balance = 0
     # 진입 당시 '유효 점수'(추세추종/매집형 중 더 높은 쪽) 저장 — Predict Score의
     # Level 항목이 "진입 당시 원본 스코어"를 기준으로 하기 때문에 이 시점에 스냅샷을 남긴다.
     # (물타기/불타기로 추가 진입할 땐 최초 진입 점수를 그대로 유지 — Level은 '처음' 판단 기준이라서)
@@ -6420,8 +6434,11 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         combined_notional = old_notional + add_notional
         combined_amount = existing['amount'] + amount_won
         weighted_entry = (existing['entry_price'] * old_notional + fill_price * add_notional) / combined_notional
+        if loss_add_mark is not None:
+            # 동일 증거금이어도 가격이 달라지면 체결 수량은 달라진다.
+            weighted_entry = combined_notional / (old_notional / existing['entry_price'] + add_notional / fill_price)
         combined_leverage = max(1, round(combined_notional / combined_amount))
-        positions[ticker] = {
+        updated = {
             "entry_price": weighted_entry, "amount": combined_amount, "leverage": combined_leverage,
             "position_type": position_type, "entry_time": existing.get('entry_time', datetime.now()),
             "entry_fee": existing.get('entry_fee', 0) + entry_fee,
@@ -6429,23 +6446,36 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
             "exchange": exchange, "price_currency": price_currency,
             "entry_fx_rate": existing.get('entry_fx_rate', fx_rate),
             "entry_source": existing.get('entry_source', ''),
+            "initial_margin": existing.get('initial_margin', 0),
+            "loss_added": existing.get('loss_added', False) or loss_add_mark is not None,
         }
+        if loss_add_mark is not None:
+            # 잔고·평균가·1회 사용 여부를 한 파일에 함께 확정한다.
+            _write_reset_file(DATA_FILE, _account_rows(new_balance, {**positions, ticker: updated}))
+        balance = new_balance
+        positions[ticker] = updated
         direction = "롱" if position_type == "long" else "숏"
-        trade_history.append({'type': '추가진입', 'ticker': ticker, 'direction': direction,
+        record = {'type': '자동 물타기' if loss_add_mark is not None else '추가진입', 'ticker': ticker, 'direction': direction,
                               'amount': amount_won, 'leverage': leverage, 'entry_price': fill_price,
                               'exit_price': 0, 'pnl': 0, 'pnl_rate_pct': 0,
                               'entry_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'exit_time': '',
-                              'entry_source': existing.get('entry_source', '')})
-        save_to_csv()
+                              'entry_source': existing.get('entry_source', '')}
+        trade_history.append(record)
+        if loss_add_mark is not None:
+            append_history_csv(record)
+        else:
+            save_to_csv()
         return True, (f"{ticker} {direction} 추가진입 @ {price_unit}{price_fmt(fill_price)} "
                        f"(평균단가 {price_unit}{price_fmt(weighted_entry)}, 합계 ${combined_amount:,.2f}/{combined_leverage}x)")
 
+    balance = new_balance
     positions[ticker] = {
         "entry_price": fill_price, "amount": amount_won, "leverage": leverage,
         "position_type": position_type, "entry_time": datetime.now(), "entry_fee": entry_fee,
         "entry_score": entry_score, "exchange": exchange, "price_currency": price_currency,
         "entry_fx_rate": fx_rate,
         "entry_source": entry_source,
+        "initial_margin": amount_won,
     }
     direction = "롱" if position_type == "long" else "숏"
     trade_history.append({'type': '진입', 'ticker': ticker, 'direction': direction,
@@ -6524,6 +6554,7 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
         weighted_entry = (existing['entry_price'] * old_notional + fill_price * add_notional) / combined_notional
         combined_leverage = max(1, round(combined_notional / combined_amount))
         positions[ticker] = {
+            **existing,
             "entry_price": weighted_entry, "amount": combined_amount, "leverage": combined_leverage,
             "position_type": position_type, "entry_time": existing.get('entry_time', datetime.now()),
             "entry_fee": existing.get('entry_fee', 0) + entry_fee,
@@ -6546,6 +6577,9 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
         "entry_price": fill_price, "amount": amount_won, "leverage": leverage,
         "position_type": position_type, "entry_time": datetime.now(), "entry_fee": entry_fee,
         "entry_score": entry_score,
+        "initial_margin": amount_won,
+        "exchange": exchange,
+        "price_currency": 'usd',
     }
     liq = _calc_liq_price_preview(fill_price, leverage, position_type)
     positions[ticker]['entry_source'] = 'manual'
@@ -6840,6 +6874,25 @@ def _liquidate_position(t, pos, cur_price, tag="강제청산", cap_loss_at_margi
     append_history_csv(record)
     return pnl_after_fee
 
+def check_loss_adds():
+    for ticker, pos in list(positions.items()):
+        initial = pos.get('initial_margin', 0)
+        if pos.get('loss_added') or not math.isfinite(initial) or initial <= 0 or pos['amount'] <= 0:
+            continue
+        if balance < initial * (1 + pos['leverage'] * FEE_RATE):
+            continue
+        mark = _pos_current_price(ticker, pos)
+        if not math.isfinite(mark) or mark <= 0:
+            continue
+        roi = _pos_pnl(pos, mark) / pos['amount'] * 100
+        if (not CROSS_MARGIN_MODE and roi <= -90) or not roi <= LOSS_ADD_ROI_PCT + 1e-9:
+            continue
+        ok, message = srv_open(ticker, pos['position_type'], initial, pos['leverage'],
+                               exchange=pos.get('exchange', 'bithumb'), loss_add_mark=mark)
+        if ok:
+            print(f"자동 물타기 1회 ({roi:.2f}%): {message}")
+
+
 def check_forced_liquidation():
     """포지션 강제청산 감시 (서버가 GUI 없이도 24시간 감시). CROSS_MARGIN_MODE에 따라
     두 가지 방식 중 하나로 동작한다."""
@@ -7088,6 +7141,7 @@ def account_loop():
                 continue
             _do_exit_request()
             check_forced_liquidation()
+            check_loss_adds()
             write_account_snapshot()
             if time.time() - last_save >= 60:
                 save_to_csv()

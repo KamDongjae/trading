@@ -53,11 +53,14 @@ import threading
 import argparse
 import functools
 import random
+import math
+from uuid import uuid4
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 import requests
+from strategy_rules import LOSS_ADD_ROI_PCT
 try:
     import sizing_rule  # [2026-11-22] 진입 금액 사용자 정의 규칙(C언어 형식 if/else)
 except Exception:
@@ -176,6 +179,14 @@ def atomic_write_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
+
+def account_token(api):
+    return hashlib.sha256(api.key.encode()).hexdigest()
+
+
+def new_loss_add_id():
+    return "pyrA" + uuid4().hex
 
 
 def kst_today_start_ms():
@@ -346,6 +357,9 @@ class BinanceFutures:
                 "mark": float(p.get("markPrice", 0)),
                 "upnl": float(p.get("unRealizedProfit", 0) or p.get("unrealizedProfit", 0) or 0),
                 "positionSide": p.get("positionSide", "BOTH"),
+                "liq": float(p.get("liquidationPrice") or 0),
+                "lev": (max(1, round(abs(amt) * float(p["markPrice"]) / float(p["positionInitialMargin"])))
+                        if float(p.get("positionInitialMargin") or 0) > 0 else None),
             })
         return out
 
@@ -370,10 +384,10 @@ class BinanceFutures:
                 raise
         return 1
 
-    def market_order(self, symbol, side, qty_str, position_side=None, reduce_only=False):
+    def market_order(self, symbol, side, qty_str, position_side=None, reduce_only=False, *, client_order_id=None):
         """[2026-12-04 보안 점검] 주문마다 newClientOrderId 를 붙이고, 응답을 못 받으면(타임아웃 등)
         그 ID 로 거래소에 체결 여부를 다시 물어본다 — 실제로는 체결됐는데 봇이 모르는 포지션이 생기지 않게."""
-        cid = f"pyr{int(time.time() * 1000)}{random.randint(0, 99999):05d}"
+        cid = client_order_id or f"pyr{int(time.time() * 1000)}{random.randint(0, 99999):05d}"
         p = {"symbol": symbol, "side": side, "type": "MARKET", "quantity": qty_str,
              "newOrderRespType": "RESULT", "newClientOrderId": cid}
         if self.hedge_mode:
@@ -392,7 +406,7 @@ class BinanceFutures:
         for wait in (1, 2, 4, 8):
             time.sleep(wait)
             try:
-                o = self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": cid}, signed=True)
+                o = self.query_order(symbol, cid)
             except BinanceError as qe:
                 if qe.code == -2013:      # Order does not exist → 주문 안 들어감
                     raise first_err
@@ -404,6 +418,9 @@ class BinanceFutures:
                 return o
         raise BinanceError(-3, f"주문 결과 확인 불가 — 바이낸스에서 {symbol} 포지션을 직접 확인하세요 "
                                f"(clientOrderId {cid}, 원래 오류 {first_err})")
+
+    def query_order(self, symbol, client_order_id):
+        return self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_order_id}, signed=True)
 
     def income_today(self, strict=False):  # noqa
         """오늘(KST 0시~) 실현손익+수수료+펀딩 합계. strict=True 면 조회 실패 시 예외(손실한도 판단용)."""
@@ -433,6 +450,49 @@ def fmt_qty(d):
     return s or "0"
 
 
+
+
+class LossAddUnavailable(Exception):
+    """The order was skipped before any market-order request was sent."""
+
+
+def loss_add_quantity(info, margin, leverage, mark):
+    if not all(math.isfinite(value) and value > 0 for value in (margin, leverage, mark)):
+        raise LossAddUnavailable("최초 증거금·배율·시세 확인 불가")
+    qty = floor_step(margin * leverage / mark, info['step'])
+    if qty <= 0 or qty < info['min_qty'] or float(qty) * mark < info['min_notional']:
+        raise LossAddUnavailable("거래소 최소 주문 미달")
+    if info['max_qty'] > 0 and qty > info['max_qty']:
+        raise LossAddUnavailable("거래소 시장가 최대 수량 초과")
+    return qty
+
+
+def execute_loss_add(api, symbol, direction, initial_margin, leverage, base_entry, base_qty, order_id):
+    try:
+        api.load_symbols()
+        available, _ = api.usdt_balance()
+        if not math.isfinite(available) or available < initial_margin * 1.05:
+            raise LossAddUnavailable("최초 증거금과 수수료 여유를 충당할 잔고 부족")
+        api.load_position_mode()
+        pos = next((p for p in api.positions().get(symbol, []) if p['side'] == direction), None)
+    except BinanceError as exc:
+        raise LossAddUnavailable(f"주문 전 계좌 조회 실패: {exc}") from exc
+    if (not pos or pos['lev'] != leverage or not math.isclose(pos['qty'], base_qty, rel_tol=1e-9)
+            or not math.isclose(pos['entry'], base_entry, rel_tol=1e-6)):
+        raise LossAddUnavailable("포지션의 방향·수량·평균가·배율이 달라짐")
+    if not all(math.isfinite(value) and value > 0 for value in (pos['entry'], pos['qty'], pos['mark'])):
+        raise LossAddUnavailable("포지션 시세 확인 불가")
+    roi = pos['upnl'] / (pos['entry'] * pos['qty'] / leverage) * 100
+    if not math.isfinite(roi) or roi > LOSS_ADD_ROI_PCT + 1e-9:
+        raise LossAddUnavailable("포지션 수익률이 −60% 위로 회복됨")
+    if pos['liq'] > 0 and (pos['mark'] <= pos['liq'] if direction == "LONG" else pos['mark'] >= pos['liq']):
+        raise LossAddUnavailable("현재가가 청산선에 도달함")
+    info = api.symbols.get(symbol)
+    if not info:
+        raise LossAddUnavailable("계약 주문 수량 기준 확인 불가")
+    qty = loss_add_quantity(info, initial_margin, leverage, pos['mark'])
+    return api.market_order(symbol, "BUY" if direction == "LONG" else "SELL", fmt_qty(qty),
+                            position_side=direction, client_order_id=order_id)
 
 
 def _locked(fn):
