@@ -183,7 +183,7 @@ def plan_order(api, coin, side, margin, lev, allow_add=False):
             "notional": notional, "margin": notional / lev, "existing": existing}
 
 
-def entry_margin(cfg, acc, short=False, strong=False):
+def entry_margin(cfg, acc, short=False, strong=False, *, cap_cash=True):
     """설정과 지금 계좌로 1회 증거금(USDT) 계산. 총자산 = 지갑잔고 + 미실현 손익."""
     mult = 2 if strong and cfg["strong_x2"] else 1
     if cfg["amt_mode"] == "usd":
@@ -199,7 +199,7 @@ def entry_margin(cfg, acc, short=False, strong=False):
     margin *= mult
     if not math.isfinite(margin) or margin < 1:
         raise OrderError(f"계산된 증거금이 {margin:g} USDT라 진입 안 해 (총자산 {acc['equity']:,.2f}).")
-    if MAX_ENTRY_CASH_PCT > 0:
+    if cap_cash and MAX_ENTRY_CASH_PCT > 0:
         margin = min(margin, acc["available"] * MAX_ENTRY_CASH_PCT / 100)
     return math.floor(margin * 100) / 100
 
@@ -379,17 +379,20 @@ class LivePanel(tk.Frame):
         """탭이 보이거나, 자동 정리할 포지션이 있을 때만 바이낸스에 조회한다."""
         self.active = on
 
-    def fill_amount(self):
-        """아래 금액·배율 칸에 실전 설정으로 계산한 기본값을 채운다. 직접 고친 값은 그대로 둔다."""
-        if not self.active or self._lock_sock is None or (self._acc is None and self.cfg["amt_mode"] != "usd"):
+    def fill_amount(self, *, reset_defaults=False):
+        """실전 수동 주문의 기본 금액·배율을 채운다. 계좌 갱신 시 사용자 입력을 보존한다."""
+        if not self.active or self._lock_sock is None:
             return
-        try:
-            amount = f"{entry_margin(self.cfg, self._acc):.2f}".rstrip("0").rstrip(".")
-        except OrderError:
-            amount = ""
+        amount = ""
+        if self._acc is not None or self.cfg["amt_mode"] == "usd":
+            try:
+                amount = f"{entry_margin(self.cfg, self._acc, cap_cash=False):.2f}".rstrip("0").rstrip(".")
+            except OrderError:
+                pass
         new = (amount, str(self.cfg["lev"]))
         for entry, old, value in zip((self._amount_entry, self._lev_entry), self._amount_default, new):
-            if entry.get() == old and old != value:
+            current = entry.get()
+            if (reset_defaults or current == old) and current != value:
                 entry.delete(0, tk.END)
                 entry.insert(0, value)
         self._amount_default = new
@@ -1017,7 +1020,7 @@ class LivePanel(tk.Frame):
         tk.Label(box, justify="left", anchor="w", font=f, fg="#555555",
                  text="변수: start_seed current_seed(총자산) cash(사용가능) open_positions is_short strong_short leverage\n"
                       "결과: position_size = 금액;  (1 미만이면 진입 안 함)  함수: int round min max abs\n"
-                      f"%·사용자 정의는 사용가능 잔고의 {MAX_ENTRY_CASH_PCT:g}%까지만 들어가.").pack(anchor="w")
+                      f"자동 주문의 %·사용자 정의에는 가용 잔고 {MAX_ENTRY_CASH_PCT:g}% 상한이 적용돼.").pack(anchor="w")
         check_label = tk.Label(box, text="", justify="left", anchor="w", font=f)
         form = {"flags": flags, "nums": None, "mode": mode, "amounts": amounts, "rule": rule, "check": check_label}
         tk.Button(box, text="계산해보기", font=f, command=lambda: self._check_amount(dlg, form)).pack(anchor="w")
@@ -1091,9 +1094,13 @@ class LivePanel(tk.Frame):
         if self._acc is None and cfg["amt_mode"] != "usd":
             return "계좌 조회 전이라 지금 금액은 계산 못 했어."
         try:
-            return f"지금 계좌 기준 1회 증거금 {entry_margin(cfg, self._acc):,.2f} USDT"
+            base = entry_margin(cfg, self._acc, cap_cash=False)
+            automatic = entry_margin(cfg, self._acc)
         except OrderError as e:
             return str(e)
+        if automatic < base:
+            return f"수동 기본 증거금 {base:,.2f} USDT · 자동 주문 {automatic:,.2f} USDT (가용 잔고 상한)"
+        return f"지금 계좌 기준 1회 증거금 {base:,.2f} USDT"
 
     def _check_amount(self, dlg, form):
         new = self._read_auto_form(dlg, form)
@@ -1130,7 +1137,7 @@ class LivePanel(tk.Frame):
             messagebox.showerror("저장 실패", f"{self._state_file}\n{e.strerror}", parent=dlg)
             return
         self._refresh_auto_button()
-        self.fill_amount()
+        self.fill_amount(reset_defaults=True)
         dlg.destroy()
 
     # ── API 키 등록 팝업 ──
