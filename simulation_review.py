@@ -2427,6 +2427,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "closed_path": funded_study_snapshot(root, report, "closed_path"),
                 "direction_training_window": funded_study_snapshot(root, report, "direction_training_window"),
                 "training_payoff_gate": funded_study_snapshot(root, report, "training_payoff_gate"),
+                "candidate_opportunity": funded_study_snapshot(root, report, "candidate_opportunity"),
                 "regime_score_feedback": funded_study_snapshot(root, report, "regime_feedback"),
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
