@@ -157,10 +157,12 @@ def summarize(db, candidate, parent, offers, observed, checked):
            <= pd.Timestamp(row["fixed_sealed_at"]) <= pd.Timestamp(row["sealed_at"]) < pd.Timestamp(row["fill_at"]) for row in history):
         raise ValueError("Every observed raw price score must be sealed before its original paper fill")
     context = offers.set_index("signal_at", verify_integrity=True)
-    reservations = set(disjoint_signals(history, hold))
-    due = [row for row in history if row["signal_at"] in reservations and pd.Timestamp(row["fill_at"]) + hold <= observed]
-    funded = []
-    for row in due:
+    states = {row["signal_at"]: context.at[pd.Timestamp(row["signal_at"]), "market_regime"] for row in history}
+    due = {row["signal_at"] for row in history if pd.Timestamp(row["fill_at"]) + hold <= observed}
+    funded = {}
+    for row in history:
+        if row["signal_at"] not in due:
+            continue
         if row["verified_at"] is None or row["native_price_only"] is None:
             continue
         current = context.loc[pd.Timestamp(row["signal_at"])]
@@ -169,9 +171,10 @@ def summarize(db, candidate, parent, offers, observed, checked):
             raise ValueError("The funded outcome does not match the reserved contract")
         action = json.loads(row["forecast"])
         ratio = quote_ratio(row["native_price_only"], role, meta["fee_per_side"], meta["slippage_per_side"])
-        funded.append({**action, "market_regime": current.market_regime, "price_sign": 0 if abs(ratio - 1.) <= 1.e-12 else (1 if ratio > 1. else -1),
-                       "trial_net": row[f"{role}_leader_{action['verdict'].lower()}_pct"],
-                       "fixed_net": row[f"{role}_leader_{action['fixed_side'].lower()}_pct"]})
+        funded[row["signal_at"]] = {**action, "market_regime": current.market_regime,
+                                   "price_sign": 0 if abs(ratio - 1.) <= 1.e-12 else (1 if ratio > 1. else -1),
+                                   "trial_net": row[f"{role}_leader_{action['verdict'].lower()}_pct"],
+                                   "fixed_net": row[f"{role}_leader_{action['fixed_side'].lower()}_pct"]}
 
     def metrics(rows):
         shown = {}
@@ -184,8 +187,23 @@ def summarize(db, candidate, parent, offers, observed, checked):
                            "funded_at_55": observed_target(net)}
         return {"verified_clocks": len(rows), "direction_changes": sum(row["verdict"] != row["fixed_side"] for row in rows), **shown}
 
+    def observed_cohort(candidates):
+        reserved = disjoint_signals(candidates, hold)
+        selected = [funded[signal] for signal in reserved if signal in funded]
+        matured = sum(signal in due for signal in reserved)
+        return selected, {"disjoint_reserved": len(reserved), "awaiting_four_hours": len(reserved) - matured,
+                          "due_without_funding": matured - len(selected)}
+
+    global_funded, coverage = observed_cohort(history)
+    separate = {}
+    for state in STATES:
+        candidates = [row for row in history if states[row["signal_at"]] == state]
+        state_funded, state_coverage = observed_cohort(candidates)
+        separate[state] = {"published_before_fill": len(candidates), **state_coverage, **metrics(state_funded)}
+
     return {"status": "observing" if history else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_before_fill": len(history),
-            "disjoint_reserved": len(reservations), "awaiting_four_hours": len(reservations) - len(due),
-            "due_without_funding": len(due) - len(funded), "overall": metrics(funded),
-            "by_regime": {state: metrics([row for row in funded if row["market_regime"] == state]) for state in STATES}}
+            **coverage, "overall": metrics(global_funded),
+            "by_regime": {state: metrics([row for row in global_funded if row["market_regime"] == state]) for state in STATES},
+            "separate_regime_cohorts": separate,
+            "separate_cohort_scope": "Each regime reserves non-overlapping four-hour windows. Different regimes can overlap and are not aggregated."}

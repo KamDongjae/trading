@@ -1,6 +1,7 @@
 """Learn actual four-hour price direction before applying a separate funded-win gate."""
 
 from hashlib import sha256
+import json
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,7 @@ from simulation_review import write_json
 
 CAL, FOUR, AUDIT, SCORE = lag.CAL, lag.FOUR, lag.AUDIT, lag.SCORE
 OUT = lag.OUT.with_stem("score_entry_binance_candle_funded_raw_price_direction")
+RULE_DIAGNOSTICS = OUT.with_stem(OUT.stem + "_rule_diagnostics")
 METHODS = ("price_only", "price_with_lag")
 HEADS = ["calibrated_long", "calibrated_short"]
 PRICE_INPUTS = {"r1": 2., "r4": 4., "relative24": 10., "btc_r4": 3., "btc_r24": 6.}
@@ -140,6 +142,56 @@ def compare(panel, mode, floor):
             "passes_direction_and_funded_target": bool(matched["passes_with_same_count_improvement"]
                 and matched["losses_avoided_at_same_count"] > 0 and new_price["correct"] > fixed_price["correct"]
                 and order["win_loss_pairs"] >= MIN_CALIBRATION and order["winning_score_higher_pct"] > 50.)}
+
+
+def audit_rule(panel, mode, floor, recorded):
+    proposed = panel[mode]
+    entered = proposed.loc[proposed.probability.ge(floor)]
+    measured = compare(panel, mode, floor)
+    paid = measured["paid"]
+    if any(paid[key] != recorded["paid"][key] for key in ("n", "wins", "sum_net_pct")):
+        raise ValueError("A gate diagnostic must reproduce the original admitted payouts")
+    monthly = {str(month.date()): FOUR.metric(entered.loc[entered.block_start.ne(month)])
+               for month in sorted(entered.block_start.unique())}
+    without_winner = FOUR.metric(entered.drop(entered.net_pct.idxmax())) if len(entered) else FOUR.metric(entered)
+    before = measured["fixed_direction_at_original_55"]["correct"]
+    after = measured["raw_direction_on_original_55_clocks"]["correct"]
+    order = measured["raw_direction_strength_order"]
+    matched = measured["net_delta_by_month_omission"]
+    checks = {"sample_size": len(entered) >= MIN_CALIBRATION,
+              "at_least_three_trade_months": len(monthly) >= 3,
+              "funded_55_and_positive_net": bool(paid["meets_55_and_positive_net_in_this_sample"]),
+              "funded_target_without_best_trade": bool(without_winner["meets_55_and_positive_net_in_this_sample"]),
+              "funded_target_without_each_month": bool(monthly and all(item["meets_55_and_positive_net_in_this_sample"] for item in monthly.values())),
+              "reliable_funded_score_order": measured["score_order"]["ordering_supported"],
+              "same_count_net_improves_without_each_month": len(matched) >= 3 and min(matched.values()) > 0.,
+              "fewer_same_count_losses": measured["losses_avoided_at_same_count"] > 0,
+              "better_direction_on_original_clocks": after > before,
+              "raw_direction_strength_orders_wins": order["win_loss_pairs"] >= MIN_CALIBRATION
+                     and order["winning_score_higher_pct"] > 50.}
+    if all(checks.values()) != recorded["passes_direction_and_funded_target"]:
+        raise ValueError("Gate diagnostics must account for the original acceptance decision")
+    return {"passed": all(checks.values()), "failed_checks": [key for key, passed in checks.items() if not passed],
+            "funded": paid, "funded_without_best_trade": without_winner, "funded_without_each_month": monthly,
+            "same_count_net_delta_without_each_month_pct_points": matched,
+            "same_count_losses_avoided": measured["losses_avoided_at_same_count"], "additional_price_directions_correct": after - before}
+
+
+def diagnose(dataset):
+    _, _, _, past, _ = dataset
+    raw = OUT.read_bytes()
+    decision = json.loads(raw)
+    _, earlier, _ = train_walk(past)
+    diagnostics = {}
+    for state, tests in decision["prior_tests"].items():
+        panel = lag.scope(earlier, state)
+        diagnostics[state] = {key: audit_rule(panel, key.split("/")[0], report["score_floor"], report)
+                              for key, report in tests.items()}
+    report = {"status": "earlier_gate_diagnostics", "observed_at_kst": kst_now().isoformat(),
+              "funded_replay_sha256": sha256(raw).hexdigest(), "source": OUT.relative_to(lag.ROOT).as_posix(),
+              "prior_threshold_tests_by_regime": diagnostics}
+    write_json(RULE_DIAGNOSTICS, report)
+    return report
 
 
 def train_walk(earlier):

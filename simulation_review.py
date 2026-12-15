@@ -105,6 +105,7 @@ RETURN_REVIEW_FOCUS = (
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
+    "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
@@ -360,7 +361,7 @@ def review_result_evidence(result):
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
         "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "policy_admissions_by_calendar",
-                                                               "contract_shortlist", "raw_4h_loss_breakdown")
+                                                               "contract_shortlist", "raw_4h_loss_breakdown", "prior_gate_diagnostics")
                                   if key in record}
                            for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
     }
@@ -2078,7 +2079,8 @@ def funded_study_snapshot(root, paper, study):
     path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
     source = path.relative_to(root).as_posix()
     try:
-        report = read_json(path)
+        data = path.read_bytes()
+        report = json.loads(data)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         expanded = paper.get("expanded_exit_paper", {}).get("revision")
         if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
@@ -2087,9 +2089,23 @@ def funded_study_snapshot(root, paper, study):
             joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
             if report["joint_revision"] != joint.get("revision"):
                 return {"source": source, "status": "source_mismatch"}
-        return {"source": source, "status": report["status"],
-                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
-                **{key: report[key] for key in ("policy_admissions_by_calendar",) if key in report}}
+        snapshot = {"source": source, "status": report["status"],
+                    "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                    **{key: report[key] for key in ("policy_admissions_by_calendar",) if key in report}}
+        if study == "raw_price_direction":
+            diagnostics = path.with_stem(path.stem + "_rule_diagnostics")
+            try:
+                evidence = read_json(diagnostics)
+                if evidence["funded_replay_sha256"] == sha256(data).hexdigest():
+                    groups = evidence["prior_threshold_tests_by_regime"]
+                    snapshot["prior_gate_diagnostics"] = {"source": diagnostics.relative_to(root).as_posix(),
+                        "price_only_by_regime": {state: {rule: {"failed_checks": entry["failed_checks"],
+                            "funded": entry["funded"], "funded_without_best_trade": entry["funded_without_best_trade"]}
+                            for rule, entry in tests.items() if rule.startswith("price_only/")}
+                            for state, tests in groups.items()}}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        return snapshot
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2526,6 +2542,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
                 "direction_lag": funded_study_snapshot(root, report, "direction_lag"),
                 "raw_price_direction": funded_study_snapshot(root, report, "raw_price_direction"),
+                "capped_price_expectancy": funded_study_snapshot(root, report, "capped_price_expectancy"),
+                "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
                 "selected_direction": funded_study_snapshot(root, report, "selected_direction"),
