@@ -163,6 +163,7 @@ def summarize(db, plan, offers, observed, checked):
         counts = settlement_counts(scored, observed)
         return {**counts,
                 "at_55": proof["paid"], "raw_at_55": four.STUDY.AUDIT.quality(raw_entries)["verified"],
+                "policy_attribution": model.policy_attribution(scored, control, entries, raw_entries),
                 "net_delta_at_same_count_pct": proof["net_delta_at_same_count_pct"], "score_order": proof["score_order"],
                 "passes_forward_55_profit_and_score": bool(not counts["due_without_receipts"] and proof["passes_with_same_count_improvement"])}
 

@@ -155,6 +155,52 @@ def direction_order(actions):
     return {"fixed": concordance(paired, keys), "raw": concordance(paired.assign(probability=paired.raw_score), keys)}
 
 
+def policy_attribution(ranked, control, booked, raw_booked):
+    """Attribute the cash difference between two independently booked 55% policies."""
+    fields = ["signal_at", "contract", "verdict", "probability", "net_pct"]
+    clocks = ranked[fields].merge(control[fields], on="signal_at", suffixes=("_fixed", "_raw"), validate="one_to_one")
+    if len(clocks) != len(ranked) or len(clocks) != len(control):
+        raise ValueError("Both policies must rank the same forecast clocks")
+    clocks["fixed_entered"] = clocks.signal_at.isin(booked.signal_at)
+    clocks["raw_entered"] = clocks.signal_at.isin(raw_booked.signal_at)
+    fixed, raw = clocks.fixed_entered, clocks.raw_entered
+    same_contract = clocks.contract_fixed.eq(clocks.contract_raw)
+    same_side = clocks.verdict_fixed.eq(clocks.verdict_raw)
+    cases = {
+        "same_action": fixed & raw & same_contract & same_side,
+        "direction_only": fixed & raw & same_contract & ~same_side,
+        "contract_only": fixed & raw & ~same_contract & same_side,
+        "contract_and_direction": fixed & raw & ~same_contract & ~same_side,
+        "fixed_only_raw_below_floor": fixed & ~raw & ~clocks.probability_raw.ge(TARGET),
+        "fixed_only_raw_position_open": fixed & ~raw & clocks.probability_raw.ge(TARGET),
+        "raw_only_fixed_below_floor": raw & ~fixed & ~clocks.probability_fixed.ge(TARGET),
+        "raw_only_fixed_position_open": raw & ~fixed & clocks.probability_fixed.ge(TARGET),
+    }
+    # A deliberate skip has zero cash impact. A booked action still needs its paid receipt.
+    clocks["net_pct_fixed"] = clocks.net_pct_fixed.where(fixed, 0.)
+    clocks["net_pct_raw"] = clocks.net_pct_raw.where(raw, 0.)
+    verified = clocks[["net_pct_fixed", "net_pct_raw"]].notna().all(axis=1)
+    common = clocks.loc[cases["same_action"] & verified]
+    if not np.allclose(common.net_pct_fixed, common.net_pct_raw, rtol=0., atol=1.e-9):
+        raise ValueError("An identical action must have the same paid return under both policies")
+
+    def summarize(selected):
+        paid = clocks.loc[selected & verified]
+        row = {"clocks": int(selected.sum()), "verified_clocks": len(paid),
+               "unverified_clocks": int((selected & ~verified).sum())}
+        for side in ("fixed", "raw"):
+            enter_column, net_column = f"{side}_entered", f"net_pct_{side}"
+            returns = paid.loc[paid[enter_column], net_column]
+            row[side] = {"entries": int(clocks.loc[selected, enter_column].sum()), "verified_entries": len(returns),
+                         "wins": int(returns.gt(0.).sum()), "losses": int(returns.le(0.).sum()),
+                         "sum_net_pct": float(returns.sum()) if len(paid) else None}
+        row["net_delta_pct"] = float((paid.net_pct_fixed - paid.net_pct_raw).sum()) if len(paid) else None
+        return row
+
+    return {"score_floor": TARGET, "no_entry_clocks": int((~fixed & ~raw).sum()), "overall": summarize(fixed | raw),
+            "by_decision": {case: summarize(selected) for case, selected in cases.items() if selected.any()}}
+
+
 def compare(panels, method, floor):
     four = calibration.paid_four
     chosen = four.native_control(panels["direct"])
@@ -222,12 +268,21 @@ def run():
     report = {}
     for calendar, offers in held.groupby("calendar"):
         panels = predict(earlier, offers)
+        four = calibration.paid_four
+        ranked = four.top(panels["constant_adjustment"], ["probability"])
+        control = four.native_control(panels["direct"])
+        booked = STUDY.AUDIT.execute(ranked.loc[ranked.probability.ge(TARGET)], "probability")
+        raw_booked = STUDY.AUDIT.execute(control.loc[control.probability.ge(TARGET)], "probability")
         report[calendar] = {}
         for state in ("all", *SCORE.STATES):
             scoped = scope(panels, state)
             tests = {method: compare(scoped, method, TARGET) for method in panels}
             for method, scored in scoped.items():
                 tests[method]["same_contract_direction_score_order"] = direction_order(scored)
+            book_views = (ranked, control, booked, raw_booked)
+            if state != "all":
+                book_views = tuple(view.loc[view.market_regime.eq(state)] for view in book_views)
+            tests["constant_adjustment"]["policy_attribution"] = policy_attribution(*book_views)
             if state in rules:
                 tests["prior_2025_rule"] = compare(scoped, **rules[state])
             report[calendar][state] = tests
