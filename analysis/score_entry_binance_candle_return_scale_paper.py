@@ -100,6 +100,7 @@ def publish(db, plan, paired, leaders, parent_seal, now):
 
 
 def actions(offers):
+    offers = offers.assign(calendar="forward")
     parts = []
     for role in ("long", "short"):
         for side in ("long", "short"):

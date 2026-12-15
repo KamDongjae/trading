@@ -7,6 +7,7 @@ from threading import local
 import time
 
 import joblib
+import numpy as np
 import pandas as pd
 import requests
 from threadpoolctl import threadpool_limits
@@ -32,6 +33,7 @@ def cache_directory():
 CACHE = cache_directory() / CACHE_NAME
 PAST = pd.Timedelta(days=120)
 SCAN_LOOKBACK = pd.Timedelta(hours=16)
+FLOW_HISTORY_HOURS = 72
 WORKER = local()
 
 
@@ -73,8 +75,9 @@ def build():
     return parity
 
 
-def active_contracts(session, catalog, onboard, memes, end):
-    symbols = feed.public(session, "/fapi/v1/exchangeInfo")["symbols"]
+def active_contracts(session, catalog, onboard, memes, end, *, symbols=None):
+    if symbols is None:
+        symbols = feed.public(session, "/fapi/v1/exchangeInfo")["symbols"]
     active = {record["symbol"] for record in symbols if record.get("quoteAsset") == "USDT"
               and record.get("contractType") == "PERPETUAL" and record.get("status") == "TRADING"}
     age_limit = end - pd.Timedelta(days=feed.backtest.b4.AGE_D)
@@ -87,18 +90,28 @@ def update_one(task):
     symbol, ticker, old, end = task
     if old is None or old.empty:
         return ticker, None, "missing_warm_history"
-    if old.index.max() >= end:
+    history = pd.date_range(end=end, periods=FLOW_HISTORY_HOURS, freq="h")
+    by_flow = old.get(feed.FLOW_COLUMN, pd.Series(dtype=float)).reindex(history)
+    missing = history[by_flow.isna()]
+    if not len(missing) and old.index.max() >= end:
         return ticker, None, None
     if not hasattr(WORKER, "session"):
         WORKER.session = requests.Session()
     try:
-        fresh = feed.fetch_bars(WORKER.session, symbol, old.index.max() + feed.HOUR, end)
+        start = min(old.index.max() + feed.HOUR, missing[0]) if len(missing) else old.index.max() + feed.HOUR
+        fresh = feed.fetch_bars(WORKER.session, symbol, start, end, with_flow=True)
     except (requests.RequestException, KeyError, ValueError, RuntimeError) as error:
         return ticker, None, str(error)
-    return ticker, pd.concat([old, fresh]).loc[end - PAST:], None
+    common = fresh.index.intersection(old.index)
+    previous_quotes = old.loc[common].reindex(columns=feed.QUOTES)
+    quote_match = np.isclose(previous_quotes, fresh.loc[common, feed.QUOTES], rtol=1e-12, atol=1e-12).all(axis=1)
+    matches = common[quote_match]
+    combined = pd.concat([old, fresh.loc[~fresh.index.isin(old.index)]]).sort_index()
+    combined.loc[matches, feed.FLOW_COLUMN] = fresh.loc[matches, feed.FLOW_COLUMN]
+    return ticker, combined.loc[end - PAST:], None
 
 
-def scan(path=CACHE):
+def scan(path=CACHE, *, market_metadata=None):
     started = time.monotonic()
     saved = joblib.load(path)
     if saved["adapter_recipe"] != feed.build_recipe():
@@ -109,7 +122,10 @@ def scan(path=CACHE):
         exchange = pd.to_datetime(int(feed.public(http, "/fapi/v1/time")["serverTime"]), unit="ms") + pd.Timedelta(hours=9)
         signal = min(kst_now(), exchange).floor("h")
         end = signal - feed.HOUR
-        active = active_contracts(http, catalog, onboard, memes, end)
+        symbols = feed.public(http, "/fapi/v1/exchangeInfo")["symbols"]
+        active = active_contracts(http, catalog, onboard, memes, end, symbols=symbols)
+        if market_metadata is not None:
+            market_metadata["exchange_symbols"] = symbols
     work = [(symbol, ticker, frames.get(ticker), end) for symbol, ticker in active.items()]
     updated, failures = 0, {}
     with ThreadPoolExecutor(max_workers=8) as pool:

@@ -317,11 +317,11 @@ def refresh():
         return refresh_hour(observers)
 
 
-def calibrated_paper_review(signal, catalog, frames):
+def calibrated_paper_review(signal, catalog, frames, exchange_symbols=None):
     import score_entry_binance_candle_calibrated_paper as calibrated
 
     try:
-        return calibrated.refresh(signal, catalog, frames, exchange_clock)
+        return calibrated.refresh(signal, catalog, frames, exchange_clock, exchange_symbols=exchange_symbols)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
         return {"status": "unavailable", "detail": str(error)}
 
@@ -356,8 +356,9 @@ def refresh_hour(observers):
                 db.rollback()
                 policy_status = {"state": "unavailable", "detail": str(error)}
         try:
-            signal, candidates, catalog, frames, info = history.scan()
-            calibrated_source = (signal, catalog, frames)
+            market_metadata = {}
+            signal, candidates, catalog, frames, info = history.scan(market_metadata=market_metadata)
+            calibrated_source = (signal, catalog, frames, market_metadata.get("exchange_symbols"))
             cached = (frames, info["warm_cache_parity"])
             info["status"] = "source_incomplete"
             if candidates is not None:

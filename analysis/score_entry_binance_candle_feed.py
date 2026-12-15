@@ -29,6 +29,7 @@ publication_db = feed_report.with_suffix(".sqlite")
 API = "https://fapi.binance.com"
 HOUR = pd.Timedelta(hours=1)
 QUOTES = ["open", "high", "low", "close", "volume", "value"]
+FLOW_COLUMN = "taker_buy_value"
 KEY = ["timestamp", "ticker", "setup", "verdict"]
 
 
@@ -160,13 +161,18 @@ def milliseconds(timestamp):
     return timestamp.tz_localize("Asia/Seoul").value // 1_000_000
 
 
-def fetch_bars(session, symbol, start, end):
+def fetch_bars(session, symbol, start, end, *, with_flow=False):
     parts = []
     for first in pd.date_range(start, end, freq="72h"):
         last = min(first + 71 * HOUR, end)
         raw = public(session, "/fapi/v1/klines", {"symbol": symbol, "interval": "1h", "limit": 72,
                                                    "startTime": milliseconds(first), "endTime": milliseconds(last + HOUR) - 1})
-        data = pd.DataFrame([(*entry[:6], entry[7]) for entry in raw], columns=["ms", *QUOTES])
+        if with_flow:
+            if any(len(entry) < 11 or int(entry[6]) != int(entry[0]) + 3_599_999 for entry in raw):
+                raise ValueError(f"Incomplete or unclosed Binance flow candles for {symbol}")
+            data = pd.DataFrame([(*entry[:6], entry[7], entry[10]) for entry in raw], columns=["ms", *QUOTES, FLOW_COLUMN])
+        else:
+            data = pd.DataFrame([(*entry[:6], entry[7]) for entry in raw], columns=["ms", *QUOTES])
         date = pd.DatetimeIndex(pd.to_datetime(data.pop("ms").astype("int64"), unit="ms") + pd.Timedelta(hours=9))
         if not date.as_unit("us").equals(pd.date_range(first, last, freq="h").as_unit("us")):
             raise ValueError(f"Incomplete or unclosed Binance hourly candles for {symbol}")

@@ -104,7 +104,13 @@ def market_regime(frames, closed):
     return breadth.rotation.ARCHIVE.market_states(pd.concat(context)).at[closed, "market_regime"], len(context)
 
 
-def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None):
+def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None, cached=None):
+    columns = [*hourly.feed.QUOTES, hourly.feed.FLOW_COLUMN]
+    if cached is not None and set(columns).issubset(cached.columns):
+        index = pd.date_range(end=signal - HOUR, periods=hours, freq="h")
+        closed = cached[columns].reindex(index)
+        if closed.notna().all(axis=None):
+            return breadth.rotation.clean_hours(closed)
     if not hasattr(WORKER, "session"):
         WORKER.session = requests.Session()
     first = signal - hours * HOUR
@@ -125,22 +131,24 @@ def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None):
     return breadth.rotation.clean_hours(bars)
 
 
-def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_details=None):
+def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_details=None, exchange_symbols=None):
     state, coverage = market_regime(frames, signal - HOUR)
     if state not in study.CALIBRATION.STATES:
         return None, None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
     subtype_file = hourly.feed.history_source / "_subtypes.json"
     types = json.loads(subtype_file.read_text(encoding="utf-8-sig")) if subtype_file.is_file() else {}
     earliest = hourly.feed.milliseconds(signal - FLOW_HOURS * HOUR)
-    with requests.Session() as http:
-        contracts = hourly.feed.public(http, "/fapi/v1/exchangeInfo")["symbols"]
-    active = {item["symbol"] for item in contracts if item.get("contractType") == "PERPETUAL" and item.get("status") == "TRADING"
+    if exchange_symbols is None:
+        with requests.Session() as http:
+            exchange_symbols = hourly.feed.public(http, "/fapi/v1/exchangeInfo")["symbols"]
+    active = {item["symbol"] for item in exchange_symbols if item.get("contractType") == "PERPETUAL" and item.get("status") == "TRADING"
               and item.get("quoteAsset") == "USDT" and int(item.get("onboardDate", earliest)) <= earliest}
     symbols = {symbol: item["coin"] for symbol, item in catalog.items() if symbol in active and (types.get(item["coin"]) or ["COIN"])[-1] == "COIN"}
 
     def pull(symbol):
         try:
-            return symbol, study.DENSE.asset_features(read_flow(symbol, signal)).iloc[[-1]].set_axis([signal]), None
+            history = read_flow(symbol, signal, cached=frames.get(symbols[symbol]))
+            return symbol, study.DENSE.asset_features(history).iloc[[-1]].set_axis([signal]), None
         except ERRORS as error:
             return symbol, None, str(error)
 
@@ -291,7 +299,8 @@ def summarize(paid, observed):
 def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch_closed, path=PLAN, journal=DB, output=REPORT,
             comparison_path=liquidity.REGISTRATION, btc_path=btc_payoff.PLAN, breakeven_path=breakeven.EVIDENCE,
             book_quote=book_depth.fetch, expanded_path=expanded.PLAN, expanded_quote=fetch_closed, loss_veto_path=expanded.loss_veto.PLAN,
-            universe_path=universe_paper.PLAN, joint_direction_path=joint_direction.PLAN, leader_rank_path=leader_rank.PLAN):
+            universe_path=universe_paper.PLAN, joint_direction_path=joint_direction.PLAN, leader_rank_path=leader_rank.PLAN,
+            exchange_symbols=None):
     if not path.is_file():
         return {"status": "not_registered"}
     plan = joblib.load(path)
@@ -384,10 +393,13 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
             try:
                 candidates = {} if break_even_evidence is not None or expanded_plan is not None else None
                 choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None,
-                                                           candidate_details=candidates)
+                                                           candidate_details=candidates, exchange_symbols=exchange_symbols)
                 if choice is not None:
+                    def cached_flow(contract, hour, **options):
+                        return read_flow(contract, hour, cached=frames.get(catalog[contract]["coin"]), **options)
+
                     def read_hours(contract, hour):
-                        return read_flow(contract, hour, hours=btc_payoff.HOURS, min_hours=btc_payoff.MIN_HOURS)
+                        return cached_flow(contract, hour, hours=btc_payoff.HOURS, min_hours=btc_payoff.MIN_HOURS)
 
                     status["status"] = publish(db, plan, choice, signal, now, exchange_clock, comparison=comparison, contender=contender)
                     if status["status"] == "sealed_before_fill" and "direction_candidates" in status:
@@ -431,7 +443,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                             if joint_plan is not None and universe_scan["status"] == "sealed_before_fill":
                                                 try:
                                                     joint_scan = joint_direction.publish(db, joint_plan, universe_plan, candidates["closed_book"],
-                                                                                         signal, now, exchange_clock, read_flow)
+                                                                                         signal, now, exchange_clock, cached_flow)
                                                 except ERRORS as error:
                                                     joint_scan = {"status": "unavailable", "detail": str(error)}
                         except ERRORS as error:
