@@ -1,6 +1,7 @@
 """Compare two timings of 0.5% movement confirmation on the same paper forecasts."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import inspect
 import json
@@ -13,8 +14,12 @@ import pandas as pd
 import requests
 from threadpoolctl import threadpool_limits
 
+import score_entry_binance_candle_combined_forward as combined_trial
+import score_entry_binance_candle_funding_paper_costs as funding_costs
 import score_entry_binance_candle_hourly_cache as history
 import score_entry_binance_candle_entry_price_limit as price_limit
+import score_entry_binance_candle_regime_forward as regime_trial
+import score_entry_binance_candle_score_forward as score_trial
 import score_entry_binance_marginal_confirmation_shadow as quotes
 from score_entry_context import entry_returns
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now, score_win_order
@@ -180,17 +185,19 @@ def publish(db, plan, row, observed, fetch, exchange_clock):
         return False
     tape = fetch(row["contract"], signal, confirmation.FEATURE_MINUTES, observed)
     main = confirmation.minute_impulse(tape)
-    market = main if row["contract"] == confirmation.MARKET else confirmation.minute_impulse(
-        fetch(confirmation.MARKET, signal, confirmation.FEATURE_MINUTES, observed))
+    market_tape = tape if row["contract"] == confirmation.MARKET else fetch(
+        confirmation.MARKET, signal, confirmation.FEATURE_MINUTES, observed)
+    market = confirmation.minute_impulse(market_tape)
     if main is None or market is None:
         raise ValueError("The first two candles lack valid completed ticker and market quotes")
     data = json.loads(row["features"])
     data.update(confirmation.confirmation_features("LONG", data["atr_pct"], main, market))
+    data["market_anchor_price"] = float(market_tape.close.iat[-1])
     with threadpool_limits(limits=1):
         forecast = movement.score_direction(plan["models"], movement.movement_inputs(pd.DataFrame([data]))).iloc[0]
-    cursor = db.execute("""UPDATE movement_signal SET verdict=?, probability=?, movement_probability=?, anchor_price=?
+    cursor = db.execute("""UPDATE movement_signal SET verdict=?, probability=?, movement_probability=?, anchor_price=?, features=?
                          WHERE id=? AND published_at IS NULL AND fill_at>?""", (forecast.verdict, float(forecast.probability),
-                         float(forecast.movement_probability), float(tape.close.iat[-1]), row["id"], kst_now().isoformat()))
+                         float(forecast.movement_probability), float(tape.close.iat[-1]), json.dumps(data), row["id"], kst_now().isoformat()))
     db.commit()
     if not cursor.rowcount:
         return False
@@ -266,7 +273,7 @@ def settle(db, plan, now, fetch):
     return errors
 
 
-def summarize(db, plan, prefill, scan, errors, now):
+def summarize(db, plan, prefill, scan, errors, now, score_plan, score_status):
     rows = pd.read_sql_query("SELECT * FROM movement_signal WHERE revision=?", db, params=(plan["metadata"]["revision"],))
     published = rows.published_at.notna()
     matured = rows.loc[rows.net_pct.notna()].copy()
@@ -294,6 +301,7 @@ def summarize(db, plan, prefill, scan, errors, now):
             "expired_unpublished": int((~published & pd.to_datetime(rows.fill_at, format="ISO8601").le(now)).sum()),
             "fixed_55": execution.report_sample(base), "fixed_55_with_direction_confirmation": execution.report_sample(filtered),
             "one_minute_before_fill": prefill_result,
+            "fixed_direction_score_comparison": score_trial.summarize(db, score_plan, rows, now, score_status),
             "win_pair_order": score_win_order(matured, "probability", ("block_start", "market_regime", "verdict")),
             "quote_errors_this_poll": dict(Counter(errors))}
 
@@ -305,21 +313,55 @@ def exchange_clock():
 
 
 def refresh():
+    with ThreadPoolExecutor(max_workers=1) as observers:
+        return refresh_hour(observers)
+
+
+def calibrated_paper_review(signal, catalog, frames):
+    import score_entry_binance_candle_calibrated_paper as calibrated
+
+    try:
+        return calibrated.refresh(signal, catalog, frames, exchange_clock)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+        return {"status": "unavailable", "detail": str(error)}
+
+
+def refresh_hour(observers):
     plan = freeze()
     if not history.CACHE.is_file():
         history.build()
     DB.parent.mkdir(parents=True, exist_ok=True)
     cached = None
+    combined_source = None
+    calibrated_source = (None, {}, {})
     errors = []
     with closing(sqlite3.connect(DB, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
+        db.executescript(score_trial.SCHEMA)
+        db.executescript(regime_trial.SCHEMA)
         prefill = register_prefill(db, plan, kst_now())
         try:
+            score_plan = score_trial.load(plan)
+            score_status = {"state": "registered" if score_plan is not None else "not_registered"}
+        except (OSError, EOFError, KeyError, ValueError) as error:
+            score_plan = None
+            score_status = {"state": "unavailable", "detail": str(error)}
+        policy_revision = None
+        policy_status = {"state": "waiting_for_score_plan"}
+        if score_plan is not None:
+            try:
+                policy_revision = regime_trial.monthly_snapshot(db, score_plan, kst_now())
+            except (KeyError, ValueError, sqlite3.Error) as error:
+                db.rollback()
+                policy_status = {"state": "unavailable", "detail": str(error)}
+        try:
             signal, candidates, catalog, frames, info = history.scan()
+            calibrated_source = (signal, catalog, frames)
             cached = (frames, info["warm_cache_parity"])
             info["status"] = "source_incomplete"
             if candidates is not None:
+                combined_source = (signal, candidates, catalog)
                 if kst_now() >= signal + FILL_DELAY:
                     info["status"] = "after_entry_deadline"
                 elif signal <= pd.Timestamp(plan["metadata"]["registered_at_kst"]):
@@ -332,6 +374,7 @@ def refresh():
                     info["qualified_clock_candidate"] = picked is not None
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException) as error:
             info = {"status": "source_unavailable", "failure": str(error)}
+        calibrated_review = observers.submit(calibrated_paper_review, *calibrated_source)
         latest = db.execute("""SELECT * FROM movement_signal WHERE revision=? AND published_at IS NULL AND fill_at>?
                             ORDER BY signal_at DESC LIMIT 1""", (plan["metadata"]["revision"], kst_now().isoformat())).fetchone()
         if latest is not None:
@@ -367,8 +410,33 @@ def refresh():
                     if attempt or kst_now() + pd.Timedelta(seconds=2) >= fill:
                         break
                     time.sleep(2)
+        if score_plan is not None:
+            score_status.update(score_trial.poll(db, score_plan, quotes.fetch_closed, exchange_clock))
+        try:
+            combined = combined_trial.refresh(combined_source, quotes.fetch_closed, exchange_clock)
+            combined_status = {key: combined[key] for key in ("status", "booked", "sealed", "settled") if key in combined}
+            if "ledger_audit" in combined:
+                verified = combined["ledger_audit"]
+                combined_status["ledger_audit"] = {"status": verified["status"], "audited_signals": verified["audited_signals"],
+                                                    "violations": len(verified["violations"])}
+        except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+            combined_status = {"status": "unavailable", "detail": str(error)}
         errors.extend(settle(db, plan, kst_now(), quotes.fetch_closed))
-        report = summarize(db, plan, prefill, info, errors, kst_now())
+        report = summarize(db, plan, prefill, info, errors, kst_now(), score_plan, score_status)
+        if policy_revision is not None:
+            try:
+                policy_status = regime_trial.summarize(db, score_plan, policy_revision)
+            except (KeyError, ValueError, sqlite3.Error) as error:
+                policy_status = {"state": "unavailable", "detail": str(error)}
+        report["adaptive_market_regime_paper"] = policy_status
+        report["combined_score_paper"] = combined_status
+    try:
+        report["funding_cashflow_paper"] = funding_costs.refresh(exchange_clock)
+    except (KeyError, OSError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+        report["funding_cashflow_paper"] = {"status": "unavailable", "detail": str(error)}
+    calibrated = calibrated_review.result()
+    report["calibrated_liquid_universe_paper"] = {key: calibrated[key] for key in (
+        "status", "detail", "scan", "published_before_fill", "settled_with_funding") if key in calibrated}
     write_json(REPORT, report)
     if cached is not None:
         try:
@@ -384,10 +452,25 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--freeze", action="store_true", help="Validate and register the historical rule only")
     mode.add_argument("--prepare", action="store_true", help="Build and validate the warm hourly cache only")
+    mode.add_argument("--register-scores", action="store_true", help="Freeze the fixed-direction score comparison")
+    mode.add_argument("--replay-regimes", action="store_true", help="Replay the monthly market-regime proposal rules on archived quotes")
+    mode.add_argument("--replay-regimes-current-archive", action="store_true", help="Replay updated archived clocks into a separate report")
+    mode.add_argument("--audit-funding-costs", action="store_true", help="Reconcile funding on already settled paper positions")
     args = parser.parse_args()
     if args.freeze:
         freeze()
     elif args.prepare:
         history.build()
+    elif args.register_scores:
+        plan = score_trial.register(freeze())
+        print("Score comparison registered", plan["metadata"]["registered_at_kst"], plan["metadata"]["revision"], flush=True)
+    elif args.replay_regimes or args.replay_regimes_current_archive:
+        base = freeze()
+        plan = score_trial.load(base)
+        if plan is None:
+            raise ValueError("Register the fixed-direction scores first")
+        regime_trial.historical(base, plan, require_registered_book=not args.replay_regimes_current_archive)
+    elif args.audit_funding_costs:
+        print(json.dumps(funding_costs.refresh(exchange_clock)), flush=True)
     else:
         refresh()

@@ -679,10 +679,6 @@
   "coin": "ACE",
   "onboard": 1702893600000
  },
- "MOVRUSDT": {
-  "coin": "MOVR",
-  "onboard": 1703593800000
- },
  "XAIUSDT": {
   "coin": "XAI",
   "onboard": 1704808800000
@@ -1138,10 +1134,6 @@
  "LAYERUSDT": {
   "coin": "LAYER",
   "onboard": 1739288700000
- },
- "HEIUSDT": {
-  "coin": "HEI",
-  "onboard": 1739437200000
  },
  "GPSUSDT": {
   "coin": "GPS",

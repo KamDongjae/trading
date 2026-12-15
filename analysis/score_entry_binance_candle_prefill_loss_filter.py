@@ -32,21 +32,30 @@ def directional_inputs(rows, side):
                        signed_prefill_relative=sign * (rows.prefill_move_pct - rows.prefill_market_pct))
 
 
-def payoff_forecasts(training, validation, side):
+def fit_payoff(training, side):
     earlier = directional_inputs(training, side)
-    current = directional_inputs(validation, side)
     signed = earlier[f"{side.lower()}_net_pct"]
     weight = weighted_windows(earlier)
-    forecasts = {}
+    models = {}
     for key, response in (("gain", signed.clip(lower=0)), ("loss", (-signed).clip(lower=0))):
         target = response.clip(upper=response.quantile(.98))
         model = make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True, add_indicator=True),
                               StandardScaler(), Ridge(alpha=40.))
         model.fit(earlier[FEATURES], target, ridge__sample_weight=weight / weight.mean())
-        forecasts[key] = model.predict(current[FEATURES]).clip(min=0)
+        models[key] = model
+    return models
+
+
+def score_payoff(models, validation, side):
+    current = directional_inputs(validation, side)
+    forecasts = {key: model.predict(current[FEATURES]).clip(min=0) for key, model in models.items()}
     return current.assign(net_payoff=forecasts["gain"] - forecasts["loss"],
                           downside_adjusted_payoff=forecasts["gain"] - 1.5 * forecasts["loss"],
                           low_expected_loss=-forecasts["loss"])
+
+
+def payoff_forecasts(training, validation, side):
+    return score_payoff(fit_payoff(training, side), validation, side)
 
 
 def matched_count(options, reference, field):

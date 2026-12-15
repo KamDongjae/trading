@@ -44,6 +44,8 @@ import hmac
 import hashlib
 import threading
 import argparse
+import functools
+import random
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
@@ -337,16 +339,42 @@ class BinanceFutures:
         return 1
 
     def market_order(self, symbol, side, qty_str, position_side=None, reduce_only=False):
+        """[2026-12-04 보안 점검] 주문마다 newClientOrderId 를 붙이고, 응답을 못 받으면(타임아웃 등)
+        그 ID 로 거래소에 체결 여부를 다시 물어본다 — 실제로는 체결됐는데 봇이 모르는 포지션이 생기지 않게."""
+        cid = f"pyr{int(time.time() * 1000)}{random.randint(0, 99999):05d}"
         p = {"symbol": symbol, "side": side, "type": "MARKET", "quantity": qty_str,
-             "newOrderRespType": "RESULT"}
+             "newOrderRespType": "RESULT", "newClientOrderId": cid}
         if self.hedge_mode:
             p["positionSide"] = position_side
         elif reduce_only:
             p["reduceOnly"] = "true"
-        return self._req("POST", "/fapi/v1/order", p, signed=True, retries=1)
+        try:
+            return self._req("POST", "/fapi/v1/order", p, signed=True, retries=1)
+        except BinanceError as e:
+            # 거래소가 명확히 거절(음수 코드)하면 주문은 없는 것 → 그대로 실패.
+            # -1(네트워크)·-1000/-1001/-1006/-1007(거래소 내부 오류·타임아웃 = 체결 여부 불명)은 조회로 확인
+            if isinstance(e.code, int) and e.code < -1 and e.code not in (-1000, -1001, -1006, -1007):
+                raise
+            first_err = e
+        # 응답 불명(네트워크 오류·5xx 등) → 주문 조회로 확인
+        for wait in (1, 2, 4, 8):
+            time.sleep(wait)
+            try:
+                o = self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": cid}, signed=True)
+            except BinanceError as qe:
+                if qe.code == -2013:      # Order does not exist → 주문 안 들어감
+                    raise first_err
+                continue
+            if float(o.get("executedQty") or 0) > 0 or o.get("status") in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                if float(o.get("executedQty") or 0) <= 0:
+                    raise BinanceError(-2, f"주문 체결 안 됨({o.get('status')}): {first_err}")
+                log(f"ℹ️ {symbol} 주문 응답은 못 받았지만 거래소 조회로 체결 확인 (clientOrderId {cid})")
+                return o
+        raise BinanceError(-3, f"주문 결과 확인 불가 — 바이낸스에서 {symbol} 포지션을 직접 확인하세요 "
+                               f"(clientOrderId {cid}, 원래 오류 {first_err})")
 
-    def income_today(self):
-        """오늘(KST 0시~) 실현손익+수수료+펀딩 합계."""
+    def income_today(self, strict=False):
+        """오늘(KST 0시~) 실현손익+수수료+펀딩 합계. strict=True 면 조회 실패 시 예외(손실한도 판단용)."""
         total = 0.0
         start = kst_today_start_ms()
         for it in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE"):
@@ -356,6 +384,8 @@ class BinanceFutures:
                 total += sum(float(r.get("income", 0)) for r in rows if r.get("asset") == "USDT")
             except BinanceError as e:
                 log(f"⚠️ 손익 조회 실패({it}): {e}")
+                if strict:
+                    raise
         return total
 
 
@@ -369,6 +399,15 @@ def fmt_qty(d):
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     return s or "0"
+
+
+def _locked(fn):
+    """[2026-12-04 보안 점검] 메인 루프와 명령 스레드(close/closeall)가 동시에 주문/정리하지 않게 Executor.lock 으로 감싼다."""
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        with self.lock:
+            return fn(self, *a, **kw)
+    return wrapper
 
 
 # ------------------------------------------------------------------
@@ -455,10 +494,24 @@ class Executor:
                 if t.get("mode") != "live":
                     continue
                 lst = [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]
-                if not lst:
+                if not lst and self._still_missing(t["symbol"], t["direction"]):
                     log(f"ℹ️ {t['symbol']} {t['direction']} 포지션이 거래소에 없음 → 청산(수동/강제청산)된 것으로 처리")
                     self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
         self.save_state()
+
+    def _still_missing(self, symbol, direction, tries=2, wait=3):
+        """[2026-12-04 보안 점검] 한 번 안 보였다고 바로 '사라짐' 처리하면 일시적 조회 누락 때 포지션을 영영 놓친다.
+        몇 초 간격으로 다시 조회해 계속 없을 때만 True. 조회 실패면 False(다음 주기에 다시 봄)."""
+        for _ in range(tries):
+            time.sleep(wait)
+            try:
+                if [p for p in self.bn.positions().get(symbol, []) if p["side"] == direction]:
+                    log(f"ℹ️ {symbol} {direction} 재조회 결과 포지션 있음 — 일시적 조회 누락으로 보고 계속 관리")
+                    return False
+            except BinanceError as e:
+                log(f"⚠️ {symbol} 포지션 재조회 실패({e}) — 이번엔 정리 처리 안 함")
+                return False
+        return True
 
     # --- 신호 ---
     def read_signals(self):
@@ -493,12 +546,15 @@ class Executor:
         val, ts = self._daily_pnl_cache
         if time.time() - ts > 60:
             try:
-                val = self.bn.income_today()
-            except Exception:
-                pass
+                val = self.bn.income_today(strict=True)
+            except Exception as e:
+                # [2026-12-04 보안 점검] 예전엔 실패해도 지난 값(처음엔 0)을 써서 한도 검사를 통과했음
+                log(f"⚠️ 오늘 손익 조회 실패: {e}")
+                val = None
             self._daily_pnl_cache = (val, time.time())
         return val
 
+    @_locked
     def check_signals(self):
         rows = self.read_signals()
         now = datetime.now()
@@ -534,7 +590,8 @@ class Executor:
         try:
             age = (now - datetime.strptime(r["start"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
         except Exception:
-            age = 0
+            # [2026-12-04 보안 점검] 예전엔 age=0(방금 뜬 신호)로 보고 진입했음 → 시각을 모르면 진입 안 함
+            return skip(f"신호 시각(start) 해석 불가: {r.get('start')!r}")
         if age > c["MAX_SIGNAL_AGE_MIN"]:
             return skip(f"신호가 {age:.0f}분 지남")
         if c["SKIP_NOFUT"] and "NOFUT" in (r.get("liq_risk") or ""):
@@ -556,6 +613,8 @@ class Executor:
         lim = float(c["DAILY_LOSS_LIMIT_USDT"])
         if lim > 0:
             dp = self.daily_pnl()
+            if dp is None:
+                return skip("오늘 손익 조회 실패 — 일 손실한도 확인 불가라 진입 안 함")
             if dp <= -lim:
                 return skip(f"오늘 손익 {dp:+.2f} ≤ -{lim} 한도 → 신규 진입 정지")
 
@@ -573,6 +632,7 @@ class Executor:
         margin = float(c["MARGIN_USDT"])
         self.open_position(eid, symbol, direction, reason, lev, margin, r)
 
+    @_locked
     def open_position(self, eid, symbol, direction, reason, lev, margin, r):
         info = self.bn.symbols[symbol]
         mark = self.bn.mark_price(symbol)
@@ -626,6 +686,7 @@ class Executor:
             f"수량 {fmt_qty(qty)} @ {entry_price:g} (대략 청산가 {liq:g}) — {reason}")
 
     # --- 보유 포지션 관리 ---
+    @_locked
     def manage(self):
         opens = self.bot_open_trades()
         if not opens:
@@ -644,8 +705,9 @@ class Executor:
                 if not self.dry:
                     lst = [p for p in pos.get(symbol, []) if p["side"] == direction]
                     if not lst:
-                        log(f"ℹ️ {symbol} {direction} 포지션이 거래소에 없음 → 강제청산/수동청산으로 기록")
-                        self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
+                        if self._still_missing(symbol, direction):
+                            log(f"ℹ️ {symbol} {direction} 포지션이 거래소에 없음 → 강제청산/수동청산으로 기록")
+                            self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
                         continue
                     mark = lst[0]["mark"] or self.bn.mark_price(symbol)
                 else:
@@ -669,7 +731,10 @@ class Executor:
                 log(f"⚠️ {t.get('symbol')} 관리 중 오류: {e}")
         self.save_state()
 
+    @_locked
     def close_trade(self, eid, t, why, mark=None):
+        if eid not in self.state["trades"]:   # [2026-12-04] 다른 스레드가 이미 정리함 → 중복 정리·중복 기록 방지
+            return
         symbol, direction = t["symbol"], t["direction"]
         exit_price = mark
         if not self.dry:
@@ -679,7 +744,8 @@ class Executor:
                 log(f"❌ {symbol} 청산 전 포지션 조회 실패: {e}")
                 return
             if not lst:
-                self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
+                if self._still_missing(symbol, direction):
+                    self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
                 return
             info = self.bn.symbols.get(symbol)
             qty = floor_step(lst[0]["qty"], info["step"]) if info else Decimal(str(lst[0]["qty"]))
@@ -729,7 +795,8 @@ class Executor:
             f" 신호종류    : {','.join(c['ALLOW_REASONS'])}",
             f" 동시 최대   : {c['MAX_POSITIONS']}개 / 보유 {c['HOLD_HOURS']}h 후 청산",
             f" 손절/익절   : {c['SL_MARGIN_PCT'] or '끔'} / {c['TP_MARGIN_PCT'] or '끔'} (증거금 %)",
-            f" 일 손실한도 : {c['DAILY_LOSS_LIMIT_USDT'] or '끔'} USDT  (오늘 {self.daily_pnl():+.2f})",
+            f" 일 손실한도 : {c['DAILY_LOSS_LIMIT_USDT'] or '끔'} USDT  (오늘 "
+            f"{'조회 실패' if self.daily_pnl() is None else format(self.daily_pnl(), '+.2f')})",
         ]
         opens = self.bot_open_trades()
         lines.append(f"──────── 봇 포지션 {len(opens)}개 ────────")
@@ -867,6 +934,18 @@ def main():
     ap.add_argument("--yes", action="store_true", help="시작 확인 질문 생략")
     a = ap.parse_args()
 
+    # .env 가 깃에 안 올라가는지 확인
+    gi = os.path.join(SCRIPT_DIR, ".gitignore")
+    try:
+        gi_txt = open(gi, encoding="utf-8").read() if os.path.exists(gi) else ""
+    except Exception:
+        gi_txt = ""
+    if ".env" not in gi_txt.split():
+        # [2026-12-04 보안 점검] 경고만 하고 계속 돌던 것을 live_trader.py 처럼 종료로 바꿈 (저장소가 public)
+        print("❌ .gitignore 에 '.env' 가 없습니다! auto_git_push 가 API 키를 깃허브에 올릴 수 있어요.")
+        print("    .gitignore 에 '.env' 와 'executor_config.json', 'executor_state.json' 을 추가한 뒤 다시 실행하세요.")
+        sys.exit(1)
+
     cfg = load_config()
     if a.amt and a.amt > 0:
         cfg["MARGIN_USDT"] = a.amt
@@ -879,15 +958,6 @@ def main():
             print("숫자가 아니라서 기존 값 유지")
     save_config(cfg)
 
-    # .env 가 깃에 안 올라가는지 확인
-    gi = os.path.join(SCRIPT_DIR, ".gitignore")
-    try:
-        gi_txt = open(gi, encoding="utf-8").read() if os.path.exists(gi) else ""
-    except Exception:
-        gi_txt = ""
-    if ".env" not in gi_txt.split():
-        print("⚠️  .gitignore 에 '.env' 가 없습니다! auto_git_push 가 API 키를 깃허브에 올릴 수 있어요.")
-        print("    .gitignore 에 '.env' 와 'executor_*.json' 두 줄을 추가하세요.")
 
     acquire_lock()
     try:

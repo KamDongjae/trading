@@ -43,7 +43,7 @@ EXITS = [(0.0, 'E0 정리 비용 0% (기존 = 검산)'),
          (0.7, 'E3 정리 0.7% (진입과 같게)')]
 
 
-def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None):
+def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, report_inputs=False):
     """bt14.run_side 와 같고, 강제청산이 아닌 정리에서 exit_pct(가격 %) × 레버리지만큼 더 뺌."""
     trades = []
     hold_until, liq_until = {}, {}
@@ -82,9 +82,25 @@ def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None):
             roi = lev * (-ret if side == 'short' else ret) - cost
             ex = fut.index[-1]
         hold_until[tk] = ex
-        trades.append({'ts': ts, 'exit_ts': ex, 'ticker': tk, 'side': side, 'amount': amt, 'exp4': round(exp4, 2),
-                       'p_up': round(pup, 3), 'atr_pct': round(atr, 2), 'r168': round(r168, 1), 'age_d': int(age),
-                       'max_adverse_pct': round(adv * 100, 1), 'liq': liq, 'roi': round(roi, 4), 'pnl': round(roi * amt, 2)})
+        trade = {'ts': ts, 'exit_ts': ex, 'ticker': tk, 'side': side, 'amount': amt, 'exp4': round(exp4, 2),
+                 'p_up': round(pup, 3), 'atr_pct': round(atr, 2), 'r168': round(r168, 1), 'age_d': int(age),
+                 'max_adverse_pct': round(adv * 100, 1), 'liq': liq, 'roi': round(roi, 4), 'pnl': round(roi * amt, 2)}
+        if report_inputs:
+            before_exit = mv.loc[:ex].iloc[:-1]
+            adverse_prices = fut['high'] if side == 'short' else fut['low']
+            through_exit = adverse_prices.loc[:ex]
+            extreme = max if side == 'short' else min
+            # The entry price is the close of the hour labeled by its open time.
+            trade.update(entry_ts=ts + pd.Timedelta(hours=1),
+                         exit_reason='liquidation' if liq else 'take_profit' if target_hit else 'timeout',
+                         entry_price=px, exit_price=None if liq or target_hit else float(fut['close'].iloc[-1]),
+                         take_profit_pct=take_profit_pct if target_hit else None,
+                         entry_fee_pct=round(ENTRY_COST * 100 / lev, 12), exit_fee_pct=exit_pct, original_leverage=lev,
+                         adverse_before_exit_pct=round(max(0., float(before_exit.max())) * 100, 1),
+                         adverse_price_before_exit=float(extreme([px, *through_exit.iloc[:-1]])),
+                         adverse_price_through_exit=float(extreme([px, *through_exit])),
+                         adverse_48h_pct=round(float(mv.max()) * 100, 1))
+        trades.append(trade)
     return pd.DataFrame(trades)
 
 

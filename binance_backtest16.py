@@ -13,7 +13,8 @@ import sys
 import json
 import time
 import argparse
-from datetime import datetime
+import csv
+from datetime import datetime, timedelta, timezone
 from datetime import date
 from pathlib import Path
 
@@ -131,7 +132,8 @@ def main():
         ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
                         entry_rule=a.entry_rule if a.entry_rule != 'True' else None,
                         p_up_max=p_up_max)
-        tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT, take_profit_pct=take_profit_pct or None)
+        tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT, take_profit_pct=take_profit_pct or None,
+                               report_inputs=bool(a.result_json and not runs))
         s = b2.stats(tr, split)
         hs = b12.half_stats(tr, split)
         dd = b9.max_dd(tr)
@@ -142,7 +144,19 @@ def main():
         # [2026-12-07 사용자 요청] 활성 cut(첫 후보)의 5배 기준 손실 30%↑ 케이스 요약 → 토론 자료
         try:
             import loss_cases as lc
-            loss_cases = lc.summarize(runs[0][5], P, split) if runs else None
+            from auto_entry_loss_review import paper_account_records
+
+            account_error = None
+            try:
+                now_kst = datetime.now(timezone(timedelta(hours=9))).replace(tzinfo=None)
+                local_end = end if end.tzinfo is None else end.tz_convert("Asia/Seoul").tz_localize(None)
+                account_as_of = min(now_kst, local_end.to_pydatetime()) if a.test_end else now_kst
+                account, account_source = paper_account_records(Path(SCRIPT_DIR), account_as_of)
+            except (OSError, UnicodeError, csv.Error, ValueError, TypeError, KeyError) as error:
+                account, account_source, account_error = None, None, type(error).__name__
+            loss_cases = lc.summarize_backtest(runs[0][5], P, split, account_records=account, account_source=account_source) if runs else None
+            if account_error and loss_cases is not None:
+                loss_cases["account_source_error"] = account_error
         except Exception as error:  # 분석 실패가 시뮬레이션 결과 저장을 막지 않게
             loss_cases = {'error': f'{type(error).__name__}: {error}'[:300]}
         candidates = []

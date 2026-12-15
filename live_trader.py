@@ -51,6 +51,8 @@ import hmac
 import hashlib
 import threading
 import argparse
+import functools
+import random
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
@@ -78,7 +80,8 @@ TRADES_CSV = os.path.join(SCRIPT_DIR, "live_trades.csv")
 LOG_FILE = os.path.join(SCRIPT_DIR, "live_log.txt")
 LOCK_FILE = os.path.join(SCRIPT_DIR, "live_trader.lock")
 # [2026-11-22 수동, 사용자 요청] Claude 보고용 사본 — 1분마다 claude_view\\live_status.json(설정·잔고·보유·손익)
-#   + live_trades.csv 사본 + live_log.txt 마지막 300줄. 키·시크릿은 절대 안 씀. claude_view/ 는 .gitignore
+#   + live_trades.csv 사본 + live_log.txt 마지막 300줄. 키·시크릿은 절대 안 씀.
+#   [2026-12-04] 저장소가 public 이라 live_status.json / live_log_tail.txt 는 .gitignore 에 개별 등록(잔고·포지션 비공개)
 CLAUDE_VIEW = True
 CLAUDE_VIEW_SEC = 60
 CLAUDE_VIEW_DIR = os.path.join(SCRIPT_DIR, "claude_view")
@@ -99,6 +102,13 @@ MARGIN_TYPE = "ISOLATED"
 SKIP_BEAR_LONG = True        # 레짐 하락장이면 롱 건너뜀
 MAX_SIGNAL_AGE_MIN = 10.0    # 신호 뜬 지 이 시간(분) 넘으면 진입 안 함
 MAX_POSITIONS = 50           # 안전장치: 봇 포지션 동시 최대
+# [2026-12-04 보안 점검] 자동 진입 안전장치 (수동 order 명령에는 적용 안 함)
+#   MAX_ENTRY_CASH_PCT: 자동 진입 1건 증거금이 그 순간 사용 가능 현금의 이 %를 넘으면 이 %로 줄임
+#     (사용자 정의 규칙·현금% 계산이 잘못돼 잔고 대부분이 한 번에 들어가는 것 방지). 0 = 끔
+#   DAILY_LOSS_LIMIT_USDT: 오늘(KST 0시~) 실현손익+수수료+펀딩 합계가 -이 값 이하면 신규 자동 진입 정지. 0 = 끔
+#     (binance_executor.py 의 같은 기능. 기본은 끔 — 쓰려면 금액을 넣을 것)
+MAX_ENTRY_CASH_PCT = 50.0
+DAILY_LOSS_LIMIT_USDT = 0.0
 POLL_SEC = 20
 SIGNAL_REASON_KEYS = ("4h예상", "모델 숏")   # 판정 v2 신호만
 # [2026-11-21] 강한 숏(4h예상 ≤ -1.0%)은 진입 금액 ×2 — 1년 백테스트(3배·48h·$30) +$887 → +$1,324,
@@ -361,16 +371,42 @@ class BinanceFutures:
         return 1
 
     def market_order(self, symbol, side, qty_str, position_side=None, reduce_only=False):
+        """[2026-12-04 보안 점검] 주문마다 newClientOrderId 를 붙이고, 응답을 못 받으면(타임아웃 등)
+        그 ID 로 거래소에 체결 여부를 다시 물어본다 — 실제로는 체결됐는데 봇이 모르는 포지션이 생기지 않게."""
+        cid = f"pyr{int(time.time() * 1000)}{random.randint(0, 99999):05d}"
         p = {"symbol": symbol, "side": side, "type": "MARKET", "quantity": qty_str,
-             "newOrderRespType": "RESULT"}
+             "newOrderRespType": "RESULT", "newClientOrderId": cid}
         if self.hedge_mode:
             p["positionSide"] = position_side
         elif reduce_only:
             p["reduceOnly"] = "true"
-        return self._req("POST", "/fapi/v1/order", p, signed=True, retries=1)
+        try:
+            return self._req("POST", "/fapi/v1/order", p, signed=True, retries=1)
+        except BinanceError as e:
+            # 거래소가 명확히 거절(음수 코드)하면 주문은 없는 것 → 그대로 실패.
+            # -1(네트워크)·-1000/-1001/-1006/-1007(거래소 내부 오류·타임아웃 = 체결 여부 불명)은 조회로 확인
+            if isinstance(e.code, int) and e.code < -1 and e.code not in (-1000, -1001, -1006, -1007):
+                raise
+            first_err = e
+        # 응답 불명(네트워크 오류·5xx 등) → 주문 조회로 확인
+        for wait in (1, 2, 4, 8):
+            time.sleep(wait)
+            try:
+                o = self._req("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": cid}, signed=True)
+            except BinanceError as qe:
+                if qe.code == -2013:      # Order does not exist → 주문 안 들어감
+                    raise first_err
+                continue
+            if float(o.get("executedQty") or 0) > 0 or o.get("status") in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                if float(o.get("executedQty") or 0) <= 0:
+                    raise BinanceError(-2, f"주문 체결 안 됨({o.get('status')}): {first_err}")
+                log(f"ℹ️ {symbol} 주문 응답은 못 받았지만 거래소 조회로 체결 확인 (clientOrderId {cid})")
+                return o
+        raise BinanceError(-3, f"주문 결과 확인 불가 — 바이낸스에서 {symbol} 포지션을 직접 확인하세요 "
+                               f"(clientOrderId {cid}, 원래 오류 {first_err})")
 
-    def income_today(self):  # noqa
-        """오늘(KST 0시~) 실현손익+수수료+펀딩 합계."""
+    def income_today(self, strict=False):  # noqa
+        """오늘(KST 0시~) 실현손익+수수료+펀딩 합계. strict=True 면 조회 실패 시 예외(손실한도 판단용)."""
         total = 0.0
         start = kst_today_start_ms()
         for it in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE"):
@@ -380,6 +416,8 @@ class BinanceFutures:
                 total += sum(float(r.get("income", 0)) for r in rows if r.get("asset") == "USDT")
             except BinanceError as e:
                 log(f"⚠️ 손익 조회 실패({it}): {e}")
+                if strict:
+                    raise
         return total
 
 
@@ -395,6 +433,16 @@ def fmt_qty(d):
     return s or "0"
 
 
+
+
+def _locked(fn):
+    """[2026-12-04 보안 점검] 메인 루프·명령 스레드·GUI 스레드가 동시에 주문/정리하지 않게 Trader.lock 으로 감싼다
+    (예: 수동 주문과 자동 진입이 같은 코인으로 동시에 들어가 '이미 보유' 검사를 둘 다 통과하는 것 방지)."""
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        with self.lock:
+            return fn(self, *a, **kw)
+    return wrapper
 
 
 # ------------------------------------------------------------------
@@ -527,10 +575,26 @@ class Trader:
             for eid, t in list(self.state["trades"].items()):
                 if t.get("mode") != "live":
                     continue
-                if not [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]:
+                if (not [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]
+                        and self._still_missing(t["symbol"], t["direction"])):
                     log(f"ℹ️ {t['symbol']} {t['direction']} 포지션이 거래소에 없음 → 수동/강제 청산으로 기록")
                     self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
         self.save_state()
+
+    def _still_missing(self, symbol, direction, tries=2, wait=3):
+        """[2026-12-04 보안 점검] 포지션 조회에서 한 번 안 보였다고 바로 '사라짐' 처리하면, 거래소 응답이
+        일시적으로 비었을 때 봇이 포지션을 영영 놓친다. 몇 초 간격으로 다시 조회해 계속 없을 때만 True.
+        조회가 실패하면 False(판단 보류 — 다음 주기에 다시 봄)."""
+        for _ in range(tries):
+            time.sleep(wait)
+            try:
+                if [p for p in self.bn.positions().get(symbol, []) if p["side"] == direction]:
+                    log(f"ℹ️ {symbol} {direction} 재조회 결과 포지션 있음 — 일시적 조회 누락으로 보고 계속 관리")
+                    return False
+            except BinanceError as e:
+                log(f"⚠️ {symbol} 포지션 재조회 실패({e}) — 이번엔 정리 처리 안 함")
+                return False
+        return True
 
     # --- 신호 ---
     def read_signals(self):
@@ -577,6 +641,7 @@ class Trader:
                     out.append(dict(p, symbol=sym))
         return out
 
+    @_locked
     def close_manual(self, symbol, side):
         """수동 포지션 하나를 시장가로 정리(사용자 요청 때만 호출)."""
         if self.dry:
@@ -603,9 +668,22 @@ class Trader:
         log(f"🔚 수동 포지션 정리 {symbol} {side} 수량 {fmt_qty(qty)} @ {px:g} (미실현손익 약 {lst[0]['upnl']:+.2f} USDT)")
         return True
 
+    def daily_pnl(self):
+        """오늘(KST) 실현손익 합계, 60초 캐시. 조회가 하나라도 실패하면 None."""
+        val, ts = getattr(self, "_daily_pnl_cache", (None, 0))
+        if time.time() - ts > 60:
+            try:
+                val = self.bn.income_today(strict=True)
+            except Exception as e:
+                log(f"⚠️ 오늘 손익 조회 실패: {e}")
+                val = None
+            self._daily_pnl_cache = (val, time.time())
+        return val
+
     def open_trades(self):
         return {k: v for k, v in self.state["trades"].items() if v.get("status") == "open"}
 
+    @_locked
     def check_signals(self):
         rows = self.read_signals()
         now = datetime.now()
@@ -637,7 +715,8 @@ class Trader:
         try:
             age = (now - datetime.strptime(r["start"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
         except Exception:
-            age = 0
+            # [2026-12-04 보안 점검] 예전엔 age=0(방금 뜬 신호)로 보고 진입했음 → 시각을 모르면 진입 안 함
+            return skip(f"신호 시각(start) 해석 불가: {r.get('start')!r}")
         if age > MAX_SIGNAL_AGE_MIN:
             return skip(f"신호가 {age:.0f}분 지남")
         if "NOFUT" in (r.get("liq_risk") or ""):
@@ -661,6 +740,12 @@ class Trader:
             return skip("이미 이 코인 보유 중(봇)")
         if len(opens) >= MAX_POSITIONS:
             return skip(f"동시 포지션 {MAX_POSITIONS}개 한도")
+        if DAILY_LOSS_LIMIT_USDT > 0 and not self.dry:
+            dp = self.daily_pnl()
+            if dp is None:
+                return skip("오늘 손익 조회 실패 — 일 손실한도 확인 불가라 진입 안 함")
+            if dp <= -DAILY_LOSS_LIMIT_USDT:
+                return skip(f"오늘 손익 {dp:+.2f} ≤ -{DAILY_LOSS_LIMIT_USDT:g} USDT 한도 → 신규 진입 정지")
         mult = 1.0
         if self.strong_x2 and direction == "SHORT":
             e4 = parse_exp4(reason)
@@ -668,12 +753,14 @@ class Trader:
                 mult = STRONG_MULT
         self.open_position(eid, symbol, direction, reason, regime, mult)
 
+    @_locked
     def open_position(self, eid, symbol, direction, reason, regime, mult=1.0, lev=None, margin=None,
                       hold=None, record=True):
         """record=False 면 주문만 넣고 봇 목록에 안 넣음(= 수동 포지션, 자동 정리 안 함). 성공하면 True."""
         info = self.bn.symbols[symbol]
         mark = self.bn.mark_price(symbol)
         lev = int(lev or self.lev)
+        auto_entry = margin is None   # 수동 order 는 margin 을 직접 넘김 → 상한 적용 안 함
         if margin is None and self.margin_rule:
             cash, seed, eq = self.cash(), self.start_seed(), self.equity()
             e4 = parse_exp4(reason) if direction == "SHORT" else None
@@ -696,6 +783,11 @@ class Trader:
         hold = float(hold if hold is not None else self.hold_h)
         if mult != 1.0:
             log(f"💪 {symbol} 강한 숏(4h예상 ≤ {STRONG_SHORT_EXP4}%) → 진입 금액 ×{mult:g} = {margin:g} USDT")
+        if auto_entry and MAX_ENTRY_CASH_PCT > 0:
+            cap = round(self.cash() * MAX_ENTRY_CASH_PCT / 100.0, 2)
+            if margin > cap:
+                log(f"🛡  {symbol} 진입 금액 {margin:g} USDT > 현금의 {MAX_ENTRY_CASH_PCT:g}% ({cap:g}) → {cap:g} USDT 로 줄임")
+                margin = cap
         if not self.dry:
             avail, _ = self.bn.usdt_balance()
             if avail < margin * 1.05:
@@ -744,6 +836,7 @@ class Trader:
             f"@ {entry:g} (대략 청산가 {liq:g}, {hold:g}h 뒤 정리) — {reason}")
         return True
 
+    @_locked
     def manual_open(self, ticker, direction, margin, lev, managed=True, hold=None):
         """사용자 수동 주문. managed=True 면 봇 목록에 넣어 hold 시간 뒤 자동 정리, False 면 수동 포지션(직접 정리)."""
         direction = direction.upper()
@@ -765,6 +858,7 @@ class Trader:
                                   hold=hold, record=managed)
 
     # --- 보유 관리 ---
+    @_locked
     def manage(self):
         opens = self.open_trades()
         if not opens:
@@ -779,7 +873,8 @@ class Trader:
         now = datetime.now()
         for eid, t in opens.items():
             try:
-                if not self.dry and not [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]:
+                if (not self.dry and not [p for p in pos.get(t["symbol"], []) if p["side"] == t["direction"]]
+                        and self._still_missing(t["symbol"], t["direction"])):
                     log(f"ℹ️ {t['symbol']} {t['direction']} 포지션이 거래소에 없음 → 강제청산/수동청산으로 기록")
                     self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
                     continue
@@ -795,7 +890,10 @@ class Trader:
                 log(f"⚠️ {t.get('symbol')} 관리 중 오류: {e}")
         self.save_state()
 
+    @_locked
     def close_trade(self, eid, t, why, mark=None):
+        if eid not in self.state["trades"]:   # [2026-12-04] 다른 스레드(GUI·명령)가 이미 정리함 → 중복 정리·중복 기록 방지
+            return
         symbol, direction = t["symbol"], t["direction"]
         exit_price = mark
         if not self.dry:
@@ -805,7 +903,8 @@ class Trader:
                 log(f"❌ {symbol} 정리 전 포지션 조회 실패: {e}")
                 return
             if not lst:
-                self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
+                if self._still_missing(symbol, direction):
+                    self._finish(eid, t, None, "거래소에서 사라짐(수동 또는 강제청산)")
                 return
             info = self.bn.symbols.get(symbol)
             qty = floor_step(lst[0]["qty"], info["step"]) if info else Decimal(str(lst[0]["qty"]))

@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+from collections import Counter
 import difflib
 import json
 import math
@@ -20,7 +21,7 @@ from strategy_rules import SHORT_TUNING_PATH, short_tuning
 ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
-INTERVAL_HOURS = 3
+INTERVAL_HOURS = 6
 CODE_TARGETS = frozenset(("trading_server.py", "trading_client.py", "sizing_rule.py", "loss_cases.py"))
 CODE_LINE_LIMIT = 1000  # [2026-12-07 사용자 요청] 바뀐 줄 1000줄 이내
 CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, diff 검토는 Claude (되돌리려면 둘을 맞바꿈)
@@ -32,6 +33,8 @@ CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12
 # 한쪽만 응답하면 그쪽이 작성·검토를 별도 세션으로 나눠 단독 진행(기준·3배 상한·1000줄 제한 그대로),
 # 독립 교차 검토가 없었다는 사실을 로그·결과 파일에 기록. 양쪽이 다시 응답하면 다음 회차부터 자동 복귀.
 AGENT_PROBE_TIMEOUT = 300
+FINAL_REVIEW_TIMEOUT = 300
+FINAL_REVIEW_RETRY_TIMEOUT = 180
 AGENT_STATUS_FILE = "agent_status.json"
 # [2026-12-07 사용자 요청] cut만 보지 말고 자동진입 손실 케이스(5배 기준 -30%↓) 특징·대책도 토론
 LOSS_INSTRUCTION = (
@@ -80,6 +83,10 @@ STRATEGY_FILE = "strategies/binance_v3_short.json"
 RETURN_REVIEW_FOCUS = (
     "이번 검토의 우선순위는 수익률 개선입니다. 진입 기준·점수·필터 후보를 활성 전략과 같은 "
     "데이터와 비용 조건에서 비교하고, 순손익·거래당 수익률·거래 수·낙폭이 어떻게 달라지는지 확인하세요. "
+    "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
+    "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
+    "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
+    "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
 )
@@ -282,6 +289,76 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
         if kind == "number" and (type(value) not in (int, float) or not math.isfinite(value)):
             raise ValueError(f"{name} returned an invalid {key}")
     return answer
+
+
+def review_result_evidence(result):
+    """Keep the decision inputs and link to the full accumulated paper studies."""
+    paper = result.get("binance_funded_four_hour_paper")
+    if not isinstance(paper, dict):
+        return result
+    calibrated = paper.get("calibrated_liquid_universe", {})
+    universe = calibrated.get("calibrated_universe_paper", {})
+    joint = universe.get("joint_direction_shadow", {})
+    adaptive = joint.get("adaptive_thresholds", {})
+    summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
+                                          "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
+                                          "all_official_observations", "score_order") if key in paper}
+    summary["calibrated_liquid_universe"] = {
+        **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
+                                          "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper")
+           if key in calibrated},
+        "joint_direction_shadow": {
+            **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
+            "opportunity_filter": {key: joint["opportunity_filter"][key] for key in ("status", "overall")
+                                   if key in joint.get("opportunity_filter", {})},
+            "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
+        },
+        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime") if key in record}
+                           for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
+    }
+    summary["full_results_file"] = f"results/{result['date']}.json"
+    return {**result, "binance_funded_four_hour_paper": summary}
+
+
+def final_review_evidence(payload, *, short=False):
+    result = payload["result"]
+    proposal = payload["claude"]
+    reply = payload["gpt"]
+    loss = result.get("loss_cases") or {}
+    loss_summary = {key: loss[key] for key in ("leverage", "threshold_roi", "all", "halves", "pnl3_of_loss_cases") if key in loss}
+    if "model_5x" in loss:
+        model = loss["model_5x"]
+        loss_summary["model_5x"] = {key: model[key] for key in (
+            "n", "loss_n", "touch_n", "liq5_n", "uncertain_n", "account_matches", "unmatched_account_n",
+            "account_match_method", "time_basis", "account_match_coverage")
+            if key in model}
+    if "account_source_error" in loss:
+        loss_summary["account_source_error"] = loss["account_source_error"]
+    account = proposal.get("auto_entry_losses", {})
+    account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "matched_records",
+                                                    "realized_loss_count", "unrealized_loss_count") if key in account}
+    basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
+                                          "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
+    basis["loss_cases"] = loss_summary
+    original = {key: proposal[key] for key in ("proposal", "loss_analysis", "cut", "entry_rule", "rule_trial") if key in proposal}
+    original["auto_entry_losses"] = account_summary
+    critique = {key: reply[key] for key in ("assessment", "improvements", "loss_review", "cut", "entry_rule") if key in reply}
+    if short:
+        for opinion in (original, critique):
+            for key in ("proposal", "loss_analysis", "assessment", "improvements", "loss_review"):
+                if key in opinion:
+                    opinion[key] = opinion[key][:1200]
+    return {"result": basis, "claude": original, "gpt": critique, "previous_code_change": payload.get("previous_code_change")}
+
+
+def finalize_review(author, instruction, payload, fields):
+    try:
+        return ask(author, instruction, final_review_evidence(payload), fields, timeout=FINAL_REVIEW_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"Final review timed out for {payload['result']['run_id']}; retrying saved proposal and review with a smaller payload",
+              flush=True)
+        return ask(author, instruction + " 답변은 각 항목의 결정과 근거를 짧게 적으세요.",
+                   final_review_evidence(payload, short=True), fields, timeout=FINAL_REVIEW_RETRY_TIMEOUT)
 
 
 def git(directory, *arguments, input_text=None):
@@ -586,6 +663,7 @@ def review(root, result, strategy_path, pending_path):
     author = status["mode"].split(":", 1)[1] if solo else "claude"
     critic = author if solo else "codex"
     note = solo_note(author, critic)
+    reviewed_result = review_result_evidence(result)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
             or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()):
@@ -607,7 +685,7 @@ def review(root, result, strategy_path, pending_path):
                        + LOSS_INSTRUCTION + " " + CODE_MAP
                        + " auto_entry_losses에서 진입 회차와 무관한 계좌 실현·미실현 및 과거 손실 관측도 "
                          "검토하고 백테스트와 계좌 근거를 구분하세요.",
-                       {"result": result, "auto_entry_losses": loss_evidence},
+                       {"result": reviewed_result, "auto_entry_losses": loss_evidence},
                        {"analysis": "string", "proposal": "string", "loss_analysis": "string",
                         "cut": "number", "entry_rule": "string"})
         if proposal["cut"] not in candidates:
@@ -657,7 +735,7 @@ def review(root, result, strategy_path, pending_path):
                     "반대·보류할 때는 이유만 쓰지 말고 반드시 같은 목적을 달성할 구체적 대안이나 해결책"
                     "(바꿀 함수·조건·기본값·검증 방법)을 함께 제시하세요. "
                     "previous_code_change가 rejected면 그 거부 사유가 이번 안에서 해결됐는지도 확인하세요. " + CODE_MAP,
-                    {"result": result, "claude": proposal, "previous_code_change": previous_code_change},
+                    {"result": reviewed_result, "claude": proposal, "previous_code_change": previous_code_change},
                     {"assessment": "string", "improvements": "string", "loss_review": "string",
                      "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
@@ -668,7 +746,7 @@ def review(root, result, strategy_path, pending_path):
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)
-    final = ask(author,
+    final = finalize_review(author,
                 note + RETURN_REVIEW_FOCUS + "GPT 검토를 반영해 다음 숏 시뮬레이션의 exp4 상한을 결정하세요. "
                 "실험된 cut 후보 중 하나를 고르세요. 양측이 같은 cut과 진입식에 동의하고 "
                 "별도 시험 결과가 변경을 뒷받침할 때만 제안 entry_rule을 그대로 제출하세요. "
@@ -685,7 +763,7 @@ def review(root, result, strategy_path, pending_path):
                 "한 회차에 파일 하나, 바뀌는 줄 " + str(CODE_LINE_LIMIT) + "줄 이내만 가능합니다. "
                 "실거래 주문(live_trader·binance_executor), 이 검토 시스템, 데이터 파일은 대상이 아닙니다. "
                 "양측이 모두 동의한 코드 수정이 없거나 근거가 약하면 code_change와 code_target 모두 정확히 '없음'이라고 쓰세요.",
-                {"result": result, "claude": proposal, "gpt": reply, "previous_code_change": previous_code_change},
+                {"result": reviewed_result, "claude": proposal, "gpt": reply, "previous_code_change": previous_code_change},
                 {"cut": "number", "rationale": "string", "loss_plan": "string", "code_change": "string",
                  "code_target": "string",
                  "entry_rule": "string"})
@@ -736,6 +814,1369 @@ def review(root, result, strategy_path, pending_path):
         archive_discussion(discussion, "code_change", outcome)
 
 
+def funded_four_hour_snapshot(root, slot):
+    path = root / "results" / "score_entry_binance_candle_funding_paper_costs.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        observed = datetime.fromisoformat(report["observed_at_kst"])
+        observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return {"source": source, "status": "unavailable", "detail": type(error).__name__}
+
+    def outcome(group):
+        funded = group.get("with_funding", {})
+        return {"settled_trades": funded.get("n"), "win_pct": funded.get("win_pct"),
+                "total_net_pct": funded.get("sum_net_pct"), "due_without_price": group.get("due_without_price_settlement"),
+                "awaiting_funding": group.get("awaiting_funding_verification"),
+                "passed": group.get("passes_55_and_positive_net_with_funding", False)}
+
+    journals = report.get("journals", {})
+    official = journals.get("official", {})
+    observer = journals.get("paired_observation", {})
+    policies = official.get("admitted_by_policy_and_regime", {})
+    score = official.get("score_order_after_funding", {})
+    observer_scores = observer.get("score_order_after_funding", {})
+    calibrated = calibrated_four_hour_snapshot(root, slot, outcome)
+    return {"source": source, "status": report.get("status"), "observed_at_kst": observed.isoformat(),
+            "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
+            "hold_hours": 4, "win_floor": report.get("win_floor"), "fee_per_side": report.get("fee_per_side"),
+            "slippage_per_side": report.get("slippage_per_side"), "journal_status": official.get("status"),
+            "all_official_observations": outcome(official.get("groups", {}).get("all", {})),
+            "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
+            "calibrated_liquid_universe": calibrated,
+            "paired_observation": {"journal_status": observer.get("status"),
+                                   "all": outcome(observer.get("groups", {}).get("all", {})),
+                                   "above_floor": outcome(observer.get("groups", {}).get("above_55", {})),
+                                   "score_order": {key: observer_scores.get(key) for key in
+                                                   ("win_loss_pairs", "winning_score_higher_pct")}},
+            "admitted_by_policy_and_regime": {
+                policy: {regime: outcome(group) for regime, group in regimes.items()}
+                for policy, regimes in policies.items()}}
+
+
+def btc_direction_replay_snapshot(root, btc):
+    path = root / "results" / "score_entry_binance_candle_funded_btc_direction_holdout.json"
+    try:
+        report = read_json(path)
+        if (report["score_revision"] != btc["revision"] or report["realized_win_floor"] != btc["score_floor"]
+                or any(report[key] != btc[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side"))):
+            return {"status": "different_model_or_costs"}
+        scopes = {}
+        for name, item in report["results"].items():
+            exact = item["all"]
+            scopes[name] = {"exact_funded_clocks": exact["exact_funded_clocks"],
+                            "direction_changes": exact["btc_direction_changes"],
+                            "direction_changes_at_55": exact["direction_changes_at_55"],
+                            "walk_forward": {policy: {**trial["all"]["verified"],
+                                                      "passes_55_profit_and_omissions": trial["passes_55_profit_and_omissions"]}
+                                             for policy, trial in item["walk_forward"].items()}}
+        return {"status": "evaluated", "source": path.relative_to(root).as_posix(), "results": scopes}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
+def liquid_direction_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_top_sides.json"
+    try:
+        report = read_json(path)
+        if any(report[key] != paper[key] for key in (
+                "revision", "score_floor", "hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side")):
+            return {"status": "different_model_or_costs"}
+        if report["status"] != "settled":
+            return {"status": report["status"]}
+        stats = ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")
+        by_regime = {}
+        for state, group in report["results"]["all"]["by_regime"].items():
+            by_regime[state] = {"funded_pairs": group["funded_pairs"], "both_at_55": group["pairs_both_at_55"],
+                                "arms": {side: {**{key: item["at_55"]["verified"][key] for key in stats},
+                                                "passed": item["passes_55_profit_and_omissions"]}
+                                         for side, item in group["results"].items()}}
+        choice = report["chronological_regime_side_choice"]
+        return {"status": "settled", "source": path.relative_to(root).as_posix(), "by_regime": by_regime,
+                "chronological_picks": choice["portfolio"]["verified"]["n"],
+                "chronological_passed": choice["passes_55_profit_and_omissions"]}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
+def break_even_error_snapshot(root, btc):
+    path = root / "results" / "score_entry_binance_candle_funded_breakeven_recalibration.json"
+    try:
+        report = read_json(path)
+        if (report["original_model_revision"] != btc.get("revision")
+                or any(report[key] != btc[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side"))):
+            return {"status": "different_model_or_costs"}
+        scopes = {}
+        for name, models in report["results"].items():
+            original = models["registered"]["down/SHORT"]
+            corrected = models["original_score_gain_and_loss"]["down/SHORT"]
+            selected = corrected["selected"]["verified"]
+            scopes[name] = {"original_prediction_error": original["prediction_error"],
+                            "recalibrated_positions": selected["n"], "recalibrated_win_pct": selected["win_pct"],
+                            "recalibrated_mean_net_pct": selected["mean_net_pct"],
+                            "recalibrated_passed": corrected["passes_55_profit_and_omissions"]}
+        return {"status": "evaluated", "source": path.relative_to(root).as_posix(), "down_short": scopes}
+    except FileNotFoundError:
+        return {"status": "not_run"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"status": "unavailable", "detail": type(error).__name__}
+
+
+def order_book_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_order_book.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"],
+                "passes_both_samples": report["passes_both_samples"],
+                "passes_both_samples_by_regime_side": report["passes_both_samples_by_regime_side"],
+                "coverage": {scope: {band: {"covered": item["covered"], "eligible": item["eligible"]}
+                                     for band, item in data["coverage"].items()} for scope, data in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def order_book_persistence_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_depth_persistence.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+
+        def summarize(item):
+            funded = item["selected"]["verified"]
+            return {"settled_trades": funded["n"], "win_pct": funded["win_pct"], "total_net_pct": funded["sum_net_pct"],
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                    "direction_changes": item["direction_changes"], "passed": item["passes_score_win_and_profit"]}
+
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "passes_both_samples": report["passes_both_samples"],
+                "earlier_rules_by_regime": {state: item["earlier_model_and_cut"] for state, item in report["prior_rules"].items()},
+                "by_scope": {scope: {"fixed": {name: summarize(item) for name, item in data["fixed"].items()},
+                                     "earlier_selected": summarize(data["earlier_selected"])} for scope, data in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def extreme_liquid_calendar_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_liquid_calendar.json"
+    try:
+        report = read_json(path)
+        settings = ("score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in settings):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "availability": report["availability"],
+                    "sealed_positions": len(report["sealed_orders"]), "unscored_clocks": len(report["unscored_reserved_clocks_kst"])}
+        if report["status"] == "settled":
+            snapshot["exact_funding"] = report["funding_coverage"]["exact_funding"]
+            snapshot["by_regime"] = {state: {
+                "at_55": {key: item["above_55"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                "below_55_positions": item["below_55"]["verified"]["n"],
+                "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                "passes_55_and_profit": item["selection_with_full_funding_robust"]}
+                for state, item in report["results"].items()}
+        transfer = report.get("earlier_cut_transfer", {}).get("by_regime", {})
+        if transfer:
+            snapshot["cut_transfer"] = {state: {
+                "available_held_2026": item["available_held_2026"],
+                "earlier_cut": item["choices"]["with_new_2025_clocks"]["prior"]["rule"],
+                "passes_55_and_profit_2026": item["choices"]["with_new_2025_clocks"]["passes_55_and_profit_2026"]}
+                for state, item in transfer.items()}
+        depth = report.get("depth_transfer")
+        if depth:
+            snapshot["depth_transfer"] = {key: depth[key] for key in ("sealed_added_positions", "covered_added_positions", "available_held_2026")}
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def top_trader_concentration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_top_trader_concentration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        comparisons = {}
+        for lag, holdout in report["results"].items():
+            comparisons[lag] = {}
+            for scope, record in holdout["results"].items():
+                item = record["accounts_vs_positions_only"]
+                accounts, baseline = (item[key]["verified"] for key in ("selected", "same_count_original"))
+                changes = item["direction_switches_on_same_clocks"]["changed_and_admitted"]
+                comparisons[lag][scope] = {"settled_trades": accounts["n"], "win_pct": accounts["win_pct"],
+                                           "net_pct": accounts["sum_net_pct"], "positions_only_win_pct": baseline["win_pct"],
+                                           "positions_only_net_pct": baseline["sum_net_pct"],
+                                           "changed_directions_at_55": changes["accounts"]["verified"]["n"],
+                                           "direction_change_net_delta_pct": changes["net_delta_pct"],
+                                           "passed": item["passes_score_win_and_profit"]}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "passes_all_scopes_and_lags": report["passes_all_scopes_and_lags"],
+                "passes_both_scopes_and_lags_by_regime": report["passes_both_scopes_and_lags_by_regime"],
+                "accounts_improve_on_positions_only": report["accounts_improve_on_positions_only"],
+                "account_improvement_by_regime": report["account_improvement_by_regime"],
+                "matched_account_comparison": comparisons}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def account_tail_gate_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_account_tail_gate.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        results = {}
+        for lag, reading in report["results"].items():
+            holdouts = {}
+            for scope, sample in reading["holdouts"].items():
+                fixed = sample["fixed_models"]["positions_and_accounts"]["fixed_positive_expectation"]
+                data = fixed["selected"]["verified"]
+                holdouts[scope] = {"original_55_positions": sample["at_original_55"]["verified"]["n"],
+                                   "earlier_rule_positions": sample["earlier_only_rule"]["selected"]["verified"]["n"],
+                                   "fixed_positive_expectation": {**{key: data[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                                                                  "severe_losses_avoided": fixed["severe_losses_avoided"]}}
+            results[lag] = {"earlier_rule_contexts": [key for key, item in reading["prior_rules"].items() if item["rule"]],
+                            "holdouts": holdouts}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "passes_all_cohorts_and_lags": report["passes_all_cohorts_and_lags"],
+                "passing_prior_quantile_caps": report["passing_prior_quantile_caps"],
+                "large_loss_pct": report["tail_threshold_pct"], "by_archive_delay": results}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def label_transition_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_label_transition.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        fields = ("positions", "changed_due_to_delay", "changed_due_to_funding_at_delayed_prices", "hourly_vs_exact_total_changes")
+        outcomes = {}
+        for scope, models in report["results"].items():
+            outcomes[scope] = {}
+            for method, item in models["fixed"].items():
+                selected = item["selected"]["verified"]
+                outcomes[scope][method] = {key: selected[key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+        return {"status": "verified_historical_replay", "source": path.relative_to(root).as_posix(),
+                "observed_at_kst": report["observed_at_kst"], "paired_labels": report["coverage"]["matched"],
+                "label_changes_by_period": {period: {key: item[key] for key in fields}
+                                            for period, item in report["label_changes"].items()},
+                "original_55_label_changes_by_period": {period: {key: item["at_original_55"][key]
+                                                                for key in (*fields, "original_direction_wins")}
+                                                         for period, item in report["label_changes"].items()},
+                "fixed_score_floor_by_scope": outcomes, "passes_both_samples": report["passes_both_samples"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_label_training_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_label_training_expansion.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"source": path.relative_to(root).as_posix(), "status": report["status"],
+                    "reserved_clocks": len(report["reserved_clocks"]), "sealed_contracts": len(report["sealed_orders"])}
+        if "label_coverage" in report:
+            snapshot["verified_training_labels"] = report["label_coverage"]["matched"]
+        if "heldout_results" in report:
+            snapshot.update({"passes_both_samples": report["passes_both_samples"],
+                             "earlier_rules_by_regime": {state: item["earlier_model_and_cut"] for state, item in report["prior_rules"].items()},
+                             "training": report["training"],
+                             "fixed_score_floor_by_scope": {scope: {
+                                 name: {key: item["selected"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                 for name, item in result["fixed"].items()}
+                                 for scope, result in report["heldout_results"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_entry_exits_snapshot(root, paper, *, monthly=False):
+    name = "score_entry_binance_candle_funded_expanded_entry_exits"
+    if monthly:
+        name += "_monthly_prior"
+    path = root / "results" / f"{name}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "sealed_entries": len(report["entries"])}
+        if report["status"] == "settled":
+            by_scope = {}
+            for scope, data in report["holdouts"].items():
+                policy = data["earlier_policy"]
+                by_scope[scope] = {name: {key: policy[name]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                   for name in ("fixed_4h", "pessimistic_funding")}
+                by_scope[scope]["earlier_exits"] = policy["earlier_exits"]
+                grid = report.get("retrospective_take_profit_sensitivity", {}).get(scope, {})
+                by_scope[scope]["take_profit_grid"] = {name: {key: item["pessimistic_funding"]["verified"][key]
+                                                               for key in ("n", "wins", "win_pct", "mean_net_pct")}
+                                                       for name, item in grid.items()}
+            snapshot.update({"verified_entries": report["verified_positions"],
+                             "earlier_pooled_recipe": report["pooled_earlier_policy"]["rule"],
+                             "fixed_rules_repeating_both_holdouts": report["fixed_rules_repeating_both_holdouts"],
+                             "earlier_recipe_passes_both_holdouts": report["earlier_recipe_passes_both_holdouts"],
+                             "by_scope": by_scope})
+            if "take_only_chronological_check" in report:
+                snapshot["earlier_take_only_recipe"] = report["take_only_chronological_check"]["pooled_earlier_policy"]["rule"]
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def funded_score_outcome(item):
+    paid = item["selected"]["verified"]
+    return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+            "win_score_order_pct": item["score_order"]["score_order_pct"],
+            "delta_net_pct_vs_same_count": item["delta_net_pct"],
+            "worst_month_omission_delta_pct": min((row["net_delta_pct"] for row in item["omit_each_month"].values()), default=None),
+            "passes_score_win_and_profit": item["passes_score_win_and_profit"]}
+
+
+def funded_entry_score_snapshot(root, paper, study):
+    path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded is not None and report.get("expanded_revision", expanded) != expanded)):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(),
+                    "fit": report["fit"], "earlier_rules_by_regime": {state: rule["earlier_model_and_cut"]
+                                                                     for state, rule in report["prior_rules"].items()},
+                    "by_scope": {
+                        scope: {name: funded_score_outcome(item) for name, item in result["fixed"].items()}
+                        for scope, result in report["heldout_results"].items()}}
+        for key in ("passes_both_samples", "passes_all_samples", "passes_all_samples_by_regime", "proposal_coverage", "test_clocks_by_regime"):
+            if key in report:
+                snapshot[key] = report[key]
+        if "support" in report:
+            snapshot["training_support"] = report["support"]["before_2026"]
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def funded_loss_veto_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_paid_loss_veto.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def summarize(samples):
+            return {score: {"at_55": {key: item["at_55"][key] for key in ("n", "win_pct", "mean_net_pct")},
+                            "vetoes": {name: {**funded_score_outcome(result), "severe_losses_avoided": result["severe_losses_avoided"],
+                                              "large_losses_20_pct": result["large_losses_20_pct"]}
+                                       for name, result in item["vetoes"].items()}}
+                    for score, item in samples.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit_before_2026": report["fit"]["before_2026"],
+                "loss_thresholds_pct": report["loss_thresholds_pct"], "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                "by_scope": {scope: {"offered": group["offered"], "all": summarize(group["all"]),
+                                     "by_regime": {state: summarize(samples) for state, samples in group["by_regime"].items()}}
+                             for scope, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_score_blend_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_score_blend.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded_revision = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded_revision is not None and expanded_revision != report["expanded_revision"])):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "weights": report["weights"],
+                "passes_all_samples": report["passes_all_samples"], "by_scope": {
+                    scope: {method: funded_score_outcome(item) for method, item in result["fixed_floor"].items()}
+                    for scope, result in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_pair_selection_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_pair_selection.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"]}
+        if report["status"] == "settled":
+            def summary(item):
+                choice, original = (item[field]["verified"] for field in ("selected", "same_count_original"))
+                return {**{key: choice[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                        "original_mean_net_pct_on_same_clocks": original["mean_net_pct"], "delta_net_pct": item["delta_net_pct"],
+                        "changed_contract": item["changed_contract"], "changed_direction": item["changed_direction"],
+                        "win_score_order_pct": item["score_order"]["score_order_pct"], "passed": item["passed"]}
+
+            snapshot.update({"passes_both_samples": report["passes_both_samples"], "reused_receipts": report["reused_receipts"],
+                             "new_verified_receipts": report["funding_coverage"]["exact_funding"],
+                             "by_scope": {scope: {name: summary(item) for name, item in result["fixed_floor"].items()}
+                                          for scope, result in report["heldouts"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_universe_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_expanded_universe.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def summarize(item):
+            selected = item["selected"]["verified"]
+            return {**{key: selected[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    **{key: item[key] for key in ("above_floor_when_fixed_contract_below", "unverified_positions", "changed_contract", "passed")},
+                    "win_score_order_pct": item["score_order"]["score_order_pct"],
+                    "net_delta_pct_on_fixed_contract_clocks": item["versus_fixed_contract_same_clocks"]["delta_net_pct"]}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "scanned_contract_clocks": report["scanned_contract_clocks"],
+                    "sealed_clocks": {name: len(rows) for name, rows in report["sealed_choices"].items()}}
+        if "heldouts" in report:
+            snapshot.update({"new_verified_receipts": report["funding_coverage"]["exact_funding"], "reused_receipts": report["reused_receipts"],
+                             "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                             "by_scope": {scope: {name: summarize(item) for name, item in result["fixed_floor"].items()}
+                                          for scope, result in report["heldouts"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def universe_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_calibration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "sealed_clocks": {name: len(rows) for name, rows in report["sealed_books"].items()}}
+        snapshot["calibration_clocks_by_regime"] = dict(Counter(row["market_regime"] for row in report["sealed_books"]["prior_2025"]))
+        if "heldout_results" in report:
+            def scores(items):
+                return {name: {**funded_score_outcome(item), "brier": item["brier"]} for name, item in items.items()}
+
+            snapshot.update({"fit": report["fit"], "new_verified_receipts": report["funding_coverage"]["exact_funding"],
+                             "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                             "by_scope": {scope: {"all": scores(rows["fixed"]),
+                                                  "by_regime": {state: scores(items) for state, items in rows["by_regime"].items()}}
+                                          for scope, rows in report["heldout_results"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def universe_expected_net_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_expected_net.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def outcomes(scores):
+            return {score: {method: {**funded_score_outcome(item), "mean_expected_net_pct": item["mean_expected_net_pct"]}
+                            for method, item in rules.items()} for score, rules in scores.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit": report["fit"], "test_clocks": report["test_clocks"],
+                "diagnostics": report.get("diagnostics", {}),
+                "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                "by_scope": {name: {"all": outcomes(item["by_score"]),
+                                    "by_regime": {regime: outcomes(scores) for regime, scores in item["by_regime"].items()}}
+                             for name, item in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def universe_disjoint_validation_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_disjoint_validation.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        calibrated = paper.get("calibrated_universe_paper", {}).get("revision")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (calibrated is not None and calibrated != report["paper_calibration_revision"])):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "calendars_by_regime": report["calendar_availability"]["reserved"], "verified_clocks": report.get("verified_clocks", {})}
+        if report["status"] != "settled":
+            return snapshot
+
+        def score(arm):
+            return {**{key: arm["settled"][key] for key in ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct")},
+                    "brier": arm["brier"], "winning_score_higher_pct": arm["score_order"]["score_order_pct"],
+                    "passes_score_win_and_profit": arm["passes_score_win_and_profit"]}
+
+        def compact(metrics):
+            arms = {name: {**score(arm), "by_side": {side: score(item) for side, item in arm["by_side"].items()}}
+                    for name, arm in metrics["arms"].items()}
+            return {"clocks": metrics["clocks"], "arms": arms,
+                    "full_net_delta_on_same_clocks_pct": {name: item["delta_net_pct"] for name, item in metrics["full_vs_same_clock"].items()}}
+
+        return {**snapshot, "passes_both_halves_by_regime": report["passes_both_halves_by_regime"],
+                "by_scope": {scope: {"all": compact(group["all"]), "by_regime": {state: compact(item) for state, item in group["by_regime"].items()}}
+                             for scope, group in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def directional_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_directional_calibration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                    "verified_clocks": report.get("verified_clocks", {}),
+                    "sealed_clocks": {name: len(rows) for name, rows in report["sealed_choices"].items()}}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "brier": row["brier"], "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "passes_score_win_and_profit": row["passes_score_win_and_profit"]} for name, row in arms.items()}
+
+        return {**snapshot, "fit": report["fit"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {side: {"all": compact(group["all"]),
+                                             "by_regime": {state: compact(rows) for state, rows in group["by_regime"].items()}}
+                                       for side, group in sides.items()} for name, sides in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def directional_rescore_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_directional_rescore.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "brier": row["brier"], "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "net_delta_at_same_count_pct": row["net_delta_at_same_count_pct"], "passed": row["passed"]}
+                    for name, row in arms.items()}
+
+        monthly = report.get("monthly_replay")
+        replay = {"status": "unavailable"}
+        if monthly is not None:
+            replay = {"status": "settled", "lookback_months": monthly["lookback_months"],
+                      "from_settled_prior_months": monthly["from_settled_prior_months"],
+                      "passes_both_calendars_by_side_and_regime": monthly["passes_both_calendars_by_side_and_regime"],
+                      "by_calendar": {name: {"portfolio": sample["portfolio"],
+                                             "regimes": {side: compact(result["regimes"]) for side, result in sample["sides"].items()}}
+                                      for name, sample in monthly["heldout_results"].items()}}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"],
+                "earlier_walk": report["earlier_walk"], "rules_from_2025": report["rules_from_2025"],
+                "combined_earlier_rules": report["combined_earlier_rules"],
+                "passes_both_calendars_by_side_and_regime": report["passes_both_calendars_by_side_and_regime"],
+                "monthly_replay": replay,
+                "by_calendar": {name: {side: {"all": compact(group["all"]),
+                                             "by_regime": {state: compact(rows) for state, rows in group["regimes"].items()}}
+                                       for side, group in sides.items()} for name, sides in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def direction_pair_choice_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_pair_choice.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           **{key: row[key] for key in ("net_delta_at_same_count_pct", "net_delta_at_same_clocks_pct", "losses_avoided",
+                                                        "passes_55_net_and_score", "passes_with_same_count_improvement")},
+                           "winning_score_higher_pct": row["score_order"]["score_order_pct"]} for name, row in arms.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit": report["fit"],
+                "rules_from_2025": report["rules_from_2025"], "earlier_regime_evidence": report["earlier_regime_evidence"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {"clocks_by_regime": {state: rows["raw_55"]["clocks"] for state, rows in group["by_regime"].items()},
+                                       "all": compact(group["all"]), "by_regime": {state: compact(rows) for state, rows in group["by_regime"].items()}}
+                                for name, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def extreme_direction_pair_training_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_direction_pair_training.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "calendar": report["calendar"],
+                    "verified_by_side": report.get("verified_by_side", {}), "reused_receipts": report.get("reused_receipts", 0)}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(arms):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "net_delta_at_same_count_pct": row["net_delta_at_same_count_pct"],
+                           "winning_score_higher_pct": row["score_order"]["score_order_pct"],
+                           "passes_with_same_count_improvement": row["passes_with_same_count_improvement"]} for name, row in arms.items()}
+
+        return {**snapshot, "fit": report["fit"], "rules_from_2025": report["rules_from_2025"], "prior_out_of_time": report["prior_out_of_time"],
+                "passes_both_recorded_2026_cohorts": report["passes_both_recorded_2026_cohorts"],
+                "passes_both_halves_of_2026": report.get("passes_both_halves_of_2026", []),
+                "before_extension": {state: compact(rows) for state, rows in report["before_extension"].items()},
+                "by_cohort": {name: {state: {"clocks": rows["raw_55"]["clocks"], "methods": compact(rows)}
+                                     for state, rows in group["by_regime"].items() if state in ("surge", "crash")}
+                              for name, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def direction_pair_stops_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_pair_stops.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "sealed_positions": len(report["entries"]),
+                    "verified_positions": report.get("verified_positions", 0)}
+        if report["status"] != "settled":
+            return snapshot
+
+        def compact(row):
+            paid = row["pessimistic_funding"]["verified"]
+            return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct", "mean_win_pct", "mean_loss_pct",
+                                                  "breakeven_win_pct_at_observed_payoffs")},
+                    **{key: row[key] for key in ("increment_vs_fixed_net_pct", "severe_losses_avoided", "passes_all_criteria",
+                                                 "fixed_losses_that_became_wins", "fixed_wins_that_became_losses")}}
+
+        def summarize(group):
+            return {"fixed_4h": {key: group["fixed_4h"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    "paths": group["paths"], "prior_chosen_exit": compact(group["prior_chosen_exit"]),
+                    "exit_rules": {name: compact(row) for name, row in group["exit_rules"].items()}}
+
+        locks = report.get("exploratory_profit_locks", {})
+        return {**snapshot, "fit": report["fit"], "prior_pooled_rule": report["prior_pooled_rule"],
+                "prior_rules_by_regime_side": report["prior_rules_by_regime_side"],
+                "exit_rules_passing_both_calendars": report["exit_rules_passing_both_calendars"],
+                "exploratory_profit_locks": {"prior_pooled_rule": locks.get("prior_pooled_rule"),
+                                              "by_calendar": {name: {state: {rule: compact(row) for rule, row in rules.items()}
+                                                                     for state, rules in groups.items()}
+                                                              for name, groups in locks.get("heldout_results", {}).items()}},
+                "by_calendar": {name: {"all": summarize(group["all"]), "by_regime": {state: summarize(row) for state, row in group["by_regime"].items()}}
+                                for name, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def direction_tail_budget_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_tail_budget.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(row):
+            return {**{key: row["paid"][key] for key in ("n", "win_pct", "mean_net_pct", "losses_at_least_8_pct")},
+                    "matched_raw_severe_losses": row["matched_raw"]["losses_at_least_8_pct"],
+                    **{key: row[key] for key in ("severe_losses_avoided", "net_delta_at_same_count_pct", "tail_brier", "passes_profit_win_tail_and_score")},
+                    "tail_score_order_pct": row["tail_order"]["score_order_pct"], "win_score_order_pct": row["win_score_order"]["score_order_pct"]}
+
+        def context(row):
+            return {"all_55_entries": {key: row["all_55_entries"][key] for key in ("n", "win_pct", "mean_net_pct", "losses_at_least_8_pct")},
+                    "matched_risk_rank": {name: compact(candidate) for name, candidate in row["matched_risk_rank"].items()},
+                    "prior_cut_comparisons": {name: compact(candidate) for name, candidate in row["prior_cut_comparisons"].items()},
+                    "earlier_rule": compact(row["earlier_rule"]) if "earlier_rule" in row else None}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "exact_training_clocks": report["exact_training_clocks"],
+                "prior_out_of_time_entries": report["prior_out_of_time_entries"], "calibration_by_regime_side": report["calibration_by_regime_side"],
+                "rules_from_2025": report["rules_from_2025"], "passes_both_calendars_by_regime_side": report["passes_both_calendars_by_regime_side"],
+                "exploratory_matched_rank": {name: {key: compact(row) for key, row in result["all"].items()}
+                                             for name, result in report.get("rank_diagnostics", {}).get("results", {}).items()},
+                "by_calendar": {name: {"contexts": {key: context(row) for key, row in result["contexts"].items()},
+                                       "prior_rules_pooled": result["prior_rules_pooled"]} for name, result in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def direction_market_context_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_market_context.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(rules):
+            return {name: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "control_mean_net_pct": row["same_count_without_context"]["mean_net_pct"],
+                           **{key: row[key] for key in ("net_delta_at_same_count_pct", "net_delta_vs_no_context", "improves_both_controls")},
+                           "winning_score_higher_pct": row["score_order"]["score_order_pct"]} for name, row in rules.items()}
+
+        agreement = report.get("exploratory_agreement", {}).get("tests", {})
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["training"],
+                "contract_clocks": report["contract_clocks"], "rules_from_2025": report["rules_from_2025"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "exploratory_agreement": {name: {state: {rule: {**{key: row["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                                                                "passes_with_same_count_improvement": row["passes_with_same_count_improvement"]}
+                                                           for rule, row in methods.items()} for state, methods in groups.items()}
+                                          for name, groups in agreement.items()},
+                "by_calendar": {name: {state: compact(rules) for state, rules in groups.items()}
+                                for name, groups in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def four_action_choice_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_four_action_choice.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def outcome(item):
+            return {key: item[key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+
+        def market(group):
+            allowed = ("tree_win", "tree_win_native_only", "tree_positive_net", "tree_net_rank", "earlier_frozen_rule")
+            return {"clocks": group["clocks"], "raw_55": outcome(group["raw_at_55"]),
+                    "reversed_55": outcome(group["raw_at_55_reversed_same_contract"]),
+                    "previous_joint_tree": outcome(group["previous_joint_tree_at_55"]),
+                    "comparisons": {name: {**outcome(item["paid"]), "opposite_leader_positions": item["opposite_leader_positions"],
+                                           "net_delta_same_count_pct": item["net_delta_at_same_count_pct"],
+                                           "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                                           "passed": item["passes_with_same_count_improvement"]}
+                                    for name, item in group["comparisons"].items() if name in allowed}}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "rules_from_2025": {regime: {key: rule[key] for key in ("method", "cut")} for regime, rule in report["rules_from_2025"].items()},
+                "by_calendar": {name: {state: market(item) for state, item in calendar.items()}
+                                for name, calendar in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def prefill_flow_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_prefill_flow.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("net_delta_same_count_pct", "losses_avoided", "passes_55_profit_and_score")},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+
+        def group(data):
+            return {"verified_signals": data["verified_signals"],
+                    "at_55": {name: compact(row) for name, row in data["at_55"].items()},
+                    "flow_vs_price_at_equal_count": {cut: compact(row) for cut, row in data["flow_vs_price_at_equal_count"].items()}}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "prefill_coverage_by_calendar": report["prefill_coverage_by_calendar"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {name: {state: group(item) for state, item in markets.items()}
+                                for name, markets in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def joint_opportunity_snapshot(root, paper, *, name="joint_opportunity"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{name}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (joint is not None and report.get("joint_revision", joint) != joint)):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("both_candidates_lost", "other_direction_won", "net_delta_at_same_count_pct",
+                                                  "opportunity_brier", "passes_with_same_count_improvement")},
+                    **{key: item[key] for key in ("same_count_joint_both_lost", "net_delta_vs_joint_same_count_pct", "losses_avoided_vs_joint",
+                                                  "passes_55_and_both_controls", "winning_score_higher_at_opportunity_pct",
+                                                  "original_winning_score_higher_at_opportunity_pct",
+                                                  "passes_55_with_improved_order_at_opportunity") if key in item},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+
+        original = report.get("previous_joint_tree_at_55", {})
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "original": {key: compact(entry["all"]) for key, entry in original.items()},
+                "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
+                                              if method != "frozen_2025_rule" else compact(tests)
+                                              for method, tests in items.items()} for state, items in book.items()}
+                                for name, book in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def joint_exclusive_direction_snapshot(root, paper, *, name="joint_exclusive_direction"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{name}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"])
+                or (joint is not None and joint != report["joint_revision"])):
+            return {"status": "source_mismatch"}
+
+        def compact(item):
+            clock = item["on_original_same_clocks"]
+            return {**{key: item["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                    **{key: item[key] for key in ("exclusive_cases", "exclusive_direction_accuracy_pct", "passes_with_same_count_improvement")},
+                    **{key: item[key] for key in ("disagreements", "baseline_eligible_disagreements", "changed_below_55",
+                                                  "passes_55_net_score_and_same_clock_gain") if key in item},
+                    "winning_score_higher_pct": item["score_order"]["score_order_pct"],
+                    "same_clock": {key: clock[key] for key in ("net_delta_pct", "loss_to_win", "win_to_loss", "changed_direction")}}
+
+        training = {year: report[f"fit_{year}"] for year in ("2024", "2025")} if name == "joint_2024_transfer" else report["fit"]
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": training,
+                "joint_revision": report["joint_revision"], "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                **{key: report[key] for key in ("phase_coverage", "funding_coverage") if key in report},
+                "by_calendar": {name: {state: {method: {cut: compact(record) for cut, record in tests.items()}
+                                              for method, tests in items.items()} for state, items in book.items()}
+                                for name, book in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def joint_viability_paper_snapshot(paper):
+    joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
+    observer = joint.get("viability_observer", {"status": "not_registered"})
+    if observer["status"] != "observing":
+        return observer
+
+    def compact(group):
+        return {**{key: group[key] for key in ("decisions", "funded_pairs", "original_brier", "trial_brier")},
+                **{name: {**{key: group[name]["verified"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                          **{key: group[name][key] for key in ("booked", "due_without_both_funded", "passes_55_net_and_order")},
+                          "unpaired_original_admissions": group[name].get("unpaired_original_admissions", 0),
+                          "winning_score_higher_pct": group[name]["score_order"]["score_order_pct"]}
+                   for name in ("original_075", "trial_075")}}
+
+    return {**{key: observer[key] for key in ("status", "mode", "revision", "registered_at_kst", "latest")},
+            **{key: observer[key] for key in ("inherited_position_until_kst",) if key in observer},
+            "overall": compact(observer["overall"]), "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
+
+
+def joint_disagreement_paper_snapshot(paper):
+    joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
+    observer = joint.get("disagreement_observer", {"status": "not_registered"})
+    if observer["status"] != "observing":
+        return observer
+
+    def compact(group):
+        return {**{key: group[key] for key in ("clocks", "disagreements", "funded_pairs", "due_without_both_funded", "changed_direction",
+                                               "changed_direction_below_55", "net_delta_pct", "passes_55_net_and_order")},
+                "winning_score_higher_pct": group["score_order"]["score_order_pct"],
+                **{name: {key: group[name][key] for key in ("n", "wins", "win_pct", "sum_net_pct")} for name in ("original", "trial")}}
+
+    return {**{key: observer[key] for key in ("status", "mode", "revision", "registered_at_kst", "latest", "unpaired_original_admissions")},
+            **{name: compact(observer[name]) for name in ("all_observations", "original_admitted_clocks")},
+            "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
+
+
+def rank_two_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_rank_two_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(group):
+            return {rule: {**{key: item[key] for key in ("paired_signals", "due_without_both_funded", "rank_2_delta_pct",
+                                                        "higher_score_won_pct", "rank_2_passes_55_and_profit",
+                                                        "rank_2_improves_after_each_omission")},
+                           **{arm: {key: item[arm][key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+                              for arm in ("all_in_rank_1", "all_in_rank_2")}} for rule, item in group.items()}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "sample": report["sample"],
+                "funding_coverage": report.get("funding_coverage", {}), "passes_both_calendars_by_regime": report.get("passes_both_calendars_by_regime", {}),
+                "by_calendar": {calendar: {side: {regime: compact(group) for regime, group in choices.items()}
+                                          for side, choices in arms.items()} for calendar, arms in report.get("heldout_results", {}).items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def rank_two_switch_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_rank_two_switch.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def compact(group):
+            comparisons = {name: {**{key: arm["paid"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
+                                   **{key: arm[key] for key in ("replacements_in_same_direction", "delta_on_replaced_same_direction_pct",
+                                                                "net_delta_at_same_count_pct", "passes_with_same_count_improvement")}}
+                            for name, arm in group["comparisons"].items()}
+            return {**comparisons, "candidate_admission": group.get("candidate_admission", {})}
+
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "training": report["fit"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "by_calendar": {calendar: {state: {side: compact(item) for side, item in modes.items()}
+                                          for state, modes in groups.items()} for calendar, groups in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def universe_protective_exit_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        plan = report["plan"]
+        result = {"status": report["status"], "source": path.relative_to(root).as_posix(), "seal_sha256": report["seal_sha256"],
+                  "prior_positions": len(plan["prior_clocks_kst"]), "validation_admissions": {name: len(clocks) for name, clocks in plan["validation_clocks_kst"].items()}}
+        if "heldout_results" not in report:
+            return result
+
+        def summary(item):
+            paid = item["pessimistic_funding"]["verified"]
+            return {**{key: paid[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    **{key: item[key] for key in ("increment_vs_fixed_net_pct", "severe_losses_avoided", "passes_all_criteria")},
+                    "score_order_pct": item["costed_score_order"]["score_order_pct"]}
+
+        def scope(book):
+            return {"fixed_4h": {**summary(book["fixed_4h_score_evidence"]),
+                                  "passes_fixed_4h_target": book["fixed_4h_score_evidence"]["passes_fixed_4h_target"]},
+                    "prior_selected_exit": summary(book["prior_selected_exit"]),
+                    "fixed_exit_recipes": {method: summary(item) for method, item in book["fixed_exit_recipes"].items()}}
+
+        return {**result, "verified_positions": report["verified_positions"], "earlier_exit_choices": report["earlier_exit_choices"],
+                "protective_exits_passing_by_regime": report["protective_exits_passing_by_regime"],
+                "four_hour_score_and_protective_exit_passing_by_regime": report["four_hour_score_and_protective_exit_passing_by_regime"],
+                "by_score": {name: {sample: {"all": scope(item["all"]), "by_regime": {state: scope(book) for state, book in item["by_regime"].items()}}
+                                    for sample, item in samples.items()} for name, samples in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def universe_paired_switch_snapshot(root, paper, study="universe_paired_switch"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        details = {key: report[key] for key in ("calendar_availability", "funding_coverage", "previous_pair_support", "previous_switches") if key in report}
+        base = {"status": report["status"], "source": path.relative_to(root).as_posix(), **details}
+        if "heldout_results" not in report:
+            return base
+
+        def scores(items):
+            return {name: {**{key: result["selected"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "net_delta_pct_on_fixed_clocks": result["delta_net_pct"], "changed_contract": result["changed_contract"],
+                           "score_order_pct": result["score_order"]["score_order_pct"], "passed": result["passed"]}
+                    for name, result in items.items()}
+
+        return {**base, "training": report["training"]["time"],
+                "pair_support_by_regime": report["training"]["context"], "test_clocks": report["test_clocks"],
+                "blocked_by_earlier_support": len(report.get("blocked_by_earlier_support", [])),
+                "passes_all_eligible_samples_by_regime": report["passes_all_eligible_samples_by_regime"],
+                "by_scope": {scope: {"all": scores(group["all"]), "by_regime": {state: scores(book) for state, book in group["by_regime"].items()}}
+                             for scope, group in report["heldout_results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def direction_comparison_snapshot(paired):
+    def direction_results(item):
+        fields = ("n", "wins", "win_pct", "mean_net_pct")
+        ordering = item["score_order"]
+        return {**{key: item[key] for key in ("admitted", "also_admitted_by_original", "unverified", "awaiting_four_hours",
+                                             "net_delta_pct", "passes_forward_validation")},
+                **{side: {key: item[side]["verified"][key] for key in fields} for side in ("original_direction", "expanded_direction")},
+                "expanded_win_score_order_pct": ordering["score_order_pct"],
+                "score_order_comparable_positions": ordering["comparable_positions"], "score_order_win_loss_pairs": ordering["win_loss_pairs"]}
+
+    return {**{key: paired[key] for key in ("sealed_pairs", "changed_forecasts", "verified_pairs")},
+            "all_admissions": direction_results(paired["all_admissions"]),
+            "changed_direction_admissions": direction_results(paired["changed_direction_admissions"]),
+            "changed_direction_by_regime": {state: direction_results(item) for state, item in paired["changed_direction_by_regime"].items()}}
+
+
+def unrecorded_direction_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_unrecorded_direction.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded_revision = paper.get("expanded_exit_paper", {}).get("revision")
+        if (any(report[key] != paper[key] for key in fields)
+                or (expanded_revision is not None and expanded_revision != report["expanded_revision"])):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "scored_clocks": report["scored_clocks"],
+                    "availability": report["calendar_availability"], "seal_sha256": report["seal_sha256"]}
+        if "all" in report:
+            snapshot.update({"qualified_regimes": report["qualified_regimes"], "coverage": report["funding_coverage"]["exact_funding"],
+                             "all": direction_comparison_snapshot(report["all"]),
+                             "half_years": {name: direction_comparison_snapshot(item)["changed_direction_admissions"]
+                                            for name, item in report["half_years"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def extreme_direction_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_extreme_direction_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "cutoff_kst": report["cutoff_kst"],
+                "remaining_extreme_hours": report["remaining_extreme_hours"], "passes_both_sources_by_regime": report["passes_both_sources_by_regime"],
+                "by_source": {name: {"known_clocks": item["known_clocks"], "direction_comparison": direction_comparison_snapshot(item["disagreements"])}
+                              for name, item in report["results"]["by_source"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def extreme_score_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_2026_extreme_scores.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "calendar_availability": report["calendar_availability"],
+                "by_regime": {state: {"funded_positions": item["funded_positions"], "origins": item["origins"],
+                                      "passes_both_halves": item["passes_both_halves"],
+                                      "at_55": {method: funded_score_outcome(evidence) for method, evidence in item["fixed"].items()}}
+                              for state, item in report["by_regime"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def disagreement_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_disagreement_calibration.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "earlier_disagreements": report["earlier_disagreements"],
+                "latest_calibration_exit_kst": report["latest_calibration_exit_kst"], "pooled_raw_score_cut": report["pooled_raw_score_cut"],
+                "regime_side_cut": {state: {side: cell["cut"] for side, cell in rules.items()} for state, rules in report["regime_side_cut"].items()},
+                "passes_all_samples": report["passes_all_samples"], "passes_all_samples_by_regime": report["passes_all_samples_by_regime"],
+                "by_scope": {scope: {method: direction_comparison_snapshot(item)["changed_direction_admissions"]
+                                     for method, item in strategies.items()} for scope, strategies in report["results"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def adaptive_threshold_replay_snapshot(root, paper, study="adaptive_threshold_replay"):
+    path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        current = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (current is not None and current != report["expanded_revision"]):
+            return {"status": "source_mismatch"}
+
+        def stats(item):
+            values = item["paid"]
+            return {**{key: values[key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                    "score_order_pct": item["score_order"]["score_order_pct"], "passes_forward_validation": item["passes_forward_validation"]}
+
+        details = {key: report[key] for key in ("additional_2025_seed", "passes_all_samples_by_regime") if key in report}
+        return {"status": report["status"], "source": path.relative_to(root).as_posix(), "passes_all_samples": report["passes_all_samples"], **details,
+                "by_scope": {scope: {name: {"seed_clocks": arm["seed_clocks"], "test_clocks": arm["test_clocks"],
+                                              "first_candidate_rule": arm.get("first_candidate_rule"), "first_qualified_rule": arm["first_qualified_rule"],
+                                              "first_admitted": arm["first_admitted"],
+                                              "adaptive": stats(arm["adaptive"]["overall"]),
+                                              "fixed": {policy: stats(item) for policy, item in arm["fixed_policies"].items()}}
+                                     for name, arm in modes.items()} for scope, modes in report["by_scope"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def earlier_unrecorded_replay_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_2025_unrecorded_replay.json"
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if any(report[key] != paper[key] for key in fields):
+            return {"status": "source_mismatch"}
+        snapshot = {"status": report["status"], "source": path.relative_to(root).as_posix(), "fit_cutoff_kst": report["fit_cutoff_kst"],
+                    "calendar_availability": report["calendar_availability"], "scored_clocks": report["scored_clocks"],
+                    "selected_positions": len(report["plan"]["selected"])}
+        if "results" in report:
+            snapshot.update({"verified_positions": report["verified_positions"], "passes_both_halves": report["passes_both_halves"],
+                             "passes_both_halves_by_regime": report.get("passes_both_halves_by_regime", {}),
+                             "by_period": {period: {model: funded_score_outcome(item) for model, item in result["fixed_floor"].items()}
+                                           for period, result in report["results"].items()}})
+        return snapshot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
+def expanded_exit_paper_snapshot(observer):
+    snapshot = {"status": observer.get("status", "not_registered")}
+    if snapshot["status"] in ("awaiting_candidates", "collecting_outcomes"):
+        fields = ("revision", "registered_at_kst", "sealed_forecasts", "reserved_positions", "scan", "awaiting_four_hours",
+                  "verified_candidates", "verified_reserved_positions", "awaiting_verified_funding", "earlier_exit_recipe_passed", "policies")
+        snapshot.update({key: observer[key] for key in fields})
+
+        def outcomes(item):
+            return {name: {**{key: report["pessimistic_funding"]["verified"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                           "passes_forward_validation": report["passes_forward_validation"], "early_closes": report["earlier_exits"]}
+                    for name, report in item["by_policy"].items()}
+
+        snapshot["all"] = outcomes(observer["all"])
+        snapshot["by_regime"] = {state: outcomes(result) for state, result in observer["by_regime"].items()}
+        paired = observer.get("direction_comparison")
+        if paired:
+            snapshot["direction_comparison"] = direction_comparison_snapshot(paired)
+        adaptive = observer.get("adaptive_thresholds")
+        if adaptive and adaptive.get("status") == "observing":
+            def adaptive_outcome(item):
+                return {**{key: item[key] for key in ("admitted", "awaiting_four_hours", "unverified", "passes_forward_validation")},
+                        "paid": {key: item["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                        "score_order_pct": item["score_order"]["score_order_pct"]}
+
+            def regime_outcome(item):
+                result = {"last_decision": item["last_decision"], **adaptive_outcome(item)}
+                if "verification_progress" in item:
+                    progress = item["verification_progress"]
+                    result["verification_progress"] = {**progress, "fixed_floor_models": {
+                        name: {**{key: model[key] for key in ("eligible_positions", "awaiting_four_hours", "unverified_positions", "settled_months",
+                                                              "passes_forward_validation")},
+                               "paid": {key: model["paid"][key] for key in ("n", "wins", "win_pct", "mean_net_pct")},
+                               "score_order_pct": model["score_order"]["score_order_pct"]}
+                        for name, model in progress["fixed_floor_models"].items()}}
+                return result
+
+            verification = {key: adaptive[key] for key in ("verification_as_of_kst", "minimum_confirmation_positions", "minimum_confirmation_months")
+                            if key in adaptive}
+            snapshot["adaptive_thresholds"] = {"status": "observing", "decisions_before_fill": adaptive["decisions_before_fill"],
+                                                **verification, "overall": adaptive_outcome(adaptive["overall"]),
+                                                "by_regime": {state: regime_outcome(item) for state, item in adaptive["by_regime"].items()}}
+        elif adaptive:
+            snapshot["adaptive_thresholds"] = adaptive
+        risk = observer.get("paid_loss_veto")
+        if risk:
+            snapshot["paid_loss_veto"] = risk
+    return snapshot
+
+
+def calibrated_four_hour_snapshot(root, slot, outcome):
+    path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        observed = datetime.fromisoformat(report["observed_at_kst"])
+        observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
+        regimes = {state: {**outcome(item["admitted"]), "published_signals": item["published_signals"],
+                           "win_loss_pairs": item["score_order"]["win_loss_pairs"],
+                           "winning_score_higher_pct": item["score_order"]["score_order_pct"]}
+                   for state, item in report["market_regimes"].items()}
+        paired = report.get("liquidity_comparison", {})
+        liquidity = {"status": paired.get("status", "not_registered")}
+        if liquidity["status"] == "registered":
+            liquidity["revision"] = paired["revision"]
+            liquidity["by_regime"] = {state: {
+                **{key: item.get(key) for key in ("baseline_admissions", "paired_before_entry", "matched_funded_count",
+                                                  "unpaired_baseline", "changed_contract", "net_delta_pct", "losses_avoided",
+                                                  "passes_realized_55_and_positive_net_after_omissions")},
+                "before_win_pct": item["before"]["verified"].get("win_pct"),
+                "after_win_pct": item["after"]["verified"].get("win_pct"),
+                "after_total_net_pct": item["after"]["verified"].get("sum_net_pct")}
+                for state, item in paired["by_regime"].items()}
+        btc = report.get("btc_payoff_comparison", {})
+        btc_comparison = {"status": btc.get("status", "not_registered")}
+        if btc_comparison["status"] == "registered":
+            btc_comparison.update({key: btc[key] for key in ("revision", "original_published", "paired_before_fill",
+                                                            "paired_funded_count", "score_order")})
+            btc_comparison["direction_replay"] = btc_direction_replay_snapshot(root, btc)
+            btc_comparison["by_regime"] = {state: {policy: outcome(sample) for policy, sample in policies.items()}
+                                           for state, policies in btc["by_regime"].items()}
+            direction = btc.get("direction_audit", {})
+            btc_comparison["direction_audit"] = {"status": direction.get("status", "not_available")}
+            if direction.get("status") == "observing":
+                comparison = btc_comparison["direction_audit"]
+                comparison.update({key: direction[key] for key in (
+                    "published_both_heads", "legacy_single_head_clocks", "disjoint_clocks")})
+                comparison["by_regime"] = {state: {key: item[key] for key in (
+                    "exact_funded_clocks", "btc_direction_changes", "direction_changes_at_55", "original_net",
+                    "btc_direction_net", "btc_direction_net_at_55", "original_forecast", "btc_forecast",
+                    "original_score_order", "btc_score_order")}
+                    for state, item in direction["by_regime"].items()}
+            adaptive = btc.get("adaptive", {})
+            btc_comparison["adaptive"] = {"status": adaptive.get("status", "not_registered")}
+            if adaptive.get("status") == "observing":
+                btc_comparison["adaptive"].update({key: adaptive[key] for key in (
+                    "decisions_before_fill", "admitted", "latest_by_regime_and_side")})
+                btc_comparison["adaptive"]["by_regime"] = {state: outcome(item) for state, item in adaptive["by_regime"].items()}
+        directional = report.get("liquid_direction_comparison", {})
+        side_comparison = {"status": directional.get("status", "not_available"),
+                           "historical_replay": liquid_direction_replay_snapshot(root, report)}
+        if side_comparison["status"] == "observing":
+            side_comparison["scan"] = directional["scan"]["status"]
+            side_comparison["by_regime"] = {state: {**{key: item[key] for key in (
+                "sealed_same_clock", "disjoint_same_clock", "funded_same_clock", "different_contract_same_clock",
+                "both_above_floor_funded_clocks", "long_minus_short_funded_net_pct", "long_minus_short_both_above_floor_net_pct")},
+                "arms": {side: {name: outcome(arm[name]) for name in ("all", "matched", "above_floor")} | {"score_order": arm["score_order"]}
+                         for side, arm in item["arms"].items()}}
+                for state, item in directional["by_regime"].items()}
+        break_even = report.get("break_even_comparison", {})
+        break_even_comparison = {"status": break_even.get("status", "not_registered")}
+        if break_even_comparison["status"] == "observing":
+            break_even_comparison.update({key: break_even[key] for key in ("qualified_parent_clocks", "sealed_break_even_clocks")})
+            break_even_comparison["scan"] = break_even["scan"]
+            break_even_comparison["disjoint_archive_passed"] = break_even.get("disjoint_archive_passed")
+            break_even_comparison["historical_error"] = break_even_error_snapshot(root, btc)
+            for name in ("original_55", "positive_expectancy"):
+                break_even_comparison[name] = outcome(break_even[name])
+        pressure = report.get("market_pressure_comparison", {})
+        pressure_observer = {"status": pressure.get("status", "not_available")}
+        if pressure_observer["status"] == "observing":
+            pressure_observer.update({"paired_pressure_clocks": pressure["paired_pressure_clocks"], "scan": pressure["scan"],
+                                      "by_regime_side": {context: {name: outcome(record) for name, record in policies.items()}
+                                                         for context, policies in pressure["by_regime_side"].items()}})
+        book = report.get("order_book_comparison", {})
+        book_observer = {"status": book.get("status", "not_available"), "historical_replay": order_book_replay_snapshot(root, report),
+                         "depth_persistence_replay": order_book_persistence_snapshot(root, report)}
+        if book_observer["status"] == "observing":
+            book_observer.update({key: book[key] for key in ("scan", "levels_per_side", "mid_band_bps_per_side",
+                                                            "snapshots", "signal_clocks")})
+            book_observer["by_regime_side"] = {context: {
+                "eligible_positions": item["eligible_positions"], "positions_with_order_book": item["positions_with_order_book"],
+                "outcomes_with_order_book": outcome(item["outcomes_with_order_book"]), "win_loss_order": item["win_loss_order"]}
+                for context, item in book["by_regime_side"].items()}
+        return {"source": source, "revision": report["revision"], "status": report["scan"]["status"],
+                "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
+                "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
+                "published_before_fill": report["published_before_fill"], "by_regime": regimes,
+                "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
+                "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
+                "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
+                "extreme_liquid_calendar": extreme_liquid_calendar_snapshot(root, report),
+                "top_trader_concentration": top_trader_concentration_snapshot(root, report),
+                "account_tail_gate": account_tail_gate_snapshot(root, report),
+                "label_transition": label_transition_snapshot(root, report),
+                "expanded_label_training": expanded_label_training_snapshot(root, report),
+                "expanded_entry_exits": expanded_entry_exits_snapshot(root, report),
+                "expanded_entry_exits_monthly_prior": expanded_entry_exits_snapshot(root, report, monthly=True),
+                "factorized_score": funded_entry_score_snapshot(root, report, "factorized_score"),
+                "training_similarity": funded_entry_score_snapshot(root, report, "training_similarity"),
+                "proposal_label_training": funded_entry_score_snapshot(root, report, "proposal_label_training"),
+                "2025_label_training": funded_entry_score_snapshot(root, report, "2025_label_training"),
+                "paid_loss_veto": funded_loss_veto_snapshot(root, report),
+                "exact_payoff_bands": funded_entry_score_snapshot(root, report, "exact_payoff_bands"),
+                "exact_residual_score": funded_entry_score_snapshot(root, report, "exact_residual_score"),
+                "expanded_score_blend": expanded_score_blend_snapshot(root, report),
+                "expanded_pair_selection": expanded_pair_selection_snapshot(root, report),
+                "expanded_universe": expanded_universe_snapshot(root, report),
+                "universe_calibration": universe_calibration_snapshot(root, report),
+                "universe_disjoint_validation": universe_disjoint_validation_snapshot(root, report),
+                "directional_calibration": directional_calibration_snapshot(root, report),
+                "directional_rescore": directional_rescore_snapshot(root, report),
+                "direction_pair_choice": direction_pair_choice_snapshot(root, report),
+                "extreme_direction_pair_training": extreme_direction_pair_training_snapshot(root, report),
+                "direction_pair_stops": direction_pair_stops_snapshot(root, report),
+                "direction_tail_budget": direction_tail_budget_snapshot(root, report),
+                "direction_market_context": direction_market_context_snapshot(root, report),
+                "four_action_choice": four_action_choice_snapshot(root, report),
+                "prefill_flow": prefill_flow_snapshot(root, report),
+                "joint_opportunity": joint_opportunity_snapshot(root, report),
+                "joint_viability": joint_opportunity_snapshot(root, report, name="joint_viability"),
+                "joint_combination": joint_opportunity_snapshot(root, report, name="joint_combination"),
+                "joint_rerank": joint_opportunity_snapshot(root, report, name="joint_rerank"),
+                "joint_viability_paper": joint_viability_paper_snapshot(report),
+                "joint_exclusive_direction": joint_exclusive_direction_snapshot(root, report),
+                "joint_2024_transfer": joint_exclusive_direction_snapshot(root, report, name="joint_2024_transfer"),
+                "joint_reliability": joint_exclusive_direction_snapshot(root, report, name="joint_reliability"),
+                "joint_regime_phase": joint_exclusive_direction_snapshot(root, report, name="joint_regime_phase"),
+                "joint_carry": joint_exclusive_direction_snapshot(root, report, name="joint_carry"),
+                "joint_disagreement": joint_exclusive_direction_snapshot(root, report, name="joint_disagreement"),
+                "joint_disagreement_paper": joint_disagreement_paper_snapshot(report),
+                "rank_two_replay": rank_two_replay_snapshot(root, report),
+                "rank_two_switch": rank_two_switch_snapshot(root, report),
+                "universe_expected_net": universe_expected_net_snapshot(root, report),
+                "universe_protective_exits": universe_protective_exit_snapshot(root, report),
+                "universe_paired_switch": universe_paired_switch_snapshot(root, report),
+                "extreme_paired_training": universe_paired_switch_snapshot(root, report, "extreme_paired_training"),
+                "unrecorded_direction": unrecorded_direction_snapshot(root, report),
+                "extreme_direction_replay": extreme_direction_replay_snapshot(root, report),
+                "2026_extreme_scores": extreme_score_snapshot(root, report),
+                "disagreement_calibration": disagreement_calibration_snapshot(root, report),
+                "adaptive_threshold_replay": adaptive_threshold_replay_snapshot(root, report),
+                "enlarged_seed_threshold_replay": adaptive_threshold_replay_snapshot(root, report, "enlarged_seed_threshold_replay"),
+                "unrecorded_2025_replay": earlier_unrecorded_replay_snapshot(root, report),
+                "expanded_exit_paper": expanded_exit_paper_snapshot(report.get("expanded_exit_paper", {})),
+                "calibrated_universe_paper": report.get("calibrated_universe_paper", {"status": "not_registered"})}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"source": source, "status": "unavailable", "detail": type(error).__name__}
+
+
 def run(root, now, simulate_only):
     if not simulate_only:
         maintain_discussion_archive(root, now)
@@ -761,7 +2202,8 @@ def run(root, now, simulate_only):
         prior_id = prior_slot.isoformat(timespec="minutes")
         daily = {"date": day, "runs": {prior_id: {**daily, "run_id": prior_id}}}
         write_json(result_path, daily)
-    if run_id not in daily["runs"]:
+    is_new = run_id not in daily["runs"]
+    if is_new:
         profile = server_profile(root)
         strategy = read_json(strategy_path) if strategy_path.exists() else {}
         baseline = profile["baseline_cut"]
@@ -776,13 +2218,17 @@ def run(root, now, simulate_only):
         pending = results / f".{day}-pending.json"
         try:
             measured = simulate(root, pending, profile, cuts, rule, timeout=5400)
-            result = {**measured, "date": day, "run_id": run_id}
-            daily["runs"][run_id] = result
-            write_json(result_path, daily)
+            daily["runs"][run_id] = {**measured, "date": day, "run_id": run_id}
         finally:
             pending.unlink(missing_ok=True)
+    result = daily["runs"][run_id]
+    snapshot = funded_four_hour_snapshot(root, slot)
+    previous_snapshot = result.get("binance_funded_four_hour_paper")
+    fresh_paper = snapshot.get("same_review_slot") or snapshot.get("calibrated_liquid_universe", {}).get("same_review_slot")
+    if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or fresh_paper)):
+        result["binance_funded_four_hour_paper"] = snapshot
+        write_json(result_path, daily)
     if not simulate_only and not publish_deferred:
-        result = daily["runs"][run_id]
         try:
             review(root, result, strategy_path, pending_path)
         finally:

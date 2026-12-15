@@ -1,6 +1,8 @@
 """Warm the existing candle adapter for early, read-only hourly paper forecasts."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from pathlib import Path
 from threading import local
 import time
 
@@ -13,7 +15,21 @@ import score_entry_binance_candle_feed as feed
 from score_entry_net_policy_audit import kst_now
 
 
-CACHE = feed.archive.CACHE / "binance_candle_hourly_paper_history.joblib"
+CACHE_NAME = "binance_candle_hourly_paper_history.joblib"
+CACHE_DIRECTORY_FILE = feed.archive.CACHE / "binance_candle_hourly_cache_directory.json"
+
+
+def cache_directory():
+    if not CACHE_DIRECTORY_FILE.is_file():
+        return feed.archive.CACHE
+    settings = json.loads(CACHE_DIRECTORY_FILE.read_text(encoding="utf-8-sig"))
+    directory = Path(settings["directory"])
+    if not directory.is_absolute():
+        raise ValueError("The hourly paper cache directory must be an absolute path")
+    return directory
+
+
+CACHE = cache_directory() / CACHE_NAME
 PAST = pd.Timedelta(days=120)
 SCAN_LOOKBACK = pd.Timedelta(hours=16)
 WORKER = local()

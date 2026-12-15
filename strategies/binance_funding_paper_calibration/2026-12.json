@@ -1,0 +1,30 @@
+{
+  "month_kst": "2026-12-01T00:00:00",
+  "registered_at_kst": "2026-12-11T14:54:48.992094",
+  "combined_revision": "1e00a6500f04bed052c322321182ae28",
+  "funding_revision": "95c7c5ebde6d5221889771751f0043e868a30d120519039b2005f6f21e20ab6d",
+  "source_sha256": "bf1de26a20c5ad667b07d890de60ba932f921d9f189562fbe44c6c72b65d9643",
+  "direction": {
+    "intercept": 0.11459768597568028,
+    "prefill_move_atr": -0.07540738503356761,
+    "up": 0.040525412850268366,
+    "down": 0.08725174763837777,
+    "surge": -0.02481346786900602,
+    "crash": 0.0332784738800355
+  },
+  "movement": {
+    "intercept": 0.20409148979031289,
+    "prior_logit": 0.7804710767892424,
+    "up": 0.19078642124250064,
+    "down": 0.024526414480928266,
+    "surge": -3.2045837434592546e-05,
+    "crash": 0.1040200418792075
+  },
+  "latest_training_exit_kst": "2026-11-28T22:05:00",
+  "fee_per_side": 0.0004,
+  "slippage_per_side": 0.007,
+  "entry_delay_minutes": 5,
+  "hold_minutes": 240,
+  "win_floor": 0.55,
+  "revision": "88b09a03609a53e2eafca942fe54cd1f808e137e4770f97916c6345a12298171"
+}

@@ -10,6 +10,9 @@ simulation_review.py 토론(Claude·GPT)에 넘길 요약을 만든다. 백테�
 진입식 변경은 반드시 rule_trial(실제 재시뮬레이션)로 확인할 것.
 """
 
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+
 import numpy as np
 import pandas as pd
 
@@ -21,6 +24,9 @@ LIQ5_MOVE = 1.0 / LEV5 - 0.02
 TOUCH_ADVERSE_PCT = (-LOSS_ROI - LEV5 * 0.007) / LEV5 * 100  # 5.3%: 진입비용 3.5% + 역행×5 ≥ 30%
 FEATURES = ("exp4", "p_up", "rsi", "atr_pct", "r24", "r168", "mkt_r4", "mkt_r24", "age_d")
 QUANTILES = (0.2, 0.4, 0.6, 0.8)
+LOSS_BOUNDARY = Decimal("-0.30")
+LIQUIDATION_PCT = Decimal("18")
+ESTIMATE_METHOD = "시간봉 원가격 기반 추정, 원가격 누락 시 0.1%p 반올림 구간 사용"
 
 
 def _num(value, digits=3):
@@ -29,7 +35,10 @@ def _num(value, digits=3):
     return round(float(value), digits)
 
 
-def with_5x(trades):
+def with_5x(trades, *, model=False):
+    if model:
+        values = [_modeled_exit(row) for row in trades.to_dict("records")]
+        return trades.assign(**pd.DataFrame(values, index=trades.index)) if values else trades.copy()
     t = trades.copy()
     price_ret = (t["roi"] + LEV3_COST) / 3.0          # 숏 기준 가격수익(3배 비청산 거래)
     roi5 = LEV5 * price_ret - LEV5_COST
@@ -41,6 +50,191 @@ def with_5x(trades):
     # [사용자 요청] 끝에 회복했더라도 보유 중 5배 -30%를 넘었던 거래도 검토 대상
     t["touch"] = t["loss"] | liq5 | (t["max_adverse_pct"] >= TOUCH_ADVERSE_PCT)
     return t
+
+
+def _modeled_exit(row):
+    reason = row.get("exit_reason")
+    held = None if reason == "liquidation" else row.get("max_adverse_pct")
+    result = {"roi5": None, "max_adverse_pct": held, "adverse_48h_pct": row.get("adverse_48h_pct"),
+              "loss": None, "touch": None, "liq5": None,
+              "exit_reason": reason, "method": ESTIMATE_METHOD, "loss_roi_threshold": float(LOSS_BOUNDARY),
+              "liquidation_pct_threshold": float(LIQUIDATION_PCT), "touch_pct_threshold": None, "reason": "missing_exit_inputs"}
+    if reason not in ("liquidation", "take_profit", "timeout"):
+        return result
+    try:
+        entry_fee = Decimal(str(row["entry_fee_pct"])) / 100
+        exit_fee = Decimal(str(row["exit_fee_pct"])) / 100
+        if not entry_fee.is_finite() or not exit_fee.is_finite():
+            return result
+        touch_threshold = (-LOSS_BOUNDARY / LEV5 - entry_fee) * 100
+        result["touch_pct_threshold"] = float(touch_threshold)
+        if reason == "liquidation":
+            return {**result, "roi5": -.90, "loss": True, "touch": True, "liq5": True, "reason": "original_liquidation"}
+        prior = _adverse_interval(row, "adverse_price_before_exit", row.get("adverse_before_exit_pct"))
+        through = _adverse_interval(row, "adverse_price_through_exit", held)
+        prior_liq, through_liq = (_reached(interval, LIQUIDATION_PCT) for interval in (prior, through))
+        prior_touch, through_touch = (_reached(interval, touch_threshold) for interval in (prior, through))
+        result["estimated_adverse_candle_pct"] = float(through[0]) if through and through[0] == through[1] else None
+        if prior_liq is True or (reason == "timeout" and through_liq is True):
+            return {**result, "roi5": -.90, "loss": True, "touch": True, "liq5": True, "reason": "estimated_5x_liquidation"}
+        if through_liq is not False:
+            touch = through_touch if reason == "timeout" else True if prior_touch is True else None
+            ambiguity = "take_profit_and_liquidation_in_same_candle" if reason == "take_profit" and through_liq else "unresolved_liquidation_threshold"
+            return {**result, "touch": touch, "reason": ambiguity}
+        if reason == "take_profit":
+            price_return = Decimal(str(row["take_profit_pct"])) / 100 / Decimal(str(row["original_leverage"])) + entry_fee + exit_fee
+        else:
+            entry, exit_price = (Decimal(str(row[key])) for key in ("entry_price", "exit_price"))
+            if not entry.is_finite() or entry <= 0 or not exit_price.is_finite() or exit_price <= 0:
+                return result
+            price_return = (exit_price - entry) / entry
+            if row.get("side") == "short":
+                price_return = -price_return
+            elif row.get("side") != "long":
+                return result
+        roi = LEV5 * (price_return - entry_fee - exit_fee)
+        if not roi.is_finite():
+            return result
+        loss = roi <= LOSS_BOUNDARY
+        if loss or prior_touch is True:
+            touch = True
+        elif reason == "timeout":
+            touch = through_touch
+        else:
+            touch = False if through_touch is False else None
+        if touch is None:
+            reason = "adverse_move_and_take_profit_in_same_candle" if reason == "take_profit" else "unresolved_touch_threshold"
+        return {**result, "roi5": float(roi), "loss": loss, "touch": touch, "liq5": False, "reason": reason}
+    except (KeyError, InvalidOperation, ZeroDivisionError):
+        return result
+
+
+def _adverse_interval(row, price_field, rounded):
+    try:
+        price, entry = (Decimal(str(row.get(field))) for field in (price_field, "entry_price"))
+    except InvalidOperation:
+        price = entry = Decimal("NaN")
+    if price.is_finite() and entry.is_finite() and entry > 0 and price > 0 and row.get("side") in ("long", "short"):
+        direction = 1 if row["side"] == "short" else -1
+        move = max(Decimal(0), (price - entry) * 100 * direction / entry)
+        return move, move
+    try:
+        recorded = Decimal(str(rounded))
+    except InvalidOperation:
+        return None
+    resolution = Decimal("0.05")
+    return (recorded - resolution, recorded + resolution) if recorded.is_finite() else None
+
+
+def _reached(interval, limit):
+    if interval is None:
+        return None
+    low, high = interval
+    if low >= limit:
+        return True
+    return False if high < limit else None
+
+
+def case_report(row, account=None):
+    result = {"ts": pd.Timestamp(row["ts"]).isoformat(), "ticker": row["ticker"], "side": row["side"],
+              "recorded_adverse_pct": row.get("max_adverse_pct"), "model_5x": _modeled_exit(row)}
+    if account is not None:
+        result["entry_ts"] = pd.Timestamp(row["entry_ts"]).isoformat()
+        result["account"] = {"entry_time": account.get("entry_time"), "recorded_roi_pct": account.get("actual_roi"),
+                             "linear_5x_roi_pct": account.get("roi_at_5x"),
+                             "liquidation_recorded": account.get("liquidation_recorded"), "status": account.get("status")}
+    return result
+
+
+def _account_key(ts, ticker, side):
+    try:
+        time = pd.Timestamp(ts)
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(time) or not ticker or side not in ("long", "short"):
+        return None
+    if time.tzinfo is not None:
+        time = time.tz_convert("Asia/Seoul").tz_localize(None)
+    return time.floor("h"), ticker, side
+
+
+def _account_match_coverage(account_index, trade_counts, source_records, matched_n):
+    keys = trade_counts.keys() - {None}
+    hours = [key[0] for key in keys]
+    earliest, latest = (min(hours), max(hours)) if hours else (None, None)
+    sides = {side for _, _, side in keys}
+    contracts = {(ticker, side) for _, ticker, side in keys}
+    counts = Counter()
+    side_counts = Counter()
+    for key, choices in account_index.items():
+        hour, ticker, side = key
+        n = len(choices)
+        counts["binance_valid_n"] += n
+        side_counts[side] += n
+        if earliest is None or not earliest <= hour <= latest:
+            continue
+        counts["in_backtest_entry_span_n"] += n
+        if side not in sides:
+            continue
+        counts["same_side_n"] += n
+        if (ticker, side) not in contracts:
+            continue
+        counts["same_ticker_and_side_n"] += n
+        if key in keys:
+            counts["same_hour_n"] += n
+    return {"source_n": source_records, **{key: counts[key] for key in (
+        "binance_valid_n", "in_backtest_entry_span_n", "same_side_n", "same_ticker_and_side_n", "same_hour_n")},
+        "ambiguous_exact_n": counts["same_hour_n"] - matched_n, "matched_n": matched_n,
+        "binance_sides": dict(side_counts),
+        "earliest_backtest_entry_kst": earliest.isoformat() if earliest is not None else None,
+        "latest_backtest_entry_kst": latest.isoformat() if latest is not None else None}
+
+
+def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
+    result = summarize(trades, preds, split)
+    if trades is None or trades.empty:
+        return result
+    legacy = with_5x(trades)
+    records = legacy.to_dict("records")
+    account_index = {}
+    accounts = list(account_records) if account_records is not None else []
+    for account in accounts:
+        if account.get("exchange") == "binance":
+            key = _account_key(account.get("entry_time"), account.get("ticker"), account.get("side"))
+            if key is not None:
+                account_index.setdefault(key, []).append(account)
+    trade_keys = [_account_key(row.get("entry_ts"), row["ticker"], row["side"]) for row in records]
+    key_counts = Counter(trade_keys)
+    changes, matched, modeled = [], [], []
+    for row, key in zip(records, trade_keys, strict=True):
+        choices = account_index.get(key, [])
+        account = choices[0] if len(choices) == 1 and key_counts[key] == 1 else None
+        case = case_report(row, account)
+        outcomes = case["model_5x"]
+        modeled.append(outcomes)
+        changed = {field: bool(row[field]) for field in ("loss", "touch", "liq5")
+                   if outcomes[field] is not None and bool(row[field]) != outcomes[field]}
+        if changed:
+            changes.append({**{key: case[key] for key in ("ts", "ticker", "side", "recorded_adverse_pct", "model_5x")},
+                            "legacy": changed})
+        if account is not None:
+            matched.append(case)
+    groups = {}
+    for name, keys in (("month", legacy.ts.dt.to_period("M")), ("hour_kst", legacy.ts.dt.hour), ("ticker", legacy.ticker)):
+        groups[name] = {str(key): {"n": len(group), "loss_n": int(group.loss.sum()), "touch_n": int(group.touch.sum())}
+                        for key, group in legacy.groupby(keys)}
+    coverage = _account_match_coverage(account_index, key_counts, len(accounts), len(matched))
+    if account_source is not None:
+        coverage["source"] = account_source
+    return {**result, "legacy_group_counts": groups,
+            "model_5x": {"method": ESTIMATE_METHOD, "n": len(records),
+                         "adverse_48h_period": "진입 뒤 48개 1시간 봉 전체",
+                         "account_match_method": "바이낸스·종목·방향·KST 진입 시간대가 같고 일대일인 기록 연결. 공통 주문 식별자는 없음",
+                         "time_basis": "캔들 ts_kst는 시작 시각, 백테스트 진입은 해당 1시간 봉의 종가 확정 시각",
+                         **{f"{field}_n": sum(row[field] is True for row in modeled) for field in ("loss", "touch", "liq5")},
+                         "uncertain_n": {field: sum(row[field] is None for row in modeled) for field in ("loss", "touch", "liq5")},
+                         "classification_changes": changes, "account_matches": len(matched), "account_match_coverage": coverage,
+                         "unmatched_account_n": len(accounts) - len(matched), "matched_account_examples": matched[:12]}}
 
 
 def summarize(trades, preds, split, top=12):

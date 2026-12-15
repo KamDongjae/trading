@@ -43,7 +43,7 @@ def entry_exchanges(entries, ticker, side, entered):
             if -30 <= (time - entered).total_seconds() <= 180}
 
 
-def collect_auto_entry_losses(root, now, prior_breaches=()):
+def paper_account_records(root, now):
     end = now.replace(tzinfo=None)
     start = end - timedelta(days=30)
     history = next((p for p in (DOCUMENTS / "trade_history_usd.csv",
@@ -122,6 +122,14 @@ def collect_auto_entry_losses(root, now, prior_breaches=()):
                       "exchange": next(iter(matches)) if len(matches) == 1 else "unknown",
                       "actual_leverages": [leverage], "actual_roi": roi,
                       "status": "unrealized", "roi_at_5x": roi * 5 / leverage})
+    return cases, {"window_start_kst": str(start), "window_end_kst": str(end),
+                   "history_available": history is not None, "auto_log_available": log is not None,
+                   "account_available": account is not None, "account_snapshot_fresh": fresh_account,
+                   "account_snapshot_kst": str(account_time) if account_time else None}
+
+
+def collect_auto_entry_losses(root, now, prior_breaches=()):
+    cases, sources = paper_account_records(root, now)
     losses = sorted((c for c in cases if c["roi_at_5x"] < -30), key=lambda c: c["roi_at_5x"])
     peers = sorted((c for c in cases if c["roi_at_5x"] >= -30),
                    key=lambda c: c["entry_time"], reverse=True)
@@ -144,15 +152,15 @@ def collect_auto_entry_losses(root, now, prior_breaches=()):
         return (case["exchange"], case["ticker"], case["side"], case["entry_time"])
 
     breaches = {position_key(case): case
-                for case in prior_breaches if str(start) <= case["observed_at"]}
+                for case in prior_breaches if sources["window_start_kst"] <= case["observed_at"]}
     for case in losses:
         if case["status"] != "unrealized":
             continue
         key = position_key(case)
         previous = breaches.get(key)
         if previous is None or case["roi_at_5x"] < previous["roi_at_5x"]:
-            breaches[key] = {**case, "observed_at": str(account_time),
-                             "first_breach_at": previous["first_breach_at"] if previous else str(account_time)}
+            breaches[key] = {**case, "observed_at": sources["account_snapshot_kst"],
+                             "first_breach_at": previous["first_breach_at"] if previous else sources["account_snapshot_kst"]}
     open_keys = {position_key(case) for case in cases if case["status"] == "unrealized"}
     for case in cases:
         breach = breaches.get(position_key(case))
@@ -160,18 +168,13 @@ def collect_auto_entry_losses(root, now, prior_breaches=()):
             continue
         if case["status"] == "unrealized":
             breach["latest_observed_roi_at_5x"] = case["roi_at_5x"]
-            breach["latest_observed_at"] = str(account_time)
+            breach["latest_observed_at"] = sources["account_snapshot_kst"]
             breach["observed_state"] = "breached" if case["roi_at_5x"] < -30 else "recovered"
-        elif fresh_account and position_key(case) not in open_keys:
+        elif sources["account_snapshot_fresh"] and position_key(case) not in open_keys:
             breach["observed_state"] = "realized"
             breach["realized_roi_at_5x"] = case["roi_at_5x"]
     observed = sorted(breaches.values(), key=lambda case: case["roi_at_5x"])
-    return {"window_start_kst": str(start), "window_end_kst": str(end),
-            "history_available": history is not None, "auto_log_available": log is not None,
-            "account_available": account is not None,
-            "account_snapshot_fresh": fresh_account,
-            "account_snapshot_kst": str(account_time) if account_time else None,
-            "matched_records": len(cases),
+    return {**sources, "matched_records": len(cases),
             "realized_loss_count": sum(c["status"] == "realized" for c in losses),
             "unrealized_loss_count": sum(c["status"] == "unrealized" for c in losses),
             "loss_examples": losses[:20], "comparison_examples": peers[:20],
