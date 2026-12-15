@@ -103,6 +103,7 @@ RETURN_REVIEW_FOCUS = (
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
+    "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
@@ -2521,6 +2522,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "candidate_opportunity": funded_study_snapshot(root, report, "candidate_opportunity"),
                 "regime_score_feedback": funded_study_snapshot(root, report, "regime_feedback"),
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
+                "direction_lag": funded_study_snapshot(root, report, "direction_lag"),
+                "raw_price_direction": funded_study_snapshot(root, report, "raw_price_direction"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
                 "selected_direction": funded_study_snapshot(root, report, "selected_direction"),
