@@ -6,7 +6,7 @@ import joblib
 import pandas as pd
 
 import score_entry_binance_candle_forward as storage
-from score_entry_net_policy_audit import MIN_CALIBRATION, ROOT, TARGET, kst_now
+from score_entry_net_policy_audit import MIN_CALIBRATION, ROOT, TARGET, kst_now, observed_target
 
 
 PLAN = ROOT / "results/.cache/binance_leader_rank_paper.joblib"
@@ -75,6 +75,8 @@ def match(top, second, side):
         if not arm.verdict.eq(side).all() or not arm.probability.eq(arm[f"p_{side.lower()}"]).all() or not arm.signal_at.is_unique:
             raise ValueError("Match only the original raw directional forecasts")
     fields = ["contract", "ticker", "timestamp", "complete_at", "market_regime", "probability", "net_pct"]
+    if "opposite_net_pct" in top and "opposite_net_pct" in second:
+        fields.append("opposite_net_pct")
     shares = second.join(top.set_index("signal_at")[fields].add_prefix("top_"), on="signal_at", validate="one_to_one")
     if (not shares.top_timestamp.eq(shares.timestamp).all()
             or not shares.top_complete_at.eq(shares.complete_at).all() or not shares.top_market_regime.eq(shares.market_regime).all()
@@ -120,16 +122,57 @@ def measure(offers, observed):
             "rank_2_improves_after_each_omission": bool(len(omissions) >= 3 and min(omissions.values()) > 0.)}
 
 
+def depth_observation(pairs, observed):
+    from score_entry_binance_candle_funding_broader_calibration import execute
+    from score_entry_binance_candle_universe_calibration_paper import adaptive
+
+    fields = ["top_net_pct", "top_opposite_net_pct", "net_pct", "opposite_net_pct"]
+    if any(not set(fields).issubset(book.columns) for book in pairs.values()):
+        return {"status": "awaiting_opposite_funding"}
+    left, right = (pairs[side].set_index("signal_at") for side in ("LONG", "SHORT"))
+    clocks = left.index.intersection(right.index)
+    left, right = left.loc[clocks], right.loc[clocks]
+    identity = ["timestamp", "complete_at", "market_regime"]
+    if not left[identity].equals(right[identity]):
+        raise ValueError("Both rank pairs must retain the same sealed execution window")
+    sides = left[fields].add_prefix("long_").join(right[fields].add_prefix("short_"), validate="one_to_one")
+    long = left.top_probability.ge(right.top_probability)
+    baseline = left[identity + ["block_start"]].assign(
+        ticker=left.top_ticker.where(long, right.top_ticker), contract=left.top_contract.where(long, right.top_contract),
+        verdict=left.verdict.where(long, right.verdict), probability=left.top_probability.where(long, right.top_probability),
+        net_pct=left.top_net_pct.where(long, right.top_net_pct))
+    baseline = baseline.join(sides, validate="one_to_one").reset_index()
+    primary_fields = [key for key in sides if "_top_" in key]
+
+    def measure(offers):
+        due = offers.complete_at.le(observed)
+        complete = offers[list(sides)].notna().all(axis=1)
+        booked = execute(offers.loc[offers.probability.ge(TARGET)], "probability")
+        exact = booked.loc[booked.signal_at.isin(offers.loc[due & complete, "signal_at"])]
+        primary = exact[primary_fields].max(axis=1)
+        expanded = exact[list(sides)].max(axis=1)
+        return {"sealed_clocks": len(offers), "funded_clocks": int((due & complete).sum()),
+                "due_without_complete_menu": int((due & ~complete).sum()), "raw_55_positions": len(booked),
+                "raw_55_funded": observed_target(exact.net_pct), "rank_one_wins_in_hindsight": int(primary.gt(0.).sum()),
+                "rank_one_and_two_wins_in_hindsight": int(expanded.gt(0.).sum()),
+                "only_runner_contract_could_win": int((primary.le(0.) & expanded.gt(0.)).sum())}
+
+    return {"status": "observing", "overall": measure(baseline),
+            "by_regime": {state: measure(baseline.loc[baseline.market_regime.eq(state)]) for state in adaptive.STATES}}
+
+
 def summarize(plan, top, rank_two, observed):
     import score_entry_binance_candle_universe_calibration_paper as universe
 
-    scopes = {}
+    scopes, pairs = {}, {}
     for side in universe.SIDE_HEADS:
         offered = pair(plan, top[side], rank_two[side], side, observed)
+        pairs[side] = offered
         views = {"all": offered, **{state: offered.loc[offered.market_regime.eq(state)] for state in universe.adaptive.STATES}}
         scopes[side] = {name: {"all_scores": measure(rows, observed),
                               "both_at_55": measure(rows.loc[rows.probability.ge(TARGET)], observed)} for name, rows in views.items()}
-    return {**plan, "status": "observing", "mode": "same_direction_paper_comparison", "by_side": scopes}
+    return {**plan, "status": "observing", "mode": "same_direction_paper_comparison", "by_side": scopes,
+            "rank_depth_observation": depth_observation(pairs, observed)}
 
 
 if __name__ == "__main__":

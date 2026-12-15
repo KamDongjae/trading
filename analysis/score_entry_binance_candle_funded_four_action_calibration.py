@@ -52,9 +52,9 @@ def prior_logits(rows):
     return np.log(np.clip(np.column_stack([missing, native]), 1e-6, 1.))
 
 
-def forecast(past, offered, mode):
+def forecast(past, offered, mode, *, design_matrix=design):
     base, test_base = prior_logits(past), prior_logits(offered)
-    x, test = design(past, mode), design(offered, mode)
+    x, test = design_matrix(past, mode), design_matrix(offered, mode)
     y = np.select([past.long_net_pct.gt(0.), past.short_net_pct.gt(0.)], [1, 2], default=0)
     outcomes = np.eye(3)[y]
     weight = weighted_windows(past).to_numpy()
