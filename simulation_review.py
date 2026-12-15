@@ -4,6 +4,7 @@ import argparse
 import ast
 from collections import Counter
 import difflib
+from hashlib import sha256
 import json
 import math
 import os
@@ -514,6 +515,23 @@ class CodeReviewRejected(ValueError):
         self.feedback = {"reviewer": reviewer, "reason": reason, "fix": fix}
 
 
+def loss_cases_replay_evidence(root, run_id, candidate, baseline):
+    try:
+        slot = datetime.fromisoformat(run_id)
+        path = root / "results" / "verification" / f"binance_loss_case_candidate_{slot:%Y-%m-%d_%H%M}.json"
+        replay = read_json(path)
+        normalized = candidate.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        if (replay["status"] != "actual_replay_passed" or replay["run_id"] != run_id
+                or replay["candidate_text_sha256"] != sha256(normalized.encode("utf-8")).hexdigest()
+                or replay["baseline_statistics"] != baseline or replay["existing_output_identical"] is not True):
+            return None
+        fields = ("candidate_sha256", "verified_at_kst", "baseline_statistics", "existing_output_identical",
+                  "separate_isolated_import_passed", "candidate_self_check_completed", "actual_anonymized_row_confirmed", "diagnostics")
+        return {"source": path.relative_to(root).as_posix(), **{field: replay[field] for field in fields}}
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
 def loss_cases_review_context(root, run_id, candidate):
     functions = ("case_report", "summarize_backtest", "_account_model_mismatches")
     candidate_context = {node.name: ast.get_source_segment(candidate, node) for node in ast.parse(candidate).body
@@ -533,11 +551,13 @@ def loss_cases_review_context(root, run_id, candidate):
         legacy, modeled = outcome["all"], outcome["model_5x"]
         baseline = {key: legacy[key] for key in ("n", "loss_n", "touch_n", "liq5_n", "pnl5")}
         baseline["account_matches"] = modeled["account_matches"]
+        baseline["modeled_touch_n"] = modeled["touch_n"]
         fields_seen = sorted({key for row in modeled["matched_account_examples"] for key in row})
     except (OSError, TypeError, ValueError, KeyError):
         baseline, fields_seen = None, []
     return {"candidate_reporting_functions": candidate_context, "account_input_fields": sorted(fields),
-            "saved_matched_report_fields": fields_seen, "published_baseline_counts_before_edit": baseline}
+            "saved_matched_report_fields": fields_seen, "published_baseline_counts_before_edit": baseline,
+            "executed_replay_verification": loss_cases_replay_evidence(root, run_id, candidate, baseline)}
 
 
 def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER):
