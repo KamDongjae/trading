@@ -51,10 +51,18 @@ except NameError:
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
 try:
     os.makedirs(_ANDROID_PUBLIC_DIR, exist_ok=True)
-    _t = os.path.join(_ANDROID_PUBLIC_DIR, ".write_test")
-    with open(_t, "w") as _f:
-        _f.write("ok")
-    os.remove(_t)
+    # [2026-12-15] 서버·수집기와 같은 테스트 파일을 동시에 지우다 실패해 다른 폴더로 빠지지 않게(서버와 같은 수정)
+    _t = os.path.join(_ANDROID_PUBLIC_DIR, f".write_test_{os.getpid()}")
+    for _try in range(5):
+        try:
+            with open(_t, "w") as _f:
+                _f.write("ok")
+            os.remove(_t)
+            break
+        except OSError:
+            if _try == 4:
+                raise
+            time.sleep(0.5)
     SCRIPT_DIR = _ANDROID_PUBLIC_DIR
 except Exception:
     SCRIPT_DIR = _fallback_dir
@@ -3140,6 +3148,7 @@ class TradingClient:
                         'ema20': gf('EMA20'), 'ema60': gf('EMA60'), 'ema120': gf('EMA120'),
                         'bb_upper': gf('BB_UPPER'), 'bb_mid': gf('BB_MID'), 'bb_lower': gf('BB_LOWER'),
                         'timestamp': row.get('timestamp', ''),
+                        'krw_per_usd': gf('krw_per_usd'),
                     })
         except Exception as e:
             messagebox.showerror("오류", f"차트 파일을 못 읽음: {e}")
@@ -3205,7 +3214,7 @@ class TradingClient:
             n = len(rows)
             if n == 0 or w < 50 or h < 50:
                 return
-            pad_l, pad_r, pad_t, pad_b = 8, 65, 8, 18
+            pad_l, pad_r, pad_t, pad_b = 8, 85, 8, 18
             plot_w, plot_h = w - pad_l - pad_r, h - pad_t - pad_b
             if plot_w <= 0 or plot_h <= 0:
                 return
@@ -3218,12 +3227,18 @@ class TradingClient:
             def y(price):
                 return pad_t + (p_max - price) / p_range * plot_h
 
+            # 달러로 소수점 4자리. 눈금 간격이 0.0001보다 좁은 싼 코인만 값이 구분될 만큼 자리수를 늘림
+            # 환율은 서버가 차트 CSV에 넣어 줌(바이낸스 캔들은 1). 예전 서버라 없으면 원래 값 그대로 표시
+            krw_per_usd = rows[0]['krw_per_usd']
+            unit, rate = ("$", krw_per_usd) if krw_per_usd else ("", 1)
+            digits = 4
+            while digits < 10 and p_range / rate / 4 < 10 ** -digits:
+                digits += 1
             for frac in (0, 0.25, 0.5, 0.75, 1.0):
                 price = p_max - frac * p_range
                 yy = pad_t + frac * plot_h
                 canvas.create_line(pad_l, yy, w - pad_r, yy, fill="#2a2a2a")
-                pfmt = f"{price:,.4f}" if price < 1 else f"{price:,.2f}"
-                canvas.create_text(w - pad_r + 5, yy, text=pfmt, fill="#cccccc",
+                canvas.create_text(w - pad_r + 5, yy, text=f"{unit}{price / rate:,.{digits}f}", fill="#cccccc",
                                     font=("Arial", 8), anchor="w")
 
             # 볼린저밴드 (상단/중단/하단 라인)
@@ -3292,7 +3307,7 @@ class TradingClient:
             n = len(rows)
             if n == 0 or w < 50 or h < 30:
                 return
-            pad_l, pad_r, pad_t, pad_b = 8, 65, 6, 6
+            pad_l, pad_r, pad_t, pad_b = 8, 85, 6, 6
             plot_w, plot_h = w - pad_l - pad_r, h - pad_t - pad_b
             if plot_w <= 0 or plot_h <= 0:
                 return
@@ -3325,7 +3340,7 @@ class TradingClient:
             n = len(rows)
             if n == 0 or w < 50 or h < 30:
                 return
-            pad_l, pad_r, pad_t, pad_b = 8, 65, 6, 6
+            pad_l, pad_r, pad_t, pad_b = 8, 85, 6, 6
             plot_w, plot_h = w - pad_l - pad_r, h - pad_t - pad_b
             if plot_w <= 0 or plot_h <= 0:
                 return

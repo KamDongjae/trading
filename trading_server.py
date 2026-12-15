@@ -6325,6 +6325,8 @@ def srv_get_candles(ticker, interval=None, exchange='bithumb'):
             'EMA20', 'EMA60', 'EMA120', 'BB_UPPER', 'BB_MID', 'BB_LOWER']
     try:
         out_df = df.tail(150)[cols].copy()
+        # [2026-12-15 사용자 요청] 차트 금액을 달러로 표시 — 클라이언트가 이 값으로 나눔(바이낸스 캔들은 이미 달러)
+        out_df['krw_per_usd'] = 1.0 if exchange == 'binance' else get_usd_krw_rate()
         out_df.index.name = 'timestamp'  # 클라이언트가 x축 날짜 라벨(mm.dd)에 쓸 수 있게 이름 고정
         out_df.to_csv(path)
     except Exception as e:
