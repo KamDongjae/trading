@@ -191,7 +191,7 @@ def _account_match_coverage(account_index, trade_counts, source_records, matched
 
 
 def _account_model_mismatches(pairs, threshold_roi=-0.3, lev_model=5):
-    """??? ?? ???? ??? ?? ?? ???? ?? %? ????."""
+    """매칭된 계좌와 모델의 손익률을 백분율로 비교해 분류한다."""
     def finite(x):
         return x == x and abs(x) != float("inf")
 
@@ -472,7 +472,7 @@ def _self_check_mismatch():
         check(misses == {key: 1} and len(rows) == 2 and rows[0]["mismatch_type"] == "model_loss_account_gain"
               and rows[1]["mismatch_type"] == "unknown" and rows[1]["unknown_reason"] == f"missing_key:{key}")
     check(_account_model_mismatches([]) == ([], {}))
-    # ?? ??? ?? ??? ???? ??? ??? ????? ???? ????.
+    # 합성 입력으로 분류를 점검한다. 실제 매칭 자료는 별도 재실행에서 검증한다.
     t1 = pair("T1", -0.9, 3.77, [3], liq=True, status="realized")
     rows, misses = _account_model_mismatches([t1])
     check(not misses and len(rows) == 1 and rows[0]["mismatch_type"] == "model_loss_account_gain")
