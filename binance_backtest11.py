@@ -132,10 +132,13 @@ def add_ref_cross_section(X):
 
 
 def walk_forward_ref(X, test_mask, edges, feats, name, train_coin_filter=None, test_coin_filter=None):
-    L = X[X['is_ref'] & X['f24'].notna() & (X['ts'].dt.hour % TRAIN_STEP_H == 0)]
+    train_cols = list(dict.fromkeys(['ts', 'ticker', 'f24', 'x4', *feats]))
+    test_cols = list(dict.fromkeys(['ts', 'ticker', *feats]))
+    train_mask = X['is_ref'] & X['f24'].notna() & (X['ts'].dt.hour % TRAIN_STEP_H == 0)
+    L = X.loc[train_mask, train_cols]
     if train_coin_filter is not None:
         L = L[L['ticker'].map(train_coin_filter)]
-    T = X[test_mask]
+    T = X.loc[test_mask, test_cols]
     if test_coin_filter is not None:
         T = T[T['ticker'].map(test_coin_filter)]
     parts = []
@@ -149,9 +152,13 @@ def walk_forward_ref(X, test_mask, edges, feats, name, train_coin_filter=None, t
             continue
         t0 = time.time()
         m = pm._new_model().fit(tr[feats], (tr['f24'] > 0).astype(int))
-        tr4 = tr[tr['x4'].notna()]
+        test_features = te[feats]
+        probability = m.predict_proba(test_features)[:, 1]
+        del m
+        tr4 = tr.loc[tr['x4'].notna(), list(dict.fromkeys(['x4', *feats]))]
         m4 = pm._new_reg().fit(tr4[feats], tr4['x4'].clip(-15, 15))
-        parts.append(pd.DataFrame({'p_up': m.predict_proba(te[feats])[:, 1], 'exp4': m4.predict(te[feats])}, index=te.index))
+        parts.append(pd.DataFrame({'p_up': probability, 'exp4': m4.predict(test_features)}, index=te.index))
+        del m4, tr4
         log(f"[{name}] {a:%Y-%m}~ 학습 {len(tr):,}행·{tr['ticker'].nunique()}종목(첫 {tr['ts'].min():%Y-%m-%d}) → 예측 {len(te):,}행 ({time.time() - t0:.0f}s)")
     return pd.concat(parts) if parts else pd.DataFrame(columns=['p_up', 'exp4'])
 
