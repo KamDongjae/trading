@@ -117,11 +117,11 @@ def compare(books, method, state, cut):
             "entry_outcomes": error_breakdown(ranked, cut), "passes_55_profit_and_direction_order": bool(passes)}
 
 
-def choose_rules(predictions):
+def choose_rules(predictions, methods=METHODS):
     rules = {}
     for state in SCORE.STATES:
         qualified = []
-        for method in METHODS:
+        for method in methods:
             for cut in CAL.contract.pair.CUTS:
                 check = compare(predictions, method, state, cut)
                 if check["passes_55_profit_and_direction_order"]:
