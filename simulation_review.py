@@ -291,6 +291,35 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
     return answer
 
 
+def review_result_evidence(result):
+    """Keep the decision inputs and link to the full accumulated paper studies."""
+    paper = result.get("binance_funded_four_hour_paper")
+    if not isinstance(paper, dict):
+        return result
+    calibrated = paper.get("calibrated_liquid_universe", {})
+    universe = calibrated.get("calibrated_universe_paper", {})
+    joint = universe.get("joint_direction_shadow", {})
+    adaptive = joint.get("adaptive_thresholds", {})
+    summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
+                                          "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
+                                          "all_official_observations", "score_order") if key in paper}
+    summary["calibrated_liquid_universe"] = {
+        **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
+                                          "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper")
+           if key in calibrated},
+        "joint_direction_shadow": {
+            **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
+            "opportunity_filter": {key: joint["opportunity_filter"][key] for key in ("status", "overall")
+                                   if key in joint.get("opportunity_filter", {})},
+            "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
+        },
+        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime") if key in record}
+                           for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
+    }
+    summary["full_results_file"] = f"results/{result['date']}.json"
+    return {**result, "binance_funded_four_hour_paper": summary}
+
+
 def final_review_evidence(payload, *, short=False):
     result = payload["result"]
     proposal = payload["claude"]
@@ -626,6 +655,7 @@ def review(root, result, strategy_path, pending_path):
     author = status["mode"].split(":", 1)[1] if solo else "claude"
     critic = author if solo else "codex"
     note = solo_note(author, critic)
+    reviewed_result = review_result_evidence(result)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     if (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
             or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()):
@@ -647,7 +677,7 @@ def review(root, result, strategy_path, pending_path):
                        + LOSS_INSTRUCTION + " " + CODE_MAP
                        + " auto_entry_losses에서 진입 회차와 무관한 계좌 실현·미실현 및 과거 손실 관측도 "
                          "검토하고 백테스트와 계좌 근거를 구분하세요.",
-                       {"result": result, "auto_entry_losses": loss_evidence},
+                       {"result": reviewed_result, "auto_entry_losses": loss_evidence},
                        {"analysis": "string", "proposal": "string", "loss_analysis": "string",
                         "cut": "number", "entry_rule": "string"})
         if proposal["cut"] not in candidates:
@@ -697,7 +727,7 @@ def review(root, result, strategy_path, pending_path):
                     "반대·보류할 때는 이유만 쓰지 말고 반드시 같은 목적을 달성할 구체적 대안이나 해결책"
                     "(바꿀 함수·조건·기본값·검증 방법)을 함께 제시하세요. "
                     "previous_code_change가 rejected면 그 거부 사유가 이번 안에서 해결됐는지도 확인하세요. " + CODE_MAP,
-                    {"result": result, "claude": proposal, "previous_code_change": previous_code_change},
+                    {"result": reviewed_result, "claude": proposal, "previous_code_change": previous_code_change},
                     {"assessment": "string", "improvements": "string", "loss_review": "string",
                      "cut": "number", "entry_rule": "string"})
         if reply["cut"] not in candidates:
@@ -725,7 +755,7 @@ def review(root, result, strategy_path, pending_path):
                 "한 회차에 파일 하나, 바뀌는 줄 " + str(CODE_LINE_LIMIT) + "줄 이내만 가능합니다. "
                 "실거래 주문(live_trader·binance_executor), 이 검토 시스템, 데이터 파일은 대상이 아닙니다. "
                 "양측이 모두 동의한 코드 수정이 없거나 근거가 약하면 code_change와 code_target 모두 정확히 '없음'이라고 쓰세요.",
-                {"result": result, "claude": proposal, "gpt": reply, "previous_code_change": previous_code_change},
+                {"result": reviewed_result, "claude": proposal, "gpt": reply, "previous_code_change": previous_code_change},
                 {"cut": "number", "rationale": "string", "loss_plan": "string", "code_change": "string",
                  "code_target": "string",
                  "entry_rule": "string"})
