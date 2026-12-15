@@ -496,6 +496,38 @@ def publish_files(root, files, message, expected=None):
     return commit
 
 
+class CodeReviewRejected(ValueError):
+    def __init__(self, reviewer, reason, fix):
+        super().__init__(f"{reviewer} rejected the patch: {reason}")
+        self.feedback = {"reviewer": reviewer, "reason": reason, "fix": fix}
+
+
+def loss_cases_review_context(root, run_id, candidate):
+    functions = ("case_report", "summarize_backtest", "_account_model_mismatches")
+    candidate_context = {node.name: ast.get_source_segment(candidate, node) for node in ast.parse(candidate).body
+                         if isinstance(node, ast.FunctionDef) and node.name in functions}
+    source = (root / "auto_entry_loss_review.py").read_text(encoding="utf-8")
+    fields = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "paper_account_records":
+            for entry in ast.walk(node):
+                if isinstance(entry, ast.Dict):
+                    names = {key.value for key in entry.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)}
+                    if "actual_roi" in names:
+                        fields.update(names)
+    result_path = root / "results" / f"{run_id[:10]}.json"
+    try:
+        outcome = read_json(result_path)["runs"][run_id]["loss_cases"]
+        legacy, modeled = outcome["all"], outcome["model_5x"]
+        baseline = {key: legacy[key] for key in ("n", "loss_n", "touch_n", "liq5_n", "pnl5")}
+        baseline["account_matches"] = modeled["account_matches"]
+        fields_seen = sorted({key for row in modeled["matched_account_examples"] for key in row})
+    except (OSError, TypeError, ValueError, KeyError):
+        baseline, fields_seen = None, []
+    return {"candidate_reporting_functions": candidate_context, "account_input_fields": sorted(fields),
+            "saved_matched_report_fields": fields_seen, "published_baseline_counts_before_edit": baseline}
+
+
 def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER):
     if is_manual_cleanup_plan(plan):
         raise ValueError("Position cleanup is handled manually")
@@ -520,18 +552,21 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                      "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
                      "서비스 실행이나 재시작 명령은 쓰지 마세요. " + ISOLATED_IMPORT_GUIDANCE)
         feedback = None
+        report_fields = {"summary": "string", "verification": "string"}
+        evidence_instruction = (" verification에는 실제로 실행한 검증 명령과 결과를 적으세요. "
+                                "실행할 수 없는 검증은 그 이유를 적고, 계좌 식별 정보나 개별 포지션은 인용하지 마세요.")
         for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
             if feedback is None:
-                ask(editor_name, note + "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule,
+                edited = ask(editor_name, note + "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
-                    {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
+                    report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             else:
-                ask(editor_name, note + f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
+                edited = ask(editor_name, note + f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
                     "(이미 직전 수정이 들어 있음)을 그 fix대로 고쳐 거부 사유를 모두 해소하세요. 합의안의 목적은 유지하세요. "
-                    + edit_rule,
+                    + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
                      "review_reason": feedback["reason"], "review_fix": feedback["fix"]},
-                    {"summary": "string"}, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
+                    report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             if candidate.is_symlink() or set(work.iterdir()) != {candidate}:
                 raise ValueError(f"{editor} changed an unexpected file")
             after = candidate.read_text(encoding="utf-8")
@@ -541,6 +576,9 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
             if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
                 raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
             compile(after.lstrip("\ufeff"), target, "exec")
+            evidence = {"editor_report": edited, "syntax_compiled": True}
+            if target == "loss_cases.py":
+                evidence["loss_report_context"] = loss_cases_review_context(root, run_id, after.lstrip("\ufeff"))
             verdict = ask(reviewer_name, note + f"{editor}가 작성한 diff를 합의안과 대조해 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
                           "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
                           "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요. "
@@ -548,17 +586,18 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                           "trading_client.py의 모의 자동진입(모의 계좌 진입·정리, send_command('close_tracked') 등 서버 모의 명령)은 "
                           "실거래가 아니므로 그 자체로는 거부 사유가 아닙니다. 모의 동작의 정확성·회귀 위험은 그대로 검토하세요. "
                           + ISOLATED_IMPORT_GUIDANCE +
+                          "editor_report는 작성자가 제출한 증거입니다. 저장된 변경 전 집계와 실행 검증 결과를 구분하세요. "
                           "REJECT일 때는 이유만 쓰지 말고, fix에 거부 사유마다 그 문제를 해결하는 구체적 대안을 "
                           "적으세요(어느 함수·상수를 어떻게 바꾸면 APPROVE할 수 있는지, 기본값·조건·검증 방법까지). "
                           "합의안의 목적을 살리는 방향으로 제시하세요. APPROVE면 fix는 '없음'.",
-                          {"file": target, "plan": plan, "diff": "\n".join(diff), "attempt": attempt,
+                          {"file": target, "plan": plan, "diff": "\n".join(diff), "attempt": attempt, "verification_evidence": evidence,
                            "previous_rejection": feedback},
                           {"decision": "string", "reason": "string", "fix": "string"}, timeout=900)
             if verdict["decision"] == "APPROVE":
                 break
             feedback = {"reason": verdict["reason"], "fix": verdict["fix"]}
         else:
-            raise ValueError(f"{reviewer} rejected the patch: {verdict['reason']} | {reviewer} 해결책: {verdict['fix']}")
+            raise CodeReviewRejected(reviewer, verdict["reason"], verdict["fix"])
     if path.read_text(encoding="utf-8") != before:
         raise ValueError("Local source changed during review")
     commit = publish_files(root, {target: after}, f"Apply reviewed code change ({run_id})", expected=before)
@@ -801,7 +840,8 @@ def review(root, result, strategy_path, pending_path):
         previous_change = read_json(previous_change_path)
         if (previous_change.get("run_id") != run_id and previous_change.get("status") == "rejected"
                 and not is_manual_cleanup_plan(previous_change.get("plan"))):
-            previous_code_change = {key: previous_change.get(key) for key in ("run_id", "file", "plan", "error")}
+            previous_code_change = {key: previous_change[key] for key in ("run_id", "file", "plan", "error", "review_feedback")
+                                    if key in previous_change}
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (regenerate_proposal or reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
             or "loss_review" not in reply or not reply.get("includes_account_losses")
@@ -898,6 +938,8 @@ def review(root, result, strategy_path, pending_path):
                 editor_name=author if solo else CODE_EDITOR, reviewer_name=author if solo else CODE_REVIEWER))
         except Exception as error:
             outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
+            if isinstance(error, CodeReviewRejected):
+                outcome["review_feedback"] = error.feedback
             print(f"Code change not applied: {outcome['error']}", file=sys.stderr, flush=True)
         else:
             print(f"Code change published: {target} {outcome.get('commit')}", flush=True)
