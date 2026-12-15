@@ -301,6 +301,7 @@ def review_result_evidence(result):
     joint = universe.get("joint_direction_shadow", {})
     adaptive = joint.get("adaptive_thresholds", {})
     four_action = joint.get("four_action_observation", {})
+    return_scale = joint.get("return_scale_observer", {})
     rank_depth = universe.get("candidate_rank_comparison", {}).get("rank_depth_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
@@ -315,6 +316,12 @@ def review_result_evidence(result):
                                    if key in joint.get("opportunity_filter", {})},
             "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
             "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
+            "return_scale_observer": {
+                **{key: return_scale[key] for key in ("status", "revision", "overall") if key in return_scale},
+                "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "due_without_receipts", "at_55",
+                                                                 "net_delta_at_same_count_pct", "passes_forward_55_profit_and_score")}
+                              for state, detail in return_scale.get("by_regime", {}).items()},
+            },
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
         "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "policy_admissions_by_calendar",

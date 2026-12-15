@@ -15,6 +15,7 @@ import score_entry_binance_candle_joint_disagreement_paper as disagreement_paper
 import score_entry_binance_candle_joint_exclusive_paper as exclusive_paper
 import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
 import score_entry_binance_candle_joint_viability_paper as viability_paper
+import score_entry_binance_candle_return_scale_paper as return_scale_paper
 import score_entry_binance_candle_universe_calibration_paper as universe
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 
@@ -68,6 +69,10 @@ def load(parent, path=PLAN):
         result["disagreement"] = disagreement_paper.load(meta, result.get("opportunity"))
     except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
         result["disagreement_error"] = str(error)
+    try:
+        result["return_scale"] = return_scale_paper.load(meta)
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["return_scale_error"] = str(error)
     return result
 
 
@@ -146,7 +151,7 @@ def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
     db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA
-                     + disagreement_paper.SCHEMA + four_action_paper.SCHEMA)
+                     + disagreement_paper.SCHEMA + four_action_paper.SCHEMA + return_scale_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -186,7 +191,7 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     adaptive_scan = None
     opportunity_scan = None
     exclusive_scan = None
-    observations = {"viability_scan": None, "disagreement_scan": None}
+    observations = {"viability_scan": None, "disagreement_scan": None, "return_scale_scan": None}
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -218,6 +223,15 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                         observations[f"{name}_scan"] = {"status": "unavailable", "detail": str(error)}
                     finally:
                         db.execute("RELEASE shadow_observation")
+                if plan.get("return_scale") is not None:
+                    db.execute("SAVEPOINT return_scale_observation")
+                    try:
+                        observations["return_scale_scan"] = return_scale_paper.publish(db, plan["return_scale"], data, leaders, decided, now)
+                    except (KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+                        db.execute("ROLLBACK TO return_scale_observation")
+                        observations["return_scale_scan"] = {"status": "unavailable", "detail": str(error)}
+                    finally:
+                        db.execute("RELEASE return_scale_observation")
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
@@ -313,6 +327,14 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
         four_action = four_action_paper.summarize(db, revision, offered, raw_book, observed, checked)
     except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
         four_action = {"status": "unavailable", "detail": str(error)}
+    return_scale = {"status": "not_registered"}
+    if "return_scale_error" in plan:
+        return_scale = {"status": "unavailable", "detail": plan["return_scale_error"]}
+    elif plan.get("return_scale") is not None:
+        try:
+            return_scale = return_scale_paper.summarize(db, plan["return_scale"], offered, observed, checked)
+        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
+            return_scale = {"status": "unavailable", "detail": str(error)}
     trial = {"status": "not_registered"}
     if "opportunity_error" in plan:
         trial = {"status": "unavailable", "detail": plan["opportunity_error"]}
@@ -346,6 +368,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
             "four_action_observation": four_action,
+            "return_scale_observer": return_scale,
             **observations,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 

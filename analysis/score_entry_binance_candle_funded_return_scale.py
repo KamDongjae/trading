@@ -67,7 +67,7 @@ def lower_tail(boundary, mean, log_scale, skew):
     return np.where(right, 1. - mass, mass)
 
 
-def fit_return(past, offered, mode):
+def fit_distribution(past, mode):
     raw_mean, raw_log_scale = base_return(past)
     x, z, q = design(past, mode)
     weights = weighted_windows(past).to_numpy()
@@ -98,18 +98,24 @@ def fit_return(past, offered, mode):
         fitted = minimize(objective, np.zeros(len(penalty)), jac=True, method="L-BFGS-B", bounds=[(-2., 2.)] * len(penalty))
     if not fitted.success:
         raise RuntimeError(f"The {mode} funded return fit did not converge: {fitted.message}")
+    return fitted.x
+
+
+def forecast_return(offered, coefficients, mode):
     mean, log_scale = base_return(offered)
     test_x, test_z, test_q = design(offered, mode)
-    mean += test_x @ fitted.x[:loc_end]
-    log_scale += test_z @ fitted.x[loc_end:scale_end]
-    skew = test_q @ fitted.x[scale_end:]
+    loc_end = test_x.shape[1]
+    scale_end = loc_end + test_z.shape[1]
+    mean += test_x @ coefficients[:loc_end]
+    log_scale += test_z @ coefficients[loc_end:scale_end]
+    skew = test_q @ coefficients[scale_end:]
     long = 1. - lower_tail(HIGH, mean, log_scale, skew)
     short = lower_tail(LOW, mean, log_scale, skew)
     return offered.assign(calibrated_long=long, calibrated_short=short)
 
 
 def predict(past, offered):
-    calibrations = {mode: fit_return(past, offered, mode) for mode in MODES}
+    calibrations = {mode: forecast_return(offered, fit_distribution(past, mode), mode) for mode in MODES}
     calibrations["direct"] = calibration.forecast(past, offered, REGIME_MODE)
     return {key: calibration.actions(rows) for key, rows in calibrations.items()}
 
