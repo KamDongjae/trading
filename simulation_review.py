@@ -88,6 +88,7 @@ RETURN_REVIEW_FOCUS = (
     "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
     "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
     "return_scale_observer의 같은 종목·시각 양방향 점수는 비용을 넘긴 방향의 점수 순서를 보여줍니다. "
+    "return_settlement_audit에서 독립 대조된 개별 정산과 전체 4시간 승률 표본을 구분하세요. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
@@ -314,7 +315,7 @@ def review_result_evidence(result):
     summary["calibrated_liquid_universe"] = {
         **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
                                           "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper",
-                                          "market_observation_coverage")
+                                          "market_observation_coverage", "return_settlement_audit")
            if key in calibrated},
         "joint_direction_shadow": {
             **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
@@ -2185,6 +2186,39 @@ def expanded_exit_paper_snapshot(observer):
     return snapshot
 
 
+def return_settlement_snapshot(root, paper, observed):
+    joint = (paper.get("calibrated_universe_paper") or {}).get("joint_direction_shadow") or {}
+    observer = joint.get("return_scale_observer") or {}
+    if not observer.get("revision"):
+        return {"status": "not_registered"}
+    files = (root / "results" / "verification").glob("binance_return_settlement_????-??-??.json")
+    for path in sorted(files, reverse=True):
+        try:
+            audit = read_json(path)
+            if (audit["status"] != "verified" or audit["revision"] != observer["revision"]
+                    or audit["joint_revision"] != joint["revision"]
+                    or any(audit[key] != paper[key] for key in ("hold_minutes", "fee_per_side", "slippage_per_side"))):
+                continue
+            timestamps = (datetime.fromisoformat(audit[key]) for key in
+                          ("complete_at_kst", "payout_verified_at_kst", "observed_at_kst"))
+            completed, priced, checked = (stamp.replace(tzinfo=KST) if stamp.tzinfo is None else stamp for stamp in timestamps)
+            if not completed <= priced <= checked <= observed:
+                continue
+            highest = audit["highest_score"]
+            if (len(audit["funded_actions"]) != 4 or not 0 <= highest["probability"] <= 1
+                    or not math.isfinite(highest["net_pct"])
+                    or audit["highest_score_meets_55"] != (highest["probability"] >= paper["score_floor"])):
+                continue
+            fields = ("status", "revision", "signal_at_kst", "complete_at_kst", "payout_verified_at_kst",
+                      "observed_at_kst", "highest_score_meets_55")
+            return {**{key: audit[key] for key in fields}, "source": path.relative_to(root).as_posix(),
+                    "verified_action_quotes": len(audit["funded_actions"]),
+                    "highest_score": {key: highest[key] for key in ("contract", "direction", "probability", "net_pct")}}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return {"status": "awaiting_independent_settlement"}
+
+
 def calibrated_four_hour_snapshot(root, slot, outcome):
     path = root / "results" / "score_entry_binance_candle_calibrated_paper.json"
     source = path.relative_to(root).as_posix()
@@ -2274,6 +2308,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
                 "market_observation_coverage": report.get("market_observation_coverage", {"status": "awaiting_first_hour"}),
+                "return_settlement_audit": return_settlement_snapshot(root, report, observed),
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
                 "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
