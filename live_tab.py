@@ -1,23 +1,37 @@
 # -*- coding: utf-8 -*-
-"""live_tab.py — trading_client.py 의 '실전' 탭 (바이낸스 USDT-M 선물 계좌, 조회 전용)
+"""live_tab.py — trading_client.py 의 '실전' 탭 (바이낸스 USDT-M 선물 계좌 조회 + 수동 주문)
+
+⚠️ 이 파일은 실제 돈으로 주문한다.
 
 [2026-12-15 사용자 요청]
 - API 키 등록 팝업 → binance_api_key.txt 저장(첫 줄 API 키, 둘째 줄 시크릿) → 켤 때마다 자동으로 불러옴
     윈도우: D:\\binance_api_key.txt / 안드로이드: /storage/emulated/0/Documents/binance_api_key.txt
   live_trader.py 와 같은 파일·같은 형식이라 한 번 등록하면 둘 다 쓴다.
 - 깃: 윈도우는 저장소 밖이고, .gitignore 에 binance_api_key.txt 가 있어 어느 폴더에 있어도 안 올라간다.
-- 이 파일에는 주문·청산 코드가 없다(GET 조회만). 키는 화면·로그·claude_view 어디에도 쓰지 않는다.
+- 키는 화면·로그·claude_view 어디에도 쓰지 않는다.
+- 수동 주문: 시장가·격리 마진. 클라이언트 아래쪽 티커/금액/배율 칸과 롱·숏·청산 버튼을 그대로 쓰고, 확인창에서 '예'를 눌러야 나간다.
+- 자동 주문(기본 꺼짐): 바이낸스 탭 점수 판정 / 예측 탭 신호를 각각 따로 켠다. 모의 자동진입과 설정·기록이 완전히 별개.
+  신호 찾기는 trading_client.py 가 하고(모의와 같은 신호), 여기서는 실전 설정으로 주문만 한다.
+- 자동 정리: 여기서 연 포지션만 보유 시간(기본 48h)·가격 손절(기본 20%)로 청산. 클라이언트가 켜져 있어야 동작하고,
+  꺼진 사이 시간이 지났으면 켜자마자 청산. 다른 데서 연 포지션은 건드리지 않는다.
+- 설정·추적 포지션은 live_auto.cfg(JSON), 기록은 live_auto_log.csv — 둘 다 자동 push 대상이 아닌 확장자(저장소가 public).
+- 한 PC에서 클라이언트를 여러 개 켜도 하나만 실전 주문을 맡는다(로컬 포트로 잠금). 다른 기기끼리는 못 막는다.
 """
+import csv
+import json
+import math
 import os
 import re
+import socket
 import threading
 import time
 import tkinter as tk
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from tkinter import messagebox, ttk
 
 import live_trader
-from live_trader import BinanceError, BinanceFutures
+from live_trader import BinanceError, BinanceFutures, floor_step, fmt_qty
 
 KEY_SAVE_FILE = live_trader.KEY_CANDIDATES[0 if os.name == "nt" else 1]
 KST = timezone(timedelta(hours=9))
@@ -26,6 +40,14 @@ INCOME_SEC = 60          # 실현손익(요청 비용이 커서 천천히)
 ERROR_RETRY_SEC = 30
 INCOME_MAX_PAGES = 10
 AUTH_ERRORS = (-2014, -2015, -1022, -2008)   # 키·권한·IP·서명 문제 → 자동 재시도 안 함
+MAX_LEVERAGE = 20        # live_trader_gui 수동 주문과 같은 상한
+MAX_PRICE_MOVE = 0.01    # 확인창을 띄운 뒤 가격이 이만큼 넘게 움직였으면 주문 안 함
+AUTH_RETRY_SEC = 60      # 자동 정리할 포지션이 있으면 키 오류여도 이 간격으로 계속 시도
+LOCK_PORT = 47653        # 이 포트를 잡은 클라이언트만 실전 주문을 맡음(프로그램이 꺼지면 바로 풀림)
+LIQ_BLOCK_H = live_trader.LIQ_BLOCK_H
+SOURCES = {"score": "점수", "cf": "예측"}
+AUTO_DEFAULT = {"score_on": False, "cf_on": False, "margin": 30.0, "lev": 3, "max_pos": 5,
+                "hold_h": 48.0, "stop_pct": 20.0, "skip_bear_long": True, "strong_x2": False}
 REALIZED_TYPES = ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE")
 
 
@@ -60,7 +82,7 @@ def error_text(e):
         return "시크릿 키가 올바르지 않음(-1022)"
     if code == -1:
         return "바이낸스 연결 실패(네트워크 오류 또는 요청 제한)"
-    return re.sub(r"signature=\w+", "signature=***", str(e))[:160]
+    return re.sub(r"signature=\w+", "signature=***", str(e))[:300]
 
 
 def fetch_account(api):
@@ -116,12 +138,96 @@ def fetch_income(api, now=None):
     return out
 
 
+class OrderError(Exception):
+    """주문을 넣기 전에 막은 경우(사용자에게 그대로 보여줄 문구)."""
+
+
+def to_symbol(coin, symbols):
+    coin = coin.strip().upper()
+    if coin in symbols:
+        return coin
+    coin = coin.removesuffix("USDT")
+    return next((c for c in (f"{coin}USDT", f"1000{coin}USDT", f"1000000{coin}USDT", f"1M{coin}USDT")
+                 if c in symbols), None)
+
+
+def plan_order(api, coin, side, margin, lev):
+    """주문 전 확인용 계산. 거래소 설정이나 주문은 건드리지 않는다."""
+    api.load_symbols()
+    symbol = to_symbol(coin, api.symbols)
+    if not symbol:
+        raise OrderError(f"{coin}: 바이낸스 USDT 무기한 선물에 없는 코인이야.")
+    if symbol in api.positions():
+        raise OrderError(f"{symbol}: 이미 포지션이 있어. 청산한 뒤에 다시 진입해줘.")
+    avail, _ = api.usdt_balance()
+    if avail < margin * 1.05:
+        raise OrderError(f"사용가능 잔고 {avail:,.2f} USDT — 증거금 {margin:,.2f} + 수수료 여유 5%가 안 돼.")
+    info, mark = api.symbols[symbol], api.mark_price(symbol)
+    qty = floor_step(margin * lev / mark, info["step"])
+    notional = float(qty) * mark
+    if qty <= 0 or qty < info["min_qty"] or notional < info["min_notional"]:
+        raise OrderError(f"{symbol}: 주문 금액이 최소 주문({info['min_notional']:g} USDT)보다 작아. 증거금이나 배율을 올려줘.")
+    if info["max_qty"] > 0 and qty > info["max_qty"]:
+        raise OrderError(f"{symbol}: 시장가 최대 수량({fmt_qty(info['max_qty'])})을 넘어. 증거금이나 배율을 낮춰줘.")
+    return {"symbol": symbol, "side": side, "lev": lev, "qty": qty, "mark": mark,
+            "notional": notional, "margin": notional / lev}
+
+
+def _filled(res, symbol):
+    qty = float(res.get("executedQty") or 0)
+    if qty <= 0:
+        raise BinanceError(-3, f"{symbol}: 체결된 수량이 없어(상태 {res.get('status')}). 바이낸스에서 확인해줘.")
+    return qty, float(res.get("avgPrice") or 0)
+
+
+def execute_order(api, plan):
+    """plan_order 결과대로 격리·배율 설정 후 시장가 진입. (체결 수량, 평균가) 반환."""
+    symbol, long_ = plan["symbol"], plan["side"] == "long"
+    if abs(api.mark_price(symbol) / plan["mark"] - 1) > MAX_PRICE_MOVE:
+        raise OrderError(f"{symbol}: 확인하는 사이 가격이 {MAX_PRICE_MOVE:.0%} 넘게 움직여서 주문 안 넣었어. 다시 눌러줘.")
+    if symbol in api.positions():
+        raise OrderError(f"{symbol}: 그 사이 포지션이 생겨서 주문 안 넣었어.")
+    api.load_position_mode()
+    api.set_margin_type(symbol, "ISOLATED")
+    real = api.set_leverage(symbol, plan["lev"])
+    if real != plan["lev"]:
+        raise OrderError(f"{symbol}: {plan['lev']}배는 안 되고 {real}배까지 가능해. 주문 안 넣었어.")
+    return _filled(api.market_order(symbol, "BUY" if long_ else "SELL", fmt_qty(plan["qty"]),
+                                    position_side="LONG" if long_ else "SHORT"), symbol)
+
+
+def execute_close(api, symbol, side):
+    """지금 거래소에 있는 수량 전량을 reduce-only 시장가로 청산. (체결 수량, 평균가) 반환."""
+    api.load_position_mode()
+    pos = next((p for p in api.positions().get(symbol, []) if p["side"] == side.upper()), None)
+    if pos is None:
+        raise OrderError(f"{symbol}: 포지션이 이미 없어.")
+    return _filled(api.market_order(symbol, "SELL" if side == "long" else "BUY", fmt_qty(Decimal(str(pos["qty"]))),
+                                    position_side=side.upper(), reduce_only=True), symbol)
+
+
+def bot_running():
+    """실전 봇(live_trader)이 이 기기에서 돌고 있나 — 같은 점수 신호로 두 번 사지 않게."""
+    try:
+        with open(live_trader.LOCK_FILE) as f:
+            return live_trader._pid_alive(int(f.read().strip() or 0))
+    except (OSError, ValueError):
+        return False
+
+
+def exit_text(hold_h, stop_pct):
+    parts = ([f"{hold_h:g}시간 뒤"] if hold_h else []) + ([f"가격 {stop_pct:g}% 역행 시"] if stop_pct else [])
+    if not parts:
+        return "자동 정리 없음 — 직접 청산해야 해."
+    return " 또는 ".join(parts) + " 자동 정리 (클라이언트가 켜져 있을 때만)"
+
+
 def _price(v):
     return f"{v:.6g}" if v else "-"
 
 
 class LivePanel(tk.Frame):
-    def __init__(self, root, font_size):
+    def __init__(self, root, font_size, data_dir, ticker_entry, amount_entry, lev_entry):
         super().__init__(root)
         self.root = root
         self.fs = font_size
@@ -133,7 +239,23 @@ class LivePanel(tk.Frame):
         self._next_at = 0.0
         self._income_at = 0.0
         self._dlg = None
+        self._ordering = False   # 주문·청산 하나가 끝날 때까지 다음 주문을 막음(중복 클릭 방지)
+        self._positions = {}     # "심볼|방향" -> 포지션
+        self._ticker_entry, self._amount_entry, self._lev_entry = ticker_entry, amount_entry, lev_entry
+        self._state_file = os.path.join(data_dir, "live_auto.cfg")
+        self._log_file = os.path.join(data_dir, "live_auto_log.csv")
+        self.cfg = dict(AUTO_DEFAULT)
+        self._tracked = {}       # "심볼|방향" -> {t, hold_h, stop_pct, src, entry}: 여기서 연 포지션
+        self._liq = {}           # "심볼|방향" -> 강제청산으로 사라진 시각
+        self._signals = []       # 주문 차례를 기다리는 자동 신호
+        self._closing = set()
+        self._picked = None
+        self._close_retry = {}
+        self._lock_sock = None
+        self._lock_try_at = 0.0
+        self._state_ok = False
         self._build()
+        self._own()
         self.reload_keys()
         self.root.after(500, self._tick)
 
@@ -142,7 +264,7 @@ class LivePanel(tk.Frame):
         f, fb = ("Arial", self.fs), ("Arial", self.fs, "bold")
         top = tk.Frame(self)
         top.pack(side="top", fill="x")
-        tk.Label(top, text="실전 · 바이낸스 USDT 선물 (조회 전용)", font=fb, fg="#b36b00").pack(side="left", padx=4)
+        tk.Label(top, text="실전 · 바이낸스 USDT 선물", font=fb, fg="#b36b00").pack(side="left", padx=4)
         tk.Button(top, text="API 키 등록", font=fb, bg="#b36b00", fg="white", padx=8, pady=2,
                   command=self.open_key_dialog).pack(side="left", padx=4, pady=2)
         tk.Button(top, text="새로고침", font=f, padx=6, pady=2, command=self.refresh_now).pack(side="left", padx=2)
@@ -160,10 +282,17 @@ class LivePanel(tk.Frame):
             box.grid_columnconfigure(i % 3, weight=1)
             self.summary[k] = v
 
+        self.btn_auto = tk.Button(self, font=fb, fg="white", padx=8, pady=2, command=self.open_auto_dialog)
+        self.btn_auto.pack(side="top", fill="x", padx=4, pady=2)
+        self.order_info = tk.Label(self, text="아래 실전 롱·숏·청산 버튼 = 실제 주문 (시장가 · 격리 마진)",
+                                   anchor="w", font=f, fg="#555555")
+        self.order_info.pack(side="top", fill="x", padx=4)
+
         self.pos_title = tk.Label(self, text="포지션", anchor="w", font=fb)
         self.pos_title.pack(side="top", fill="x", padx=4)
         self.pos_tree = self._tree((("코인", 100), ("방향", 50), ("배율", 80), ("증거금", 80), ("미실현", 80),
-                                    ("증거금 대비", 80), ("진입가", 85), ("현재가", 85), ("청산가", 85)), 10, True)
+                                    ("증거금 대비", 80), ("진입가", 85), ("현재가", 85), ("청산가", 85), ("자동 정리", 130)), 10, True)
+        self.pos_tree.bind("<<TreeviewSelect>>", self._pos_selected)
         tk.Label(self, text="최근 7일 정리 내역 (수수료·펀딩 제외)", anchor="w", font=fb).pack(side="top", fill="x", padx=4)
         self.closed_tree = self._tree((("시각", 120), ("코인", 120), ("실현손익", 120)), 6, False)
 
@@ -190,12 +319,16 @@ class LivePanel(tk.Frame):
             v.config(text="-", fg="black")
         for t in (self.pos_tree, self.closed_tree):
             t.delete(*t.get_children())
+        self._positions = {}
         self.pos_title.config(text="포지션")
 
     # ── 조회 ──
     def set_active(self, on):
-        """탭이 보일 때만 바이낸스에 조회한다."""
+        """탭이 보이거나, 자동 정리할 포지션이 있을 때만 바이낸스에 조회한다."""
         self.active = on
+
+    def _watching(self):
+        return bool(self._tracked) and self._lock_sock is not None
 
     def reload_keys(self):
         self._gen += 1
@@ -217,19 +350,23 @@ class LivePanel(tk.Frame):
         self._next_at = self._income_at = 0.0
 
     def _tick(self):
+        # 확인창이 떠 있는 동안에도 자동 정리가 멈추지 않게 다음 차례부터 예약
+        self.root.after(500, self._tick)
         try:
+            if self._lock_sock is None:
+                self._own()
             while self._results:
                 handler, args = self._results.pop(0)
                 handler(*args)
             now = time.monotonic()
-            if self.active and self.api is not None and not self._busy and now >= self._next_at:
+            if (self.active or self._watching()) and self.api is not None and not self._busy and now >= self._next_at:
                 self._busy = True
-                with_income = now >= self._income_at
+                with_income = self.active and now >= self._income_at
                 threading.Thread(target=self._worker, args=(self._gen, self.api, with_income), daemon=True).start()
+            if self._signals and not self._ordering:
+                self._next_signal()
         except Exception as e:
             print(f"실전 탭 갱신 실패: {error_text(e)}")
-        finally:
-            self.root.after(500, self._tick)
 
     def _worker(self, gen, api, with_income):
         acc = income = err = None
@@ -248,6 +385,7 @@ class LivePanel(tk.Frame):
         now = time.monotonic()
         self._next_at = now + ERROR_RETRY_SEC     # 아래 표시 중 예외가 나도 0.5초마다 재조회하지 않게 먼저 잡아둠
         if acc:
+            self._manage(acc["positions"])
             self._show_account(acc)
         if income:
             self._income_at = now + INCOME_SEC
@@ -256,7 +394,7 @@ class LivePanel(tk.Frame):
             self._next_at = now + REFRESH_SEC
             self._set_info(f"정상 · {datetime.now():%H:%M:%S} 갱신 · {REFRESH_SEC}초마다")
         elif getattr(err, "code", None) in AUTH_ERRORS:
-            self._next_at = float("inf")
+            self._next_at = now + AUTH_RETRY_SEC if self._watching() else float("inf")
             self._clear()
             self._set_info(error_text(err) + " — 고친 뒤 '새로고침'", True)
         else:
@@ -272,14 +410,17 @@ class LivePanel(tk.Frame):
         self._put("upnl", a["upnl"], True)
         self.pos_title.config(text=f"포지션 ({len(a['positions'])})")
         t = self.pos_tree
+        selected = t.selection()      # 10초마다 표를 다시 그려도 고른 줄은 유지
         t.delete(*t.get_children())
-        for p in a["positions"]:
+        self._positions = {f"{p['symbol']}|{p['side']}": p for p in a["positions"]}
+        for iid, p in self._positions.items():
             lev = f"{'격리' if p['isolated'] else '교차'} {p['lev']}x" if p["lev"] else "-"
-            t.insert("", "end", tags=("up" if p["upnl"] >= 0 else "down",), values=[
+            t.insert("", "end", iid=iid, tags=("up" if p["upnl"] >= 0 else "down",), values=[
                 p["symbol"], "롱" if p["side"] == "long" else "숏", lev,
                 f"{p['margin']:,.2f}" if p["margin"] else "-", f"{p['upnl']:+,.2f}",
                 f"{p['roi']:+.1f}%" if p["roi"] is not None else "-",
-                _price(p["entry"]), _price(p["mark"]), _price(p["liq"])])
+                _price(p["entry"]), _price(p["mark"]), _price(p["liq"]), self._exit_cell(iid)])
+        t.selection_set([i for i in selected if i in self._positions])
 
     def _show_income(self, r):
         suffix = " (일부)" if r["partial"] else ""
@@ -290,6 +431,424 @@ class LivePanel(tk.Frame):
         for when, symbol, v in r["closed"][:100]:
             t.insert("", "end", tags=("up" if v >= 0 else "down",),
                      values=[f"{when:%m-%d %H:%M}", symbol, f"{v:+,.2f}"])
+
+    def _exit_cell(self, key):
+        t = self._tracked.get(key)
+        if t is None:
+            return "안 함"
+        parts = [f"{datetime.fromtimestamp(t['t'] + t['hold_h'] * 3600):%m-%d %H:%M}"] if t["hold_h"] else []
+        if t["stop_pct"]:
+            parts.append(f"-{t['stop_pct']:g}%")
+        return " / ".join(parts) or "안 함"
+
+    # ── 저장·잠금 ──
+    def _own(self):
+        """이 클라이언트가 실전 주문 담당인지. 처음 잡았을 때 저장된 설정·포지션을 읽는다."""
+        if self._lock_sock is not None:
+            return True
+        now = time.monotonic()
+        if now < self._lock_try_at:
+            return False
+        self._lock_try_at = now + 5
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", LOCK_PORT))
+        except OSError:
+            sock.close()
+            self._refresh_auto_button()
+            return False
+        self._lock_sock = sock
+        self._load_state()
+        self._refresh_auto_button()
+        return True
+
+    def _load_state(self):
+        try:
+            if os.path.exists(self._state_file):
+                with open(self._state_file, encoding="utf-8") as f:
+                    d = json.load(f)
+                self.cfg.update({k: v for k, v in d["cfg"].items() if k in AUTO_DEFAULT})
+                self._tracked, self._liq = d["tracked"], d["liq"]
+            self._state_ok = True
+        except Exception as e:
+            # 추적 포지션을 잃지 않게 덮어쓰지 않고 실전 주문을 막는다
+            print(f"실전 자동주문 설정 읽기 실패: {e}")
+            self._set_order_info(f"{self._state_file} 읽기 실패 — 실전 진입을 막았어. 파일을 확인해줘.", "#e04040")
+
+    def _save_state(self):
+        live_trader.atomic_write_json(self._state_file,
+                                      {"cfg": self.cfg, "tracked": self._tracked, "liq": self._liq})
+
+    def _try_save(self):
+        try:
+            self._save_state()
+        except OSError as e:
+            print(f"실전 자동주문 상태 저장 실패: {e}")
+
+    def _log(self, src, what, status, msg):
+        try:
+            new = not os.path.exists(self._log_file)
+            with open(self._log_file, "a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(("time", "source", "target", "status", "message"))
+                w.writerow((f"{datetime.now():%Y-%m-%d %H:%M:%S}", src, what, status, msg))
+        except OSError as e:
+            print(f"실전 주문 기록 실패: {e}")
+
+    def _set_order_info(self, text, color="#555555"):
+        self.order_info.config(text=f"{datetime.now():%H:%M:%S} {text}", fg=color)
+
+    # ── 주문 공통 ──
+    def _order_ready(self):
+        """수동 주문을 시작해도 되면 현재 API."""
+        why = None
+        if self.api is None:
+            why = "먼저 실전 탭에서 API 키를 등록해줘."
+        elif not self._own():
+            why = "다른 클라이언트 창이 실전 주문을 맡고 있어. 그 창에서 하거나, 그 창을 끄고 5초 뒤에 다시 해줘."
+        elif self._ordering:
+            why = "앞 주문을 처리 중이야. 잠깐 뒤에 다시 눌러줘."
+        if why:
+            messagebox.showwarning("실전 주문", why)
+            return None
+        return self.api
+
+    def _order_end(self, text, color="#555555"):
+        self._ordering = False
+        self._after_order(text, color)
+
+    def _after_order(self, text, color):
+        self._set_order_info(text, color)
+        self._gen += 1                            # 주문 전에 시작한 조회 결과는 버리고 바로 다시 조회
+        self._busy = False
+        self._next_at = self._income_at = 0.0
+
+    def _order_run(self, fn, args, done):
+        """fn(*args) 를 백그라운드에서 돌리고 화면 스레드에서 done(결과, 오류)."""
+        def work():
+            res = err = None
+            try:
+                res = fn(*args)
+            except Exception as e:
+                err = e
+            self._results.append((done, (res, err)))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _why(err):
+        return str(err) if isinstance(err, OrderError) else error_text(err)
+
+    def _place(self, api, plan, src):
+        """추적 목록에 먼저 저장하고 주문 — 주문 직후 프로그램이 꺼져도 자동 정리를 잊지 않게."""
+        key = f"{plan['symbol']}|{plan['side']}"
+        what = f"{plan['symbol']} {'롱' if plan['side'] == 'long' else '숏'}"
+        self._tracked[key] = {"t": time.time(), "hold_h": self.cfg["hold_h"], "stop_pct": self.cfg["stop_pct"],
+                              "src": src, "entry": None}
+        try:
+            self._save_state()
+        except OSError as e:
+            self._tracked.pop(key, None)
+            self._entry_done(src, what, key, None, OrderError(f"상태 파일 저장 실패({e.strerror}) — 주문 안 넣었어."))
+            return
+        self._set_order_info(f"[{src}] {what} 주문 중...", "#b36b00")
+        self._order_run(execute_order, (api, plan),
+                        lambda res, err: self._entry_done(src, what, key, res, err, plan))
+
+    def _entry_done(self, src, what, key, res, err, plan=None):
+        if err is None:
+            qty, price = res
+            if key in self._tracked:
+                self._tracked[key]["entry"] = price or None
+            self._try_save()
+            msg = f"수량 {qty:g} · 평균가 {_price(price)} · {plan['lev']}배 · 증거금 약 {plan['margin']:,.2f}"
+            self._log(src, what, "진입", msg)
+            self._order_end(f"[{src}] {what} 진입 체결 · {msg}", "#2fa84f")
+            return
+        # OrderError·거래소 거절이면 주문이 없는 게 확실 → 추적 해제. 그 외(체결 여부 모름)는 남겨 두고 실제 포지션으로 판단
+        unknown = not isinstance(err, OrderError) and getattr(err, "code", -3) == -3
+        if not unknown:
+            self._tracked.pop(key, None)
+            self._try_save()
+        title = f"{what} 진입 {'결과 확인 필요' if unknown else '실패'}"
+        self._log(src, what, "확인 필요" if unknown else "실패", self._why(err))
+        self._order_end(f"[{src}] {title}: {self._why(err)}", "#e04040")
+        if src == "수동":
+            messagebox.showerror(title, self._why(err))
+
+    # ── 수동 주문 (클라이언트 아래쪽 입력칸·버튼) ──
+    def _pos_selected(self, event=None):
+        """포지션 줄을 누르면 아래 티커 칸에 채움."""
+        selected = self.pos_tree.selection()
+        p = self._positions.get(selected[0]) if selected else None
+        if p is not None and self._picked != selected[0]:
+            self._ticker_entry.delete(0, tk.END)
+            self._ticker_entry.insert(0, p["symbol"].removesuffix("USDT"))
+        self._picked = selected[0] if selected else None
+
+    def request_order(self, side):
+        coin = self._ticker_entry.get().strip().upper()
+        try:
+            margin, lev = float(self._amount_entry.get()), int(self._lev_entry.get())
+        except ValueError:
+            margin = lev = 0
+        if not coin or not math.isfinite(margin) or margin <= 0 or not 1 <= lev <= MAX_LEVERAGE:
+            messagebox.showwarning("실전 주문", f"티커, 금액(0보다 큰 숫자), 배율(1~{MAX_LEVERAGE} 정수)을 확인해줘.")
+            return
+        api = self._order_ready()
+        if api is None:
+            return
+        if not self._state_ok:
+            messagebox.showerror("실전 주문", f"{self._state_file} 을 못 읽어서 진입을 막았어. 파일을 확인해줘.")
+            return
+        self._ordering = True
+        self._set_order_info(f"{coin} 주문 확인 중...", "#b36b00")
+        self._order_run(plan_order, (api, coin, side, margin, lev),
+                        lambda plan, err: self._confirm_order(api, plan, err))
+
+    def _confirm_order(self, api, plan, err):
+        if err is not None:
+            self._order_end(f"주문 안 함: {self._why(err)}", "#e04040")
+            messagebox.showerror("주문 안 함", self._why(err))
+            return
+        name = "롱" if plan["side"] == "long" else "숏"
+        ok = messagebox.askyesno(
+            "실전 주문 확인",
+            f"⚠️ 실제 돈으로 나가는 주문이야.\n\n{plan['symbol']} {name} · {plan['lev']}배 · 격리 · 시장가\n"
+            f"증거금 약 {plan['margin']:,.2f} USDT (주문 금액 {plan['notional']:,.2f} USDT)\n"
+            f"수량 {fmt_qty(plan['qty'])} · 현재가 {_price(plan['mark'])}\n\n"
+            f"{exit_text(self.cfg['hold_h'], self.cfg['stop_pct'])}\n주문할까?", icon="warning", default=messagebox.NO)
+        if not ok or api is not self.api:
+            self._order_end("주문 취소함")
+            return
+        self._place(api, plan, "수동")
+
+    def request_close(self):
+        coin = self._ticker_entry.get().strip().upper()
+        symbol = to_symbol(coin, {p["symbol"] for p in self._positions.values()}) if coin else None
+        keys = [k for k, p in self._positions.items() if p["symbol"] == symbol]
+        if len(keys) > 1:      # 헤지 모드로 롱·숏을 둘 다 들고 있으면 표에서 고른 쪽
+            keys = [k for k in keys if k in self.pos_tree.selection()]
+        if len(keys) != 1:
+            messagebox.showinfo("실전 청산", "청산할 실전 포지션을 표에서 누르거나 티커 칸에 넣어줘.")
+            return
+        key = keys[0]
+        p = self._positions[key]
+        api = self._order_ready()
+        if api is None:
+            return
+        name = "롱" if p["side"] == "long" else "숏"
+        if not messagebox.askyesno(
+                "실전 청산 확인",
+                f"⚠️ 실제 포지션을 시장가로 전량 청산해.\n\n{p['symbol']} {name} · 수량 {p['qty']:g}\n"
+                f"미실현 손익 약 {p['upnl']:+,.2f} USDT\n\n청산할까?", icon="warning", default=messagebox.NO) \
+                or api is not self.api:
+            return
+        if key in self._closing:
+            messagebox.showinfo("실전 청산", "이미 청산 중이야.")
+            return
+        self._close(key, "수동", "사용자 청산")
+
+    # ── 청산·자동 정리 ──
+    def _close(self, key, src, why):
+        symbol, side = key.split("|")
+        self._closing.add(key)
+        self._set_order_info(f"[{src}] {symbol} 청산 중... ({why})", "#b36b00")
+        self._order_run(execute_close, (self.api, symbol, side), lambda res, err: self._close_done(key, src, why, res, err))
+
+    def _close_done(self, key, src, why, res, err):
+        symbol, side = key.split("|")
+        what = f"{symbol} {'롱' if side == 'long' else '숏'}"
+        self._closing.discard(key)
+        if err is None:
+            self._tracked.pop(key, None)
+            self._try_save()
+            msg = f"{why} · 수량 {res[0]:g} · 평균가 {_price(res[1])}"
+            self._log(src, what, "청산", msg)
+            self._after_order(f"[{src}] {what} 청산 체결 · {msg}", "#2fa84f")
+            return
+        self._close_retry[key] = time.time() + 60
+        self._log(src, what, "청산 실패", f"{why} · {self._why(err)}")
+        self._after_order(f"[{src}] {what} 청산 실패: {self._why(err)}", "#e04040")
+        if src == "수동":
+            messagebox.showerror(f"{what} 청산 실패", self._why(err))
+
+    def _manage(self, positions):
+        """방금 조회한 실제 포지션으로 추적 목록을 맞추고, 시간·손절에 걸린 것을 청산한다."""
+        if self._lock_sock is None:
+            return
+        now, live, changed = time.time(), {f"{p['symbol']}|{p['side']}": p for p in positions}, False
+        for key, t in list(self._tracked.items()):
+            if key in self._closing:
+                continue
+            p = live.get(key)
+            if p is None:     # 조회 누락일 수 있으니 90초 넘게 3번 연속 안 보여야 지움
+                t["miss"] = t.get("miss", 0) + 1
+                t.setdefault("miss_at", now)
+                if t["miss"] >= 3 and now - t["miss_at"] >= 90:
+                    del self._tracked[key]
+                    changed = True
+                    liquidated = (t.get("roi") or 0) <= -live_trader.LIQ_DETECT_PCT
+                    if liquidated:
+                        self._liq[key] = now
+                    self._log("정리", key, "사라짐", "강제청산으로 봄" if liquidated else "다른 곳에서 청산된 것으로 봄")
+                continue
+            t.pop("miss", None)
+            t.pop("miss_at", None)
+            t["roi"] = p["roi"]
+            if not t["entry"]:
+                t["entry"] = p["entry"]
+                changed = True
+            elif abs(p["entry"] / t["entry"] - 1) > 0.001:
+                del self._tracked[key]
+                changed = True
+                msg = "진입가가 바뀜(다른 곳에서 추가·재진입) → 자동 정리 안 함"
+                self._log("정리", key, "추적 해제", msg)
+                self._set_order_info(f"{key.split('|')[0]} {msg}", "#e04040")
+                continue
+            gain = (p["mark"] / p["entry"] - 1) * (100 if p["side"] == "long" else -100)
+            why = None
+            if t["stop_pct"] and gain <= -t["stop_pct"]:
+                why = f"손절({gain:.1f}%)"
+            elif t["hold_h"] and now - t["t"] >= t["hold_h"] * 3600:
+                why = f"{t['hold_h']:g}시간 경과"
+            if why and now >= self._close_retry.get(key, 0):
+                self._close(key, "자동 정리", why)
+        if changed:
+            self._try_save()
+
+    # ── 자동 주문 (신호는 trading_client 가 넘겨줌) ──
+    def auto_on(self, source):
+        return bool(self.cfg[f"{source}_on"]) and self.api is not None and self._lock_sock is not None and self._state_ok
+
+    def auto_signal(self, source, ticker, side, block="", strong=False):
+        """새 신호 하나. block 이 있으면(상장일·레짐 등 클라이언트 필터) 기록만 하고 건너뛴다."""
+        if block:
+            self._auto_skip(source, ticker, side, block)
+        else:
+            self._signals.append((time.time(), source, ticker, side, strong))
+
+    def _auto_skip(self, source, ticker, side, why):
+        what = f"{ticker} {'롱' if side == 'long' else '숏'}"
+        self._log(SOURCES[source], what, "건너뜀", why)
+        self._set_order_info(f"[{SOURCES[source]}] {what} 건너뜀: {why}")
+
+    def _next_signal(self):
+        at, source, ticker, side, strong = self._signals.pop(0)
+        why = None
+        if not self.auto_on(source):
+            why = "실전 자동주문 꺼짐"
+        elif time.time() - at > live_trader.MAX_SIGNAL_AGE_MIN * 60:
+            why = "신호가 오래됨"
+        elif sum(t["src"] != "수동" for t in self._tracked.values()) >= self.cfg["max_pos"]:
+            why = f"자동 포지션 최대 {self.cfg['max_pos']}개"
+        elif bot_running():
+            why = "실전 봇(live_trader)이 켜져 있음 — 중복 주문 방지"
+        if why:
+            self._auto_skip(source, ticker, side, why)
+            return
+        api, margin = self.api, self.cfg["margin"] * (2 if strong and self.cfg["strong_x2"] else 1)
+        self._ordering = True
+
+        def planned(plan, err):
+            if err is None and api is self.api and self.auto_on(source):
+                until = self._liq.get(f"{plan['symbol']}|{side}", 0) + LIQ_BLOCK_H * 3600
+                if until <= time.time():
+                    self._place(api, plan, SOURCES[source])
+                    return
+                err = OrderError(f"강제청산 후 {LIQ_BLOCK_H:g}h 차단(~{datetime.fromtimestamp(until):%m-%d %H:%M})")
+            self._ordering = False
+            self._auto_skip(source, ticker, side, self._why(err) if err else "실전 자동주문 꺼짐")
+        self._order_run(plan_order, (api, ticker, side, margin, self.cfg["lev"]), planned)
+
+    def _refresh_auto_button(self):
+        if self._lock_sock is None:
+            self.btn_auto.config(text="다른 클라이언트 창이 실전 주문 담당 중", bg="#888888")
+            return
+        c = self.cfg
+        on = c["score_on"] or c["cf_on"]
+        text = f"실전 자동주문 설정 · 점수 {'ON' if c['score_on'] else 'OFF'} · 예측 {'ON' if c['cf_on'] else 'OFF'}"
+        if on:
+            text += f" · {c['margin']:g} USDT × {c['lev']}배 · 최대 {c['max_pos']}개"
+        self.btn_auto.config(text=text, bg="#c0392b" if on else "#555555")
+
+    def open_auto_dialog(self):
+        if not self._own() or not self._state_ok:
+            messagebox.showwarning("실전 자동주문", "다른 클라이언트 창이 실전 주문을 맡고 있거나, 설정 파일을 못 읽었어.")
+            return
+        if self._dlg is not None and self._dlg.winfo_exists():
+            self._dlg.lift()
+            return
+        f, fb = ("Arial", self.fs), ("Arial", self.fs, "bold")
+        dlg = self._dlg = tk.Toplevel(self.root)
+        dlg.title("실전 자동주문 설정 (바이낸스 USDT 선물)")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        body = tk.Frame(dlg, padx=14, pady=12)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="⚠️ 켜면 확인창 없이 실제 돈으로 주문해. 모의 자동진입 설정과는 완전히 별개야.",
+                 font=fb, fg="#c0392b").pack(anchor="w", pady=(0, 6))
+        flags = {}
+        for k, text in (("score_on", "실전 · 점수 자동주문 (바이낸스 탭 롱/숏 판정)"),
+                        ("cf_on", "실전 · 예측 자동주문 (예측 탭 진입 신호)"),
+                        ("skip_bear_long", "하락장이면 롱 안 함"),
+                        ("strong_x2", "강한 숏(4h예상 -1% 이하)은 증거금 2배")):
+            flags[k] = tk.BooleanVar(value=bool(self.cfg[k]))
+            tk.Checkbutton(body, text=text, variable=flags[k], font=fb if k.endswith("_on") else f).pack(anchor="w")
+        grid = tk.Frame(body)
+        grid.pack(anchor="w", pady=6)
+        nums = {}
+        for i, (k, text) in enumerate((("margin", "1회 증거금 (USDT)"), ("lev", f"배율 (1~{MAX_LEVERAGE})"),
+                                       ("max_pos", "자동 포지션 최대 개수"),
+                                       ("hold_h", "몇 시간 뒤 자동 정리 (0 = 안 함)"),
+                                       ("stop_pct", "가격 몇 % 역행하면 손절 (0 = 안 함)"))):
+            tk.Label(grid, text=text, font=f).grid(row=i, column=0, sticky="w", pady=2)
+            nums[k] = tk.StringVar(value=f"{self.cfg[k]:g}")
+            tk.Entry(grid, textvariable=nums[k], width=8, font=f).grid(row=i, column=1, padx=6)
+        tk.Label(body, justify="left", anchor="w", font=f, fg="#555555",
+                 text="· 자동 정리·손절은 새로 여는 포지션부터 적용되고, 수동 실전 주문에도 똑같이 적용돼.\n"
+                      "· 클라이언트가 꺼져 있으면 진입도 정리도 안 해. 다시 켜면 이어서 관리해.\n"
+                      "· 폰과 PC 중 한 곳에서만 켜줘. 둘 다 켜면 주문이 두 번 나갈 수 있어.").pack(anchor="w", pady=4)
+        btns = tk.Frame(body)
+        btns.pack(pady=(6, 0))
+        tk.Button(btns, text="저장", font=fb, bg="#2fa84f", fg="white", padx=14,
+                  command=lambda: self._save_auto(dlg, flags, nums)).pack(side="left", padx=4)
+        tk.Button(btns, text="취소", font=f, padx=10, command=dlg.destroy).pack(side="left", padx=4)
+
+    def _save_auto(self, dlg, flags, nums):
+        try:
+            new = {k: float(v.get()) for k, v in nums.items()}
+            ok = (all(map(math.isfinite, new.values())) and new["margin"] > 0 and new["hold_h"] >= 0
+                  and 0 <= new["stop_pct"] < 100 and 1 <= new["lev"] <= MAX_LEVERAGE and new["max_pos"] >= 1
+                  and new["lev"].is_integer() and new["max_pos"].is_integer())
+        except ValueError:
+            ok = False
+        if not ok:
+            messagebox.showwarning("입력 오류", "숫자를 확인해줘. 배율과 최대 개수는 정수야.", parent=dlg)
+            return
+        new.update(lev=int(new["lev"]), max_pos=int(new["max_pos"]), **{k: bool(v.get()) for k, v in flags.items()})
+        if new["score_on"] or new["cf_on"]:
+            if self.api is None:
+                messagebox.showwarning("실전 자동주문", "먼저 API 키를 등록해줘.", parent=dlg)
+                return
+            total = new["margin"] * new["max_pos"] * (2 if new["strong_x2"] else 1)
+            which = " + ".join(n for k, n in SOURCES.items() if new[f"{k}_on"])
+            if not messagebox.askyesno(
+                    "실전 자동주문 켜기",
+                    f"⚠️ 앞으로 {which} 신호가 새로 뜨면 묻지 않고 실제 주문을 넣어.\n\n"
+                    f"1회 증거금 {new['margin']:g} USDT × {new['lev']}배 · 최대 {new['max_pos']}개 (증거금 합계 최대 {total:,.0f} USDT)\n"
+                    f"{exit_text(new['hold_h'], new['stop_pct'])}\n\n켤까?",
+                    icon="warning", default=messagebox.NO, parent=dlg):
+                return
+        old, self.cfg = self.cfg, new
+        try:
+            self._save_state()
+        except OSError as e:
+            self.cfg = old
+            messagebox.showerror("저장 실패", f"{self._state_file}\n{e.strerror}", parent=dlg)
+            return
+        self._refresh_auto_button()
+        dlg.destroy()
 
     # ── API 키 등록 팝업 ──
     def open_key_dialog(self):
@@ -372,4 +931,9 @@ class LivePanel(tk.Frame):
             messagebox.showerror("저장 실패", f"{KEY_SAVE_FILE}\n{e.strerror}", parent=dlg)
             return
         dlg.destroy()
+        if self._lock_sock is not None and self._state_ok and (self.cfg["score_on"] or self.cfg["cf_on"]):
+            self.cfg.update(score_on=False, cf_on=False)      # 계좌가 바뀌었을 수 있으니 자동주문은 다시 켜게
+            self._try_save()
+            self._refresh_auto_button()
+            self._set_order_info("API 키가 바뀌어서 실전 자동주문을 껐어. 필요하면 다시 켜줘.", "#b36b00")
         self.reload_keys()
