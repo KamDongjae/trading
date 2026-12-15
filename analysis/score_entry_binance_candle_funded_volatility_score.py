@@ -54,16 +54,17 @@ def tails(distribution, long_barrier, short_barrier):
     return 1. - mass[np.searchsorted(values, long_barrier, side="right")], mass[np.searchsorted(values, short_barrier)]
 
 
-def fit_and_score(training, validation, offered):
+def fit_and_score(training, validation, offered, *, features=FEATURES):
     if training.empty or validation.empty or offered.empty:
         raise ValueError("Each fold needs separate return fitting, calibration and exact-price validation")
     model = HistGradientBoostingRegressor(max_iter=85, max_leaf_nodes=15, min_samples_leaf=60, l2_regularization=3.,
                                           early_stopping=False, random_state=24)
     scale = training.return_scale
-    model.fit(training[list(FEATURES)], (proxy_return(training) / scale).clip(-8, 8), sample_weight=weights(training))
-    residual = proxy_return(validation) / validation.return_scale - model.predict(validation[list(FEATURES)])
+    columns = list(features)
+    model.fit(training[columns], (proxy_return(training) / scale).clip(-8, 8), sample_weight=weights(training))
+    residual = proxy_return(validation) / validation.return_scale - model.predict(validation[columns])
     reference = validation.assign(residual=residual)
-    estimate = pd.Series(model.predict(offered[list(FEATURES)]), index=offered.index)
+    estimate = pd.Series(model.predict(offered[columns]), index=offered.index)
     long_barrier = COST_UP / offered.return_scale - estimate
     short_barrier = -COST_UP / offered.return_scale - estimate
     pool_up, pool_down = tails(empirical_cdf(reference), long_barrier, short_barrier)

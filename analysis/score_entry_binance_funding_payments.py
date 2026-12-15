@@ -52,7 +52,7 @@ def fetch_events(contract, start, end):
                 raise
 
 
-def mark_open(contract, stamp):
+def mark_candle(contract, stamp):
     minute = stamp.floor("min")
     if stamp - minute > pd.Timedelta(seconds=1):
         raise ValueError("A missing settlement mark falls outside the first second of its minute")
@@ -63,10 +63,21 @@ def mark_open(contract, stamp):
     bars = response.json()
     if not isinstance(bars, list) or len(bars) != 1 or bars[0][0] != start or bars[0][6] != start + 59_999:
         raise ValueError("The mark candle does not match the settlement minute")
-    value = float(bars[0][1])
+    return bars[0]
+
+
+def mark_open(contract, stamp):
+    value = float(mark_candle(contract, stamp)[1])
     if not np.isfinite(value) or value <= 0.:
         raise ValueError("The settlement-minute mark candle has an invalid open")
     return value
+
+
+def mark_range(contract, stamp):
+    open_price, high, low, close = map(float, mark_candle(contract, stamp)[1:5])
+    if not np.isfinite([open_price, high, low, close]).all() or not 0. < low <= min(open_price, close) <= max(open_price, close) <= high:
+        raise ValueError("The settlement-minute mark candle has invalid bounds")
+    return low, high
 
 
 def position_payments(row, entry, events):

@@ -98,9 +98,11 @@ RETURN_REVIEW_FOCUS = (
     "policy_attribution에서는 기존 점수와 새 점수가 다르게 진입한 원인별로 정산 완료 순손익과 미정산 건수를 확인하세요. "
     "return_settlement_audit에서 독립 대조된 개별 정산과 전체 4시간 승률 표본을 구분하세요. "
     "paired_settlement_audit에서 같은 시각의 두 점수가 독립 가격과 펀딩 대조를 마쳤는지 확인하세요. "
+    "disjoint_four_hour_cohort의 서로 겹치지 않는 보유 구간으로 55점 정책과 점수 방향의 실현 결과를 비교하세요. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
+    "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
@@ -322,7 +324,8 @@ def review_result_evidence(result):
     rank_depth = universe.get("candidate_rank_comparison", {}).get("rank_depth_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
-                                          "all_official_observations", "score_order", "independent_holdout_inventory") if key in paper}
+                                          "all_official_observations", "score_order", "independent_holdout_inventory",
+                                          "historical_signed_direction") if key in paper}
     summary["calibrated_liquid_universe"] = {
         **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
                                           "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper",
@@ -1001,6 +1004,50 @@ def funded_holdout_inventory_snapshot(root, slot):
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
 
+def historical_signed_direction_snapshot(root):
+    directory = root / "results" / "verification"
+    names = {"2022": "binance_2022_signed_direction_replay_2026-12-16.json",
+             "2023": "binance_december_2023_four_hour_replay.json"}
+    snapshot = {}
+    for year, name in names.items():
+        path = directory / name
+        source = path.relative_to(root).as_posix()
+        try:
+            report = read_json(path)
+            expected = "settled" if year == "2022" else "funded_historical_replay"
+            if report["status"] != expected or report["hold_minutes"] != 240:
+                snapshot[year] = {"source": source, "status": "awaiting_funded_replay"}
+                continue
+            note = {"source": source, "status": "historical_replay", "fee_per_side": report["fee_per_side"],
+                    "slippage_per_side": report["slippage_per_side"], "entry_delay_minutes": report["entry_delay_minutes"],
+                    "sealed_clocks": len(report["plan" if year == "2022" else "sealed_plan"]["orders"]),
+                    "exact_funded": report["coverage_exact"]["exact_funding"]}
+            if year == "2022":
+                note["conditions"] = {name: {"all": result["selected"]["all"]["verified"],
+                    "by_regime": {state: {"paid": result["selected"]["by_regime"][state]["verified"],
+                                          "same_count_net_delta_pct_points": check["net_delta_pct_points"],
+                                          "same_count_losses_reduced": check["losses_reduced"],
+                                          "passed": check["passes_55_profit_and_both_improvements"]}
+                                  for state, check in result["matched_by_regime"].items()}}
+                    for name, result in report["results"].items()}
+                note["prior_cuts"] = report["plan"]["direction_confirmed_prior_cuts"]
+                bounds = report.get("funding_mark_bounds", {})
+                if bounds.get("status") == "funding_mark_bounds":
+                    note["funding_mark_bounds"] = {key: bounds[key] for key in ("exact", "bounded_additional", "at_55",
+                                                                                "by_regime_at_55", "same_count_net_delta_range_pct_points")}
+            else:
+                note["at_55"] = report["results"]["regime_fixed_55"]["all"]["verified"]
+                readback = report.get("direction_readback", {})
+                note["direction_disagreements"] = readback.get("same_count_disagreements")
+                note["opposite_strength_side_meets_55"] = readback.get("strength_direction_meets_55_on_disagreements")
+            snapshot[year] = note
+        except FileNotFoundError:
+            snapshot[year] = {"source": source, "status": "not_available"}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            snapshot[year] = {"source": source, "status": "unavailable", "detail": type(error).__name__}
+    return snapshot
+
+
 def funded_four_hour_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_funding_paper_costs.json"
     source = path.relative_to(root).as_posix()
@@ -1033,6 +1080,7 @@ def funded_four_hour_snapshot(root, slot):
             "score_order": {key: score.get(key) for key in ("win_loss_pairs", "winning_score_higher_pct")},
             "calibrated_liquid_universe": calibrated,
             "independent_holdout_inventory": funded_holdout_inventory_snapshot(root, slot),
+            "historical_signed_direction": historical_signed_direction_snapshot(root),
             "paired_observation": {"journal_status": observer.get("status"),
                                    "all": outcome(observer.get("groups", {}).get("all", {})),
                                    "above_floor": outcome(observer.get("groups", {}).get("above_55", {})),

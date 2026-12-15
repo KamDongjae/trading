@@ -32,19 +32,22 @@ LIMITS = (.0, .40, .50, TARGET)
 REVERSAL_MARGINS = (0., .05, .10, .15)
 
 
-def asset_features(bars):
+def asset_features(bars, *, include_flow=True):
     log_close = np.log(bars.close)
     changes = {f"r{h}": 100. * log_close.diff(h).where(bars.close.rolling(h + 1).count().eq(h + 1))
                for h in (1, 4, 12, 24)}
     upper, lower = bars.high.rolling(24).max(), bars.low.rolling(24).min()
-    volume = bars.value.where(bars.value.gt(0.) & bars.taker_buy_value.between(0., bars.value))
+    volume = bars.value.where(bars.value.gt(0.))
+    if include_flow:
+        volume = volume.where(bars.taker_buy_value.between(0., bars.value))
     typical = volume.rolling(24).median().shift()
-    return pd.DataFrame({**changes, "range24": 100. * np.log(upper / lower),
-                         "location24": (bars.close - lower) / (upper - lower).replace(0., np.nan),
-                         "sd24": changes["r1"].rolling(24).std(),
-                         "log_turnover": np.log(volume.rolling(4).mean() / typical),
-                         "flow4": 2. * bars.taker_buy_value.where(volume.notna()).rolling(4).sum() / volume.rolling(4).sum() - 1.,
-                         "typical": typical}, index=bars.index)
+    result = pd.DataFrame({**changes, "range24": 100. * np.log(upper / lower),
+                           "location24": (bars.close - lower) / (upper - lower).replace(0., np.nan),
+                           "sd24": changes["r1"].rolling(24).std(),
+                           "log_turnover": np.log(volume.rolling(4).mean() / typical)}, index=bars.index)
+    if include_flow:
+        result["flow4"] = 2. * bars.taker_buy_value.where(volume.notna()).rolling(4).sum() / volume.rolling(4).sum() - 1.
+    return result.assign(typical=typical)
 
 
 def market_inputs(rows, btc):
