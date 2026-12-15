@@ -190,6 +190,86 @@ def _account_match_coverage(account_index, trade_counts, source_records, matched
         "latest_backtest_entry_kst": latest.isoformat() if latest is not None else None}
 
 
+def _account_model_mismatches(pairs, threshold_roi=-0.3, lev_model=5):
+    """??? ?? ???? ??? ?? ?? ???? ?? %? ????."""
+    def finite(x):
+        return x == x and abs(x) != float("inf")
+
+    def number(value, reason):
+        try:
+            x = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(reason) from None
+        if not finite(x):
+            raise ValueError(reason)
+        return x
+
+    rows, key_miss_counts = [], {}
+    threshold_pct = threshold_roi * 100
+    fields = ("ex", "ticker", "side", "candle_ts_kst", "bt_entry_kst", "account_entry_kst",
+              "realized", "account_lev", "account_roi", "account_roi_5x_linear", "model_roi5",
+              "model_liq5", "mismatch_type", "unknown_reason")
+    for pair in pairs:
+        row = dict.fromkeys(fields)
+        row["mismatch_type"] = "unknown"
+        try:
+            case, account = pair
+            if not isinstance(case, dict) or not isinstance(account, dict):
+                raise TypeError
+            row.update(ex=account.get("exchange"), ticker=case.get("ticker"), side=case.get("side"),
+                       candle_ts_kst=case.get("ts"), bt_entry_kst=case.get("entry_ts"),
+                       account_entry_kst=account.get("entry_time"))
+            if "status" in account:
+                row["realized"] = account["status"] == "realized"
+            model = case.get("model_5x")
+            required = [(case, ("ticker", "side", "ts", "entry_ts", "model_5x")),
+                        (account, ("exchange", "entry_time", "status", "actual_roi", "actual_leverages"))]
+            if isinstance(model, dict):
+                required.append((model, ("roi5", "liq5")))
+            missing = [key for source, keys in required for key in keys if key not in source]
+            if missing:
+                for key in missing:
+                    key_miss_counts[key] = key_miss_counts.get(key, 0) + 1
+                raise KeyError(missing[0])
+            if not isinstance(model, dict):
+                raise ValueError("model_missing")
+            row["model_liq5"] = model["liq5"]
+            model_pct = number(model["roi5"], "model_nonfinite") * 100
+            if not finite(model_pct):
+                raise ValueError("model_nonfinite")
+            row["model_roi5"] = model_pct
+            roi = number(account["actual_roi"], "account_nonfinite")
+            row["account_roi"] = roi
+            leverages = account["actual_leverages"]
+            if not isinstance(leverages, (tuple, list)) or not leverages:
+                raise ValueError("account_nonfinite")
+            if len(leverages) > 1:
+                raise ValueError("multi_lev")
+            lev = number(leverages[0], "account_nonfinite")
+            row["account_lev"] = lev
+            if lev <= 0:
+                raise ValueError("account_lev_nonpositive")
+            linear = roi * lev_model / lev
+            if not finite(linear):
+                raise ValueError("account_nonfinite")
+            row["account_roi_5x_linear"] = linear
+            if model_pct <= threshold_pct and linear > 0:
+                row["mismatch_type"] = "model_loss_account_gain"
+            elif model_pct > 0 and linear <= threshold_pct:
+                row["mismatch_type"] = "model_gain_account_loss"
+            else:
+                continue
+        except KeyError as exc:
+            row["unknown_reason"] = f"missing_key:{exc.args[0]}"
+        except TypeError:
+            row["unknown_reason"] = "invalid_input"
+        except ValueError as exc:
+            row["unknown_reason"] = str(exc)
+        rows.append(row)
+    rows.sort(key=lambda row: (str(row["bt_entry_kst"]), str(row["ticker"])))
+    return rows, key_miss_counts
+
+
 def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
     result = summarize(trades, preds, split)
     if trades is None or trades.empty:
@@ -206,6 +286,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
     trade_keys = [_account_key(row.get("entry_ts"), row["ticker"], row["side"]) for row in records]
     key_counts = Counter(trade_keys)
     changes, matched, modeled = [], [], []
+    _mismatch_pairs = []
     for row, key in zip(records, trade_keys, strict=True):
         choices = account_index.get(key, [])
         account = choices[0] if len(choices) == 1 and key_counts[key] == 1 else None
@@ -219,6 +300,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
                             "legacy": changed})
         if account is not None:
             matched.append(case)
+            _mismatch_pairs.append((case, account))
     groups = {}
     for name, keys in (("month", legacy.ts.dt.to_period("M")), ("hour_kst", legacy.ts.dt.hour), ("ticker", legacy.ticker)):
         groups[name] = {str(key): {"n": len(group), "loss_n": int(group.loss.sum()), "touch_n": int(group.touch.sum())}
@@ -226,7 +308,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
     coverage = _account_match_coverage(account_index, key_counts, len(accounts), len(matched))
     if account_source is not None:
         coverage["source"] = account_source
-    return {**result, "legacy_group_counts": groups,
+    report = {**result, "legacy_group_counts": groups,
             "model_5x": {"method": ESTIMATE_METHOD, "n": len(records),
                          "adverse_48h_period": "진입 뒤 48개 1시간 봉 전체",
                          "account_match_method": "바이낸스·종목·방향·KST 진입 시간대가 같고 일대일인 기록 연결. 공통 주문 식별자는 없음",
@@ -235,6 +317,16 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
                          "uncertain_n": {field: sum(row[field] is None for row in modeled) for field in ("loss", "touch", "liq5")},
                          "classification_changes": changes, "account_matches": len(matched), "account_match_coverage": coverage,
                          "unmatched_account_n": len(accounts) - len(matched), "matched_account_examples": matched[:12]}}
+    try:
+        rows, misses = _account_model_mismatches(_mismatch_pairs)
+        unknown_n = sum(row["mismatch_type"] == "unknown" for row in rows)
+        report["model_5x"].update(account_model_mismatches=rows,
+                                  account_model_mismatch_n=len(rows) - unknown_n,
+                                  account_model_mismatch_unknown_n=unknown_n,
+                                  account_model_mismatch_key_misses=misses)
+    except Exception as exc:
+        report["model_5x"]["account_model_mismatch_error"] = type(exc).__name__
+    return report
 
 
 def summarize(trades, preds, split, top=12):
@@ -335,3 +427,57 @@ def summarize(trades, preds, split, top=12):
         repeat = loss["ticker"].value_counts()
         out["repeat_tickers"] = {k: int(v) for k, v in repeat[repeat >= 2].head(10).items()}
     return out
+
+
+def _self_check_mismatch():
+    def pair(ticker, model_roi, roi, leverages, *, liq=False, status="realized", hour=1):
+        case = {"ts": f"2000-01-01T{hour - 1:02d}:00:00", "entry_ts": f"2000-01-01T{hour:02d}:00:00",
+                "ticker": ticker, "side": "short", "model_5x": {"roi5": model_roi, "liq5": liq}}
+        account = {"exchange": "binance", "ticker": ticker, "side": "short", "status": status,
+                   "entry_time": f"2000-01-01 {hour:02d}:00:01", "actual_roi": roi, "actual_leverages": leverages}
+        return case, account
+
+    def check(condition):
+        nonlocal passed
+        if not condition:
+            raise AssertionError(f"mismatch self-check failed at {passed + 1}")
+        passed += 1
+
+    passed = 0
+    ace = pair("ACE", -0.30, 3.7698, [3])
+    ava = pair("AVA", 0.1, -29.99, [5])
+    swarms = pair("SWARMS", 0.15, -90.12, [3], hour=2)
+    rows, misses = _account_model_mismatches([ace])
+    check(not misses and len(rows) == 1 and rows[0]["mismatch_type"] == "model_loss_account_gain"
+          and rows[0]["model_roi5"] == -30 and round(rows[0]["account_roi_5x_linear"], 3) == 6.283)
+    check(_account_model_mismatches([ava]) == ([], {}))
+    rows, misses = _account_model_mismatches([swarms])
+    check(not misses and len(rows) == 1 and rows[0]["mismatch_type"] == "model_gain_account_loss"
+          and round(rows[0]["account_roi_5x_linear"], 2) == -150.20)
+
+    absent = pair("ABSENT", 0, 1, [5])
+    absent[0]["model_5x"] = None
+    for sample, reason in ((pair("NAN", -0.4, float("nan"), [5]), "account_nonfinite"),
+                           (pair("ZERO", -0.4, 1, [0]), "account_lev_nonpositive"),
+                           (pair("MULTI", -0.4, 1, [3, 5]), "multi_lev"),
+                           (absent, "model_missing")):
+        rows, misses = _account_model_mismatches([sample])
+        check(not misses and len(rows) == 1 and rows[0]["mismatch_type"] == "unknown"
+              and rows[0]["unknown_reason"] == reason)
+
+    for key in ("roi5", "liq5"):
+        incomplete = pair("MISS", -0.4, 1, [5])
+        del incomplete[0]["model_5x"][key]
+        rows, misses = _account_model_mismatches([incomplete, ace])
+        check(misses == {key: 1} and len(rows) == 2 and rows[0]["mismatch_type"] == "model_loss_account_gain"
+              and rows[1]["mismatch_type"] == "unknown" and rows[1]["unknown_reason"] == f"missing_key:{key}")
+    check(_account_model_mismatches([]) == ([], {}))
+    # ?? ??? ?? ??? ???? ??? ??? ????? ???? ????.
+    t1 = pair("T1", -0.9, 3.77, [3], liq=True, status="realized")
+    rows, misses = _account_model_mismatches([t1])
+    check(not misses and len(rows) == 1 and rows[0]["mismatch_type"] == "model_loss_account_gain")
+    samples = [swarms, t1, ava, ace]
+    rows, misses = _account_model_mismatches(samples)
+    check([r["ticker"] for r in rows] == ["ACE", "T1", "SWARMS"]
+          and (rows, misses) == _account_model_mismatches(reversed(samples)))
+    print(f"mismatch self-check: {passed}/{passed} passed")
