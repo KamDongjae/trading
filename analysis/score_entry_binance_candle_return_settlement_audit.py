@@ -1,7 +1,9 @@
 """Independently reproduce a frozen four-hour paper result from its boundary quotes and funding receipt."""
 
 import argparse
+from collections import Counter
 from contextlib import closing
+from functools import cache
 from hashlib import sha256
 import json
 from math import isclose, isfinite
@@ -10,21 +12,32 @@ import sqlite3
 
 import joblib
 import pandas as pd
+import requests
 
-import score_entry_binance_candle_calibrated_paper as paper
+import score_entry_binance_candle_admission_recalibration_paper as recalibration
 import score_entry_binance_candle_return_scale_paper as return_paper
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_candle_four_action_paper import PAYOUTS
-from score_entry_binance_candle_movement_forward import exchange_clock
-from score_entry_binance_candle_universe_calibration_paper import side_revision
+from score_entry_binance_candle_universe_calibration_paper import COSTS, side_revision
 from score_entry_binance_funding_payments import BOUNDARY, MAX_PRIOR_AGE, parse_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
-from score_entry_net_policy_audit import ROOT, TARGET, kst_now
+from score_entry_net_policy_audit import ROOT, STATES, TARGET, kst_now
 from simulation_review import write_json
 
 
 MINUTE = pd.Timedelta(minutes=1)
 ROLES = ("long", "short")
+PAIR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_joint_score_pair_audit (
+    fixed_revision TEXT NOT NULL,
+    trial_revision TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    market_regime TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (fixed_revision, trial_revision, signal_at)
+);
+"""
 
 
 def position_returns(entry, exit_price, fee, slip, cash, side):
@@ -65,7 +78,7 @@ def reconcile_contract(db, contract, start, end, signal, observed, fee, slip, qu
                for name, (price, payment) in amounts.items()}}
 
 
-def verify(db, plan, now, *, signal=None, quote=fetch_closed, clock=exchange_clock):
+def verify(db, plan, now, *, signal=None, quote=fetch_closed, clock=None):
     params = (plan["revision"], plan["joint_revision"])
     sql = """SELECT f.signal_at,f.sealed_at,f.probabilities,j.decided_at,j.fill_at,j.universe_revision,
                     j.long_contract,j.short_contract
@@ -94,10 +107,14 @@ def verify(db, plan, now, *, signal=None, quote=fetch_closed, clock=exchange_clo
                       (plan["joint_revision"], signal.isoformat())).fetchone()
     if paid is None:
         return {**result, "status": "awaiting_paper_receipt"}
+    if clock is None:
+        from score_entry_binance_candle_movement_forward import exchange_clock
+
+        clock = exchange_clock
     observed = min(now, clock())
     if not end + READY_LAG <= pd.Timestamp(paid["verified_at"]) <= observed:
         raise ValueError("The funded receipt was saved outside the verified close window")
-    computed, published_heads, actions = {}, {}, []
+    computed, published_heads, actions, regimes = {}, {}, [], set()
     scores = json.loads(forecast["probabilities"])
     fields = {role: {side: f"{role}_leader_{side}_probability" for side in ROLES} for role in ROLES}
     if set(scores) != {field for fields_by_side in fields.values() for field in fields_by_side.values()}:
@@ -111,6 +128,7 @@ def verify(db, plan, now, *, signal=None, quote=fetch_closed, clock=exchange_clo
                 or not signal <= pd.Timestamp(row["sealed_at"]) <= decided < start
                 or not end <= pd.Timestamp(row["settled_at"]) <= observed):
             raise ValueError(f"The {role} leader does not match its original sealed price journal")
+        regimes.add(row["market_regime"])
         if contract not in computed:
             computed[contract] = reconcile_contract(db, contract, start, end, signal, observed, plan["fee_per_side"], plan["slippage_per_side"], quote)
         settled = computed[contract]
@@ -131,22 +149,112 @@ def verify(db, plan, now, *, signal=None, quote=fetch_closed, clock=exchange_clo
                             "probability": probability, "net_pct": net})
     highest = min(actions, key=lambda item: (-item["probability"], item["leader_role"].upper() != item["direction"],
                                              item["contract"], item["direction"]))
+    if len(regimes) != 1:
+        raise ValueError("The published direction leaders must share a market regime")
     return {**result, "status": "verified", "payout_verified_at_kst": paid["verified_at"],
-            "exchange_observed_at_kst": observed.isoformat(), "contracts": computed,
+            "exchange_observed_at_kst": observed.isoformat(), "market_regime": regimes.pop(), "contracts": computed,
             "funded_actions": actions, "highest_score": highest, "highest_score_meets_55": highest["probability"] >= TARGET}
 
 
+def verify_pair(db, fixed, trial, now, *, signal=None, quote=fetch_closed, clock):
+    if (trial["baseline_revision"] != fixed["revision"] or trial["joint_revision"] != fixed["joint_revision"]
+            or any(trial[key] != fixed[key] for key in COSTS)):
+        raise ValueError("The paired scores must share the original clock, benchmark and costs")
+    quotes, exchange = cache(quote), cache(clock)
+    alternative = verify(db, trial, now, signal=signal, quote=quotes, clock=exchange)
+    if alternative["status"] == "awaiting_sealed_score":
+        return alternative
+    original = verify(db, fixed, now, signal=pd.Timestamp(alternative["signal_at_kst"]), quote=quotes, clock=exchange)
+    if (original["status"] != alternative["status"] or original["fill_at_kst"] != alternative["fill_at_kst"]
+            or original["sealed_at_kst"] > alternative["sealed_at_kst"]):
+        raise ValueError("The comparison needs both on-time scores for one fill")
+    matched = {"status": alternative["status"], "signal_at_kst": alternative["signal_at_kst"],
+               "fill_at_kst": alternative["fill_at_kst"], "complete_at_kst": alternative["complete_at_kst"],
+               "observed_at_kst": now.isoformat(), "baseline_revision": fixed["revision"], "trial_revision": trial["revision"],
+               "fixed_sealed_at_kst": original["sealed_at_kst"], "trial_sealed_at_kst": alternative["sealed_at_kst"]}
+    if matched["status"] == "verified":
+        if original["contracts"] != alternative["contracts"] or original["market_regime"] != alternative["market_regime"]:
+            raise ValueError("The score comparison must reconcile to identical independent outcomes")
+        matched.update(market_regime=original["market_regime"], contracts=original["contracts"],
+                        fixed=original["highest_score"], trial=alternative["highest_score"],
+                        fixed_funded_actions=original["funded_actions"], trial_funded_actions=alternative["funded_actions"])
+    return matched
+
+
+def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, clock):
+    db.execute(PAIR_SCHEMA)
+    keys = fixed["revision"], trial["revision"]
+    paired = db.execute("""SELECT trial.signal_at, j.fill_at, outcome.verified_at, audit.market_regime
+                           FROM paper_joint_return_scale_forecast trial
+                           JOIN paper_joint_return_scale_forecast fixed ON fixed.joint_revision=trial.joint_revision
+                               AND fixed.signal_at=trial.signal_at AND fixed.revision=?
+                           JOIN paper_calibrated_joint_direction j ON j.revision=trial.joint_revision AND j.signal_at=trial.signal_at
+                           LEFT JOIN paper_joint_four_action_payout outcome ON outcome.revision=j.revision AND outcome.signal_at=j.signal_at
+                               AND outcome.verified_at<=?
+                           LEFT JOIN paper_joint_score_pair_audit audit ON audit.fixed_revision=fixed.revision
+                               AND audit.trial_revision=trial.revision AND audit.signal_at=trial.signal_at AND audit.observed_at<=?
+                           WHERE trial.revision=? AND trial.joint_revision=? AND trial.sealed_at<=?
+                           ORDER BY trial.signal_at DESC""",
+                        (keys[0], checked.isoformat(), checked.isoformat(), keys[1], trial["joint_revision"],
+                         observed.isoformat())).fetchall()
+    hold = pd.Timedelta(minutes=trial["hold_minutes"])
+    due = [row for row in paired if pd.Timestamp(row["fill_at"]) + hold <= observed]
+    verified = {row["signal_at"]: row["market_regime"] for row in due if row["market_regime"] is not None}
+    funded = [row for row in due if row["verified_at"] is not None]
+    todo = [row for row in funded if row["signal_at"] not in verified]
+    errors = []
+    for row in todo[:2]:
+        try:
+            proof = verify_pair(db, fixed, trial, checked, signal=pd.Timestamp(row["signal_at"]), quote=quote, clock=clock)
+            if proof["status"] != "verified":
+                raise ValueError(f"Independently funded comparison is {proof['status']}")
+            with db:
+                db.execute("INSERT OR IGNORE INTO paper_joint_score_pair_audit VALUES (?,?,?,?,?,?)",
+                           (*keys, row["signal_at"], checked.isoformat(), proof["market_regime"], json.dumps(proof, allow_nan=False)))
+                saved = db.execute("""SELECT market_regime FROM paper_joint_score_pair_audit
+                                      WHERE fixed_revision=? AND trial_revision=? AND signal_at=? AND observed_at<=?""",
+                                   (*keys, row["signal_at"], checked.isoformat())).fetchone()
+            if saved is not None:
+                verified[row["signal_at"]] = saved["market_regime"]
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException, sqlite3.Error) as error:
+            errors.append({"signal_at_kst": row["signal_at"], "detail": str(error)})
+    by_regime = Counter(verified.values())
+    summary = {"status": "verified_samples" if verified else "awaiting_independent_pair",
+               "matched_clocks": len(paired), "awaiting_four_hours": len(paired) - len(due), "funded_clocks": len(funded),
+               "independently_verified_clocks": len(verified), "funded_awaiting_independent_audit": len(funded) - len(verified),
+               "verified_by_regime": {state: by_regime[state] for state in STATES},
+               "retryable_errors": errors}
+    if verified:
+        payload = db.execute("""SELECT evidence FROM paper_joint_score_pair_audit
+                                WHERE fixed_revision=? AND trial_revision=? AND signal_at=?""", (*keys, max(verified))).fetchone()
+        latest = json.loads(payload["evidence"])
+        summary["latest"] = {key: latest[key] for key in
+                             ("signal_at_kst", "complete_at_kst", "observed_at_kst", "market_regime", "fixed", "trial")}
+    return summary
+
+
 def main():
+    import score_entry_binance_candle_calibrated_paper as paper
+    from score_entry_binance_candle_movement_forward import exchange_clock
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--signal-kst", type=pd.Timestamp)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--paired", action="store_true", help="Verify the registered fixed and recalibrated scores on one clock")
     args = parser.parse_args()
     plan = joblib.load(return_paper.PLAN)
     now = pd.Timestamp(kst_now())
     with closing(sqlite3.connect(paper.DB.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.row_factory = sqlite3.Row
-        result = verify(db, plan, now, signal=args.signal_kst)
-    output = args.output or ROOT / "results/verification" / f"binance_return_settlement_{now.date()}.json"
+        if args.paired:
+            trial = recalibration.load(plan)
+            if trial is None:
+                parser.error("The paper recalibration is not registered")
+            result = verify_pair(db, plan, trial, now, signal=args.signal_kst, clock=exchange_clock)
+        else:
+            result = verify(db, plan, now, signal=args.signal_kst, clock=exchange_clock)
+    label = "admission_pair_settlement" if args.paired else "return_settlement"
+    output = args.output or ROOT / "results/verification" / f"binance_{label}_{now.date()}.json"
     write_json(output, result)
     print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
 

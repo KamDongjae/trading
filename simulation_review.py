@@ -96,6 +96,7 @@ RETURN_REVIEW_FOCUS = (
     "admission_recalibration_observer는 두 점수가 모두 진입 전에 저장된 시각부터 같은 정산으로 비교합니다. "
     "policy_attribution에서는 기존 점수와 새 점수가 다르게 진입한 원인별로 정산 완료 순손익과 미정산 건수를 확인하세요. "
     "return_settlement_audit에서 독립 대조된 개별 정산과 전체 4시간 승률 표본을 구분하세요. "
+    "paired_settlement_audit에서 같은 시각의 두 점수가 독립 가격과 펀딩 대조를 마쳤는지 확인하세요. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
@@ -326,7 +327,8 @@ def review_result_evidence(result):
                                           "market_observation_coverage", "return_settlement_audit")
            if key in calibrated},
         "joint_direction_shadow": {
-            **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
+            **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan", "paired_settlement_audit")
+               if key in joint},
             "opportunity_filter": {key: joint["opportunity_filter"][key] for key in ("status", "overall")
                                    if key in joint.get("opportunity_filter", {})},
             "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "sealed_at_kst", "by_regime", "verification_as_of_kst",
@@ -2418,6 +2420,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "peer_direction": funded_study_snapshot(root, report, "peer_direction"),
                 "return_scale": funded_study_snapshot(root, report, "return_scale"),
                 "admission_recalibration": funded_study_snapshot(root, report, "admission_recalibration"),
+                "regime_score_feedback": funded_study_snapshot(root, report, "regime_feedback"),
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),

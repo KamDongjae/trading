@@ -673,6 +673,16 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                     joint_result = joint_direction.summarize(db, joint_plan, universe_plan, side_leaders, observed, now=now)
                 except (*ERRORS, pd.errors.DatabaseError) as error:
                     joint_result = {"status": "unavailable", "detail": str(error)}
+                else:
+                    if joint_plan.get("admission_recalibration") is not None:
+                        from score_entry_binance_candle_return_settlement_audit import refresh_pairs
+
+                        try:
+                            joint_result["paired_settlement_audit"] = refresh_pairs(
+                                db, joint_plan["return_scale"], joint_plan["admission_recalibration"],
+                                observed, now(), quote=quote, clock=exchange_clock)
+                        except ERRORS as error:
+                            joint_result["paired_settlement_audit"] = {"status": "unavailable", "detail": str(error)}
             universe_result["joint_direction_shadow"] = {**joint_result, "scan": joint_scan}
         universe_result = {**universe_result, "scan": universe_scan}
         try:
