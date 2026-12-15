@@ -318,13 +318,13 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
         except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
             exclusive = {"status": "unavailable", "detail": str(error)}
     observations = {}
-    for name, observer in (("viability", viability_paper), ("disagreement", disagreement_paper)):
+    for name, observer, options in (("viability", viability_paper, {"anchor": plan.get("opportunity")}), ("disagreement", disagreement_paper, {})):
         result = {"status": "not_registered"}
         if f"{name}_error" in plan:
             result = {"status": "unavailable", "detail": plan[f"{name}_error"]}
         elif plan.get(name) is not None:
             try:
-                result = observer.summarize(db, plan[name], offered, observed)
+                result = observer.summarize(db, plan[name], offered, observed, **options)
             except (KeyError, TypeError, ValueError, pd.errors.DatabaseError) as error:
                 result = {"status": "unavailable", "detail": str(error)}
         observations[f"{name}_observer"] = result

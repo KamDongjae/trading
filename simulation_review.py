@@ -1700,10 +1700,12 @@ def joint_viability_paper_snapshot(paper):
         return {**{key: group[key] for key in ("decisions", "funded_pairs", "original_brier", "trial_brier")},
                 **{name: {**{key: group[name]["verified"][key] for key in ("n", "wins", "win_pct", "sum_net_pct")},
                           **{key: group[name][key] for key in ("booked", "due_without_both_funded", "passes_55_net_and_order")},
+                          "unpaired_original_admissions": group[name].get("unpaired_original_admissions", 0),
                           "winning_score_higher_pct": group[name]["score_order"]["score_order_pct"]}
                    for name in ("original_075", "trial_075")}}
 
     return {**{key: observer[key] for key in ("status", "mode", "revision", "registered_at_kst", "latest")},
+            **{key: observer[key] for key in ("inherited_position_until_kst",) if key in observer},
             "overall": compact(observer["overall"]), "by_regime": {state: compact(group) for state, group in observer["by_regime"].items()}}
 
 

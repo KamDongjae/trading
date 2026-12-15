@@ -104,7 +104,7 @@ def publish(db, plan, forecast, forecast_seal, now):
             "trial_side_score": float(selected.probability), "trial_qualified": bool(selected.admitted and sealed["probability_any"] >= FLOOR)}
 
 
-def summarize(db, plan, offers, observed):
+def summarize(db, plan, offers, observed, *, anchor):
     import score_entry_binance_candle_funded_joint_viability as study
 
     meta = plan["metadata"]
@@ -132,26 +132,52 @@ def summarize(db, plan, offers, observed):
                   "regime": first.market_regime, "original_opportunity": float(first.original_any), "trial_opportunity": float(first.probability_any),
                   "contract": actual.contract.iat[-1], "direction": actual.verdict.iat[-1], "original_side_score": float(actual.probability.iat[-1]),
                   "trial_side_score": float(trial.probability.iat[-1])}
-    original_book = study.STUDY.AUDIT.execute(actual.loc[actual.admitted & common.original_any.ge(FLOOR)], "probability")
-    trial_book = study.STUDY.AUDIT.execute(trial.loc[trial.admitted & sample.probability_any.ge(FLOOR)], "probability")
+    if anchor is None or anchor["joint_revision"] != meta["joint_revision"] or anchor["opportunity_floor"] != FLOOR:
+        raise ValueError("The opportunity observer needs the original single-slot paper allocations")
+    allocations = pd.read_sql_query("""SELECT signal_at,fill_at,complete_at,contract,verdict,probability
+                                        FROM paper_joint_opportunity_decision
+                                        WHERE revision=? AND joint_revision=? AND admitted=1 AND decided_at<=?""", db,
+                                    params=(anchor["revision"], meta["joint_revision"], observed.isoformat()))
+    for field in ("signal_at", "fill_at", "complete_at"):
+        allocations[field] = pd.to_datetime(allocations[field], format="ISO8601")
+    registered = pd.Timestamp(meta["registered_at_kst"])
+    inherited = allocations.loc[allocations.signal_at.le(registered) & allocations.complete_at.gt(registered), "complete_at"].max()
+    future_allocations = allocations.loc[allocations.signal_at.gt(registered)]
+    matched = future_allocations.set_index("signal_at").reindex(actual.signal_at).set_axis(actual.index)
+    original_book = actual.loc[matched.fill_at.notna()]
+    expected = matched.loc[original_book.index]
+    if not all(expected[original].eq(original_book[current]).all() for original, current in (
+        ("fill_at", "timestamp"), ("complete_at", "complete_at"), ("contract", "contract"), ("verdict", "verdict"), ("probability", "probability")
+    )):
+        raise ValueError("The baseline must match the original sealed contract, probability, and paper allocation")
+    missing = future_allocations.loc[~future_allocations.signal_at.isin(original_book.signal_at)].merge(
+        offers[["signal_at", "market_regime"]], on="signal_at", how="left", validate="one_to_one")
+    clear_after = registered if pd.isna(inherited) else inherited
+    qualified = trial.admitted & sample.probability_any.ge(FLOOR) & trial.timestamp.ge(clear_after)
+    trial_book = study.STUDY.AUDIT.execute(trial.loc[qualified], "probability")
 
-    def positions(rows):
+    def positions(rows, uncovered=0):
         paid = rows.dropna(subset=list(study.CHOICE.PAYOFFS))
         rank = study.SCORE.REPLAY.concordance(paid, ("market_regime", "verdict"))
         due = int(rows.complete_at.le(observed).sum())
-        return {"booked": len(rows), "due_without_both_funded": due - len(paid),
+        return {"booked": len(rows), "unpaired_original_admissions": uncovered, "due_without_both_funded": due - len(paid),
                 "verified": study.STUDY.AUDIT.quality(paid)["verified"], "score_order": rank,
-                "passes_55_net_and_order": bool(due == len(paid) and study.STUDY.frontier.robust_at_cost(paid) and rank["ordering_supported"])}
+                "passes_55_net_and_order": bool(uncovered == 0 and due == len(paid) and study.STUDY.frontier.robust_at_cost(paid)
+                                                and rank["ordering_supported"])}
 
     groups = {}
     for state in study.STATES:
         outcomes = study.scope(paid_pairs, state)
         label = study.label(outcomes)
+        uncovered = len(study.scope(missing, state))
         groups[state] = {"decisions": len(study.scope(common, state)), "funded_pairs": len(outcomes),
                          "original_brier": float((outcomes.original_any - label).pow(2).mean()) if len(outcomes) else None,
                          "trial_brier": float((outcomes.probability_any - label).pow(2).mean()) if len(outcomes) else None,
-                         "original_075": positions(study.scope(original_book, state)), "trial_075": positions(study.scope(trial_book, state))}
-    return {**meta, "status": "observing", "mode": "shadow_only", "latest": latest, "overall": groups.pop("all"), "by_regime": groups}
+                         "original_075": positions(study.scope(original_book, state), uncovered),
+                         "trial_075": positions(study.scope(trial_book, state))}
+    return {**meta, "status": "observing", "mode": "shadow_only", "latest": latest,
+            "inherited_position_until_kst": None if pd.isna(inherited) else inherited.isoformat(),
+            "overall": groups.pop("all"), "by_regime": groups}
 
 
 if __name__ == "__main__":
