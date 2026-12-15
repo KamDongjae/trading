@@ -382,7 +382,7 @@ def _last_closed_kst(as_of):
     return as_of.tz_convert('UTC').tz_localize(None).floor('h') - HOUR + KST_OFFSET
 
 
-def fetch_live(top=UNIVERSE_SIZE, *, as_of=None):
+def fetch_live(top=UNIVERSE_SIZE, *, as_of=None, include_previous=False):
     import requests
     as_of = pd.Timestamp.now(tz='UTC') if as_of is None else as_of.tz_convert('UTC')
     expected = _last_closed_kst(as_of)
@@ -406,6 +406,8 @@ def fetch_live(top=UNIVERSE_SIZE, *, as_of=None):
         if 'BTCUSDT' in coins and 'BTCUSDT' not in syms:
             syms.append('BTCUSDT')
         frames, volume = {}, {}
+        previous_frames, previous_volume = {}, {}
+        previous_ts = expected - HOUR
         failures = 0
         for sym in syms:
             tk = coins[sym]
@@ -424,22 +426,28 @@ def fetch_live(top=UNIVERSE_SIZE, *, as_of=None):
                 if failures > max(2, top // 10):
                     raise RuntimeError(f"기준봉 조회 실패 {failures}종목") from exc
                 continue
-            if d.index[-1] == expected:
-                value = _liquidity(d).iloc[-1]
-                if pd.notna(value):
-                    frames[tk], volume[tk] = d, value
+            values = _liquidity(d)
+            if pd.notna(values.get(expected)):
+                frames[tk], volume[tk] = d.loc[:expected], values[expected]
+            if include_previous and pd.notna(values.get(previous_ts)):
+                previous_frames[tk], previous_volume[tk] = d.loc[:previous_ts], values[previous_ts]
         if len(frames) < np.ceil(top * MIN_COVERAGE) or 'BTC' not in frames:
             raise RuntimeError(f"동일 기준봉 데이터 부족 ({len(frames)}/{top}종목, BTC {'있음' if 'BTC' in frames else '없음'})")
         keep = _select_universe(pd.DataFrame([volume], columns=sorted(volume)), top).iloc[0]
         frames = {tk: frames[tk] for tk in keep.index[keep]}
+        if len(previous_frames) >= np.ceil(top * MIN_COVERAGE) and 'BTC' in previous_frames:
+            keep = _select_universe(pd.DataFrame([previous_volume], columns=sorted(previous_volume)), top).iloc[0]
+            previous_frames = {tk: previous_frames[tk] for tk in keep.index[keep]}
+        else:
+            previous_frames = {}
         funding = {}
         failures = 0
         for sym in syms:
             tk = coins[sym]
-            if tk not in frames:
+            if tk not in frames and tk not in previous_frames:
                 continue
             try:
-                f = get('fundingRate', {'symbol': sym, 'limit': 5, 'endTime': close_ms})
+                f = get('fundingRate', {'symbol': sym, 'limit': 8 if include_previous else 5, 'endTime': close_ms})
                 if isinstance(f, list) and f:
                     funding[tk] = pd.Series([float(x['fundingRate']) * 100 for x in f], index=(
                         pd.to_datetime([x['fundingTime'] for x in f], unit='ms') + KST_OFFSET))
@@ -449,10 +457,10 @@ def fetch_live(top=UNIVERSE_SIZE, *, as_of=None):
                 failures += 1
                 if failures > max(2, top // 10):
                     raise RuntimeError(f"펀딩비 조회 실패 {failures}종목") from exc
-        return frames, funding
+        return (frames, funding, previous_frames) if include_previous else (frames, funding)
 
 
-def predict_live(*, include_entry_signals=False):
+def predict_live(*, include_entry_signals=False, include_previous=False, as_of=None):
     """(기준봉 시각, H, 시장대비 상위 확률 순 데이터프레임)."""
     M = load_model()
     if include_entry_signals and M.get('balance_class_priors'):
@@ -460,8 +468,9 @@ def predict_live(*, include_entry_signals=False):
             M = _load_model_files(LEGACY_MODEL_PATH, LEGACY_LITE_PATH)
         except Exception as exc:
             raise RuntimeError("진입용 예측 모델을 불러오지 못했습니다") from exc
-    as_of = pd.Timestamp.now(tz='UTC')
-    frames, funding = fetch_live(as_of=as_of)
+    as_of = pd.Timestamp.now(tz='UTC') if as_of is None else pd.Timestamp(as_of)
+    fetched = fetch_live(as_of=as_of, include_previous=include_previous)
+    frames, funding = fetched[:2]
     required = set(M['features'])
     shadow = None
     if include_entry_signals:
@@ -473,12 +482,24 @@ def predict_live(*, include_entry_signals=False):
             logging.getLogger(__name__).warning('모의진입 비교 모듈 로딩 실패', exc_info=True)
     context = shadow is not None or bool(required.intersection(VOLATILITY_FEATS + MARKET_FEATS))
     indicators = bool(required.intersection(pm.FEATURES))
+    ts, R = _predict_live_frames(M, frames, funding, include_entry_signals, context, indicators, shadow)
+    if include_previous and fetched[2]:
+        try:
+            prev_ts, prior = _predict_live_frames(M, fetched[2], funding, include_entry_signals, context, indicators)
+            if prev_ts == ts - HOUR:
+                R.attrs['prior_forecast'] = (prev_ts, prior.to_dict('records'))
+        except RuntimeError as exc:
+            logging.getLogger(__name__).warning('직전 마감봉 예측 보류: %s', exc)
+    return ts, M['H'], R
+
+
+def _predict_live_frames(M, frames, funding, include_entry_signals, context, indicators, shadow=None):
     X = finish([frame_rows(d, tk, label=False, fr=funding.get(tk), context=context,
                            indicators=indicators).iloc[[-1]]
                 for tk, d in frames.items()], context=context)
     if indicators:
         X = pm.add_cross_section(X)
-    if 'fr_last' in required and X['fr_last'].notna().mean() < MIN_COVERAGE:
+    if 'fr_last' in M['features'] and X['fr_last'].notna().mean() < MIN_COVERAGE:
         raise RuntimeError(f"24시간 내 정산된 펀딩비 부족 ({X['fr_last'].count()}/{len(X)}종목)")
     P = M['model'].predict_proba(X[M['features']])
     if not include_entry_signals and M.get('balance_class_priors'):
@@ -501,7 +522,7 @@ def predict_live(*, include_entry_signals=False):
                 shadow.record(X, entry_probabilities, pd.Timestamp.now(tz='UTC'))
             except Exception:
                 logging.getLogger(__name__).warning('모의진입 비교 기록 실패', exc_info=True)
-    return X['ts'].max(), M['H'], R
+    return X['ts'].max(), R
 
 
 def live():

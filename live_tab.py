@@ -155,14 +155,20 @@ def to_symbol(coin, symbols):
                  if c in symbols), None)
 
 
-def plan_order(api, coin, side, margin, lev):
+def plan_order(api, coin, side, margin, lev, allow_add=False):
     """주문 전 확인용 계산. 거래소 설정이나 주문은 건드리지 않는다."""
     api.load_symbols()
     symbol = to_symbol(coin, api.symbols)
     if not symbol:
         raise OrderError(f"{coin}: 바이낸스 USDT 무기한 선물에 없는 코인이야.")
-    if symbol in api.positions():
+    positions = api.positions().get(symbol, [])
+    existing = next((p for p in positions if p['side'] == side.upper()), None) if allow_add else None
+    if positions and existing is None:
         raise OrderError(f"{symbol}: 이미 포지션이 있어. 청산한 뒤에 다시 진입해줘.")
+    if existing:
+        lev = existing['lev']
+        if not lev:
+            raise OrderError(f"{symbol}: 기존 포지션 배율을 확인할 수 없어.")
     avail, _ = api.usdt_balance()
     if avail < margin * 1.05:
         raise OrderError(f"사용가능 잔고 {avail:,.2f} USDT — 증거금 {margin:,.2f} + 수수료 여유 5%가 안 돼.")
@@ -174,7 +180,7 @@ def plan_order(api, coin, side, margin, lev):
     if info["max_qty"] > 0 and qty > info["max_qty"]:
         raise OrderError(f"{symbol}: 시장가 최대 수량({fmt_qty(info['max_qty'])})을 넘어. 증거금이나 배율을 낮춰줘.")
     return {"symbol": symbol, "side": side, "lev": lev, "qty": qty, "mark": mark,
-            "notional": notional, "margin": notional / lev}
+            "notional": notional, "margin": notional / lev, "existing": existing}
 
 
 def entry_margin(cfg, acc, short=False, strong=False):
@@ -220,15 +226,23 @@ def execute_order(api, plan):
     symbol, long_ = plan["symbol"], plan["side"] == "long"
     if abs(api.mark_price(symbol) / plan["mark"] - 1) > MAX_PRICE_MOVE:
         raise OrderError(f"{symbol}: 확인하는 사이 가격이 {MAX_PRICE_MOVE:.0%} 넘게 움직여서 주문 안 넣었어. 다시 눌러줘.")
-    if symbol in api.positions():
-        raise OrderError(f"{symbol}: 그 사이 포지션이 생겨서 주문 안 넣었어.")
     api.load_position_mode()
-    api.set_margin_type(symbol, "ISOLATED")
-    real = api.set_leverage(symbol, plan["lev"])
-    if real != plan["lev"]:
-        raise OrderError(f"{symbol}: {plan['lev']}배는 안 되고 {real}배까지 가능해. 주문 안 넣었어.")
+    positions = api.positions().get(symbol, [])
+    base = plan.get('existing')
+    if base is not None:
+        live = next((p for p in positions if p['side'] == base['side']), None)
+        if (live is None or live['lev'] != base['lev'] or live['qty'] != base['qty']
+                or not math.isclose(live['entry'], base['entry'], rel_tol=1e-9)):
+            raise OrderError(f"{symbol}: 확인 중 기존 포지션이 바뀌었어. 다시 확인해줘.")
+    else:
+        if positions:
+            raise OrderError(f"{symbol}: 그 사이 포지션이 생겨서 주문 안 넣었어.")
+        api.set_margin_type(symbol, "ISOLATED")
+        real = api.set_leverage(symbol, plan["lev"])
+        if real != plan["lev"]:
+            raise OrderError(f"{symbol}: {plan['lev']}배는 안 되고 {real}배까지 가능해. 주문 안 넣었어.")
     return _filled(api.market_order(symbol, "BUY" if long_ else "SELL", fmt_qty(plan["qty"]),
-                                    position_side="LONG" if long_ else "SHORT"), symbol)
+                                    position_side="LONG" if long_ else "SHORT", client_order_id=plan.get('order_id')), symbol)
 
 
 def execute_close(api, symbol, side):
@@ -664,7 +678,7 @@ class LivePanel(tk.Frame):
             return
         self._ordering = True
         self._set_order_info(f"{coin} 주문 확인 중...", "#b36b00")
-        self._order_run(plan_order, (api, coin, side, margin, lev),
+        self._order_run(plan_order, (api, coin, side, margin, lev, True),
                         lambda plan, err: self._confirm_order(api, plan, err))
 
     def _confirm_order(self, api, plan, err):
@@ -673,16 +687,67 @@ class LivePanel(tk.Frame):
             messagebox.showerror("주문 안 함", self._why(err))
             return
         name = "롱" if plan["side"] == "long" else "숏"
+        base = plan.get('existing')
+        margin_label = "기존 포지션에 추가" if base else "격리"
+        detail = (f"기존 수량 {base['qty']:g} · 기존 배율 {base['lev']}배 적용" if base else
+                  exit_text(self.cfg['hold_h'], self.cfg['stop_pct']))
         ok = messagebox.askyesno(
             "실전 주문 확인",
-            f"⚠️ 실제 돈으로 나가는 주문이야.\n\n{plan['symbol']} {name} · {plan['lev']}배 · 격리 · 시장가\n"
+            f"⚠️ 실제 돈으로 나가는 주문이야.\n\n{plan['symbol']} {name} · {plan['lev']}배 · {margin_label} · 시장가\n"
             f"증거금 약 {plan['margin']:,.2f} USDT (주문 금액 {plan['notional']:,.2f} USDT)\n"
             f"수량 {fmt_qty(plan['qty'])} · 현재가 {_price(plan['mark'])}\n\n"
-            f"{exit_text(self.cfg['hold_h'], self.cfg['stop_pct'])}\n주문할까?", icon="warning", default=messagebox.NO)
+            f"{detail}\n주문할까?", icon="warning", default=messagebox.NO)
         if not ok or api is not self.api:
             self._order_end("주문 취소함")
             return
-        self._place(api, plan, "수동")
+        if base:
+            self._place_manual_add(api, plan)
+        else:
+            self._place(api, plan, "수동")
+
+    def _place_manual_add(self, api, plan):
+        base = plan['existing']
+        key = f"{plan['symbol']}|{plan['side']}"
+        if key in self._closing:
+            self._order_end(f"{key} 청산 중 · 추가 진입 생략", '#e04040')
+            return
+        tracked = self._tracked.get(key)
+        account = live_trader.account_token(api)
+        plan['order_id'] = live_trader.new_loss_add_id()
+        if tracked and tracked.get('account') in (None, account):
+            automatic = tracked.get('loss_add')
+            if tracked.get('manual_add') or (automatic and not automatic.get('applied') and
+                    (automatic.get('filled_qty') or base['qty'] > tracked.get('qty', base['qty']))):
+                self._order_end(f"{key} 이전 추가 주문 확인 중", '#b36b00')
+                return
+            tracked['manual_add'] = {'id': plan['order_id'], 'account': account, 'base_qty': base['qty']}
+            try:
+                self._save_state()
+            except OSError as exc:
+                tracked.pop('manual_add')
+                self._order_end(f"추가 진입 상태 저장 실패: {exc}", '#e04040')
+                return
+        else:
+            tracked = None
+
+        def done(res, err):
+            if err is None:
+                if tracked is not None:
+                    tracked['manual_add']['filled_qty'] = res[0]
+                    self._try_save()
+                detail = f"추가 수량 {res[0]:g} · 체결가 {_price(res[1])}"
+                self._log('수동', key, '추가 진입', detail)
+                self._order_end(f"{key} 추가 진입 체결 · {detail}", '#2fa84f')
+                return
+            code = getattr(err, 'code', None)
+            if tracked is not None and (isinstance(err, OrderError) or
+                    (isinstance(code, int) and code < -1 and code not in (-3, -1000, -1001, -1006, -1007))):
+                tracked.pop('manual_add', None)
+                self._try_save()
+            detail = self._why(err)
+            self._log('수동', key, '추가 진입 확인 필요', detail)
+            self._order_end(f"{key} 추가 진입 결과 · {detail}", '#e04040')
+        self._order_run(execute_order, (api, plan), done)
 
     def request_close(self):
         coin = self._ticker_entry.get().strip().upper()
@@ -770,14 +835,14 @@ class LivePanel(tk.Frame):
         self._log('자동 물타기', key, status, detail)
         self._order_end(f"{key} 자동 물타기 {status} · {detail}", '#2fa84f' if status == '체결' else '#b36b00')
 
-    def _recover_loss_add(self, key, tracked, res, err):
+    def _recover_add(self, key, tracked, field, res, err):
         self._ordering = False
         if err is None and self._tracked.get(key) is tracked:
             qty = float(res.get('executedQty') or 0)
             if qty > 0:
-                tracked['loss_add']['filled_qty'] = qty
+                tracked[field]['filled_qty'] = qty
                 self._try_save()
-                self._log('자동 물타기', key, '체결 확인', f'수량 {qty:g}')
+                self._log('수동' if field == 'manual_add' else '자동 물타기', key, '체결 확인', f'수량 {qty:g}')
 
     def _manage(self, positions):
         """방금 조회한 실제 포지션으로 추적 목록을 맞추고, 시간·손절에 걸린 것을 청산한다."""
@@ -803,21 +868,25 @@ class LivePanel(tk.Frame):
             t.pop("miss", None)
             t.pop("miss_at", None)
             t["roi"] = p["roi"]
-            addition = t.get('loss_add')
-            if addition and not addition.get('applied') and t.get('account') == account:
+            field = 'manual_add' if t.get('manual_add') else 'loss_add'
+            addition = t.get(field)
+            if addition and not addition.get('applied') and addition.get('account', t.get('account')) == account:
                 if self._ordering:
                     continue
-                base_qty = t['qty']
+                base_qty = addition['base_qty'] if field == 'manual_add' else t['qty']
                 filled_qty = addition.get('filled_qty')
                 if filled_qty and math.isclose(p['qty'], base_qty + filled_qty, rel_tol=1e-9):
                     t.update(entry=p['entry'], qty=p['qty'])
-                    addition['applied'] = True
+                    if field == 'manual_add':
+                        t.pop(field)
+                    else:
+                        addition['applied'] = True
                     changed = True
                 elif not filled_qty and p['qty'] > base_qty:
                     # Restart or timeout after the market order. Only look up the original ID.
                     self._ordering = True
                     self._order_run(self.api.query_order, (p['symbol'], addition['id']),
-                                    lambda res, err, k=key, tr=t: self._recover_loss_add(k, tr, res, err))
+                                    lambda res, err, k=key, tr=t, f=field: self._recover_add(k, tr, f, res, err))
                     continue
                 elif filled_qty and math.isclose(p['qty'], base_qty, rel_tol=1e-9):
                     # The position snapshot has not caught up with the confirmed fill yet.
@@ -833,7 +902,7 @@ class LivePanel(tk.Frame):
                 self._set_order_info(f"{key.split('|')[0]} {msg}", "#e04040")
                 continue
             expired = t['hold_h'] and now - t['t'] >= t['hold_h'] * 3600
-            if (not expired and not self._ordering and self._state_ok and not addition
+            if (not expired and not self._ordering and self._state_ok and not t.get('loss_add') and not t.get('manual_add')
                     and t.get('account') == account and t.get('initial_margin', 0) > 0
                     and math.isclose(p['qty'], t.get('qty', 0), rel_tol=1e-9)
                     and now >= t.get('add_retry_at', 0) and p['roi'] is not None

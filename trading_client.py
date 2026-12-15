@@ -107,6 +107,7 @@ AUTO_ENTRY_MIN_LISTING_DAYS = 90    # [2026-11-26 19시 수동, 사용자 요청
 #     기기마다 파일을 따로 써서 git 충돌이 안 나고, 차단 판단은 모든 기기의 liquidations_mock_*.json 을 합쳐서 한다.
 # 되돌리기: AUTO_RESIGNAL_GAP_H=0, AUTO_LIQ_BLOCK_H=0 또는 backups\20261123_reentry_guard\trading_client.py
 AUTO_SEEN_FILE = os.path.join(SCRIPT_DIR, "auto_entry_seen.json")   # 기기별(.gitignore)
+CF_STATE_FILE = Path(SCRIPT_DIR) / "forecast_entry_state.cfg"  # 기기별 최근 2개 마감봉
 import socket as _socket
 AUTO_LIQ_DIR = _fallback_dir   # trading 폴더(git)
 AUTO_LIQ_FILE = os.path.join(AUTO_LIQ_DIR, "liquidations_mock_%s.json" % re.sub(r'[^A-Za-z0-9_-]', '_', _socket.gethostname() or 'pc'))
@@ -1478,13 +1479,15 @@ class TradingClient:
         self.cf_tree.tag_configure("short", foreground="#e04040")
         self.cf_tree.bind("<Double-1>", self._cf_dblclick)
         self._cf_bar = None
-        self._cf_signal_bar = None
+        self._cf_state = self._load_cf_state()
+        self._cf_latest = None
+        self._cf_dispatch_pending = False
+        self._cf_decision_bar = None
         self._cf_decisions = {}
         self._cf_last_run_at = None
         self._cf_retry_at = 0.0
         self._cf_busy = False
         self._cf_result = None
-        self._cf_prev = None   # 직전 예측의 {(코인, 방향)}; None이면 다음 예측은 기준만 잡고 진입 안 함
         self._highlight_cf_auto()
         self.root.after(5000, self._cf_tick)
 
@@ -1510,6 +1513,8 @@ class TradingClient:
                 due = self._cf_bar != bar
             if due and now.minute >= 1 and tick >= self._cf_retry_at:
                 self._cf_run()
+            elif self._cf_dispatch_pending and self._cf_latest is not None and self._cf_latest[0] == bar:
+                self._cf_render_prediction(self._cf_latest, now)
         finally:
             self.root.after(15000, self._cf_tick)
 
@@ -1523,11 +1528,16 @@ class TradingClient:
         self._cf_busy = True
         self._cf_last_run_at = time.monotonic()
         self._cfg(self._cf_info, text="예측 계산 중…", fg="#555555")
+        now = self._cf_now_kst()
+        previous = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+        needs_previous = previous.isoformat() not in self._cf_state
 
         def work():
             try:
                 import chart_forecast
-                self._cf_result = chart_forecast.predict_live(include_entry_signals=True)
+                self._cf_result = chart_forecast.predict_live(
+                    include_entry_signals=True, include_previous=needs_previous,
+                    as_of=now.replace(tzinfo=timezone(timedelta(hours=9))))
             except Exception as e:
                 self._cf_result = e
         threading.Thread(target=work, daemon=True).start()
@@ -1566,19 +1576,24 @@ class TradingClient:
             self._cf_retry_at = time.monotonic() + max(120, int(retry_after) if retry_after.isdecimal() else 0)
             self._cfg(self._cf_info, text=f"예측 실패({res}) · 재시도 대기 중", fg="#e04040")
             return
-        ts, h, R = res
         now = self._cf_now_kst()
         bar = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
-        if ts != bar:
+        if res[0] != bar:
             self._cf_retry_at = 0
             self._cfg(self._cf_info, text="새 기준봉 예측 대기 중", fg="#555555")
             return
-        if not R.attrs.get('uses_entry_model'):
+        if not res[2].attrs.get('uses_entry_model'):
             self._cfg(self._cf_info, text="진입용 예측 표를 사용할 수 없음 · 코드 버전 확인", fg="#e04040")
             return
+        self._cf_latest = res
+        self._cf_render_prediction(res, now)
+        self._cf_retry_at = 0
+
+    def _cf_render_prediction(self, result, now):
+        ts, h, R = result
         rows = R.to_dict('records')
         entry_sig = self._cf_entry_signals(rows)
-        decisions = self._cf_consider_signals(ts, entry_sig)
+        decisions = self._cf_consider_signals(ts, entry_sig, R.attrs.get('prior_forecast'))
         t = self.cf_tree
         t.delete(*t.get_children())
         for r in rows:
@@ -1592,53 +1607,124 @@ class TradingClient:
                   text=f"1시간봉 마감 {ts + timedelta(hours=1):%m-%d %H:%M} KST · 계산 {now:%H:%M} · "
                        f"다음 {h}h 시장대비 · {len(rows)}종목 · 진입 후보 숏 {n_short} / 롱 {n_long}")
         self._cf_bar = ts
-        self._cf_retry_at = 0
 
-    def _cf_consider_signals(self, ts, entry_sig):
-        if self._cf_signal_bar == ts:
+    @staticmethod
+    def _load_cf_state():
+        try:
+            data = json.loads(CF_STATE_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return {bar: record for bar, record in data.items()
+                        if isinstance(record, dict) and isinstance(record.get('signals'), dict)
+                        and isinstance(record.get('checked', []), list)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_cf_state(self):
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=CF_STATE_FILE.parent, delete=False) as f:
+                path = Path(f.name)
+                json.dump(self._cf_state, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            path.replace(CF_STATE_FILE)
+            return True
+        except OSError as exc:
+            print(f"예측 진입 상태 저장 실패: {exc}")
+            return False
+        finally:
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _cf_consider_signals(self, ts, entry_sig, prior_forecast=None):
+        bar = ts.isoformat()
+        if self._cf_decision_bar != bar:
+            self._cf_decision_bar = bar
+            self._cf_decisions = {}
+        prev_ts = ts - timedelta(hours=1)
+        prev_bar = prev_ts.isoformat()
+        prev = self._cf_state.get(prev_bar)
+        if prev is None and prior_forecast is not None and prior_forecast[0] == prev_ts:
+            rows = prior_forecast[1]
+            prev = {'signals': {ticker: side for ticker, (side, _) in self._cf_entry_signals(rows).items()},
+                    'observed': [row['coin'] for row in rows]}
+            self._cf_state[prev_bar] = prev
+        current = self._cf_state.setdefault(bar, {'signals': {}, 'checked': []})
+        current['signals'] = {ticker: side for ticker, (side, _) in entry_sig.items()}
+        current.pop('observed', None)
+        self._cf_state = {key: self._cf_state[key] for key in (prev_bar, bar) if key in self._cf_state}
+
+        mock = bool(self.auto_cfg.get('cf_on'))
+        live = self._live_auto('cf')
+        checked = current.setdefault('checked', [])
+        pending = {mode for mode, enabled in (('mock', mock), ('live', live)) if enabled and mode not in checked}
+        self._cf_dispatch_pending = False
+        if not (mock or live) or prev is None:
+            self._save_cf_state()
+            message = "직전 1시간봉 예측 데이터 대기" if mock or live else "모의·실전 예측 자동진입 OFF"
+            return dict.fromkeys(entry_sig, message)
+        if not pending:
             return {ticker: self._cf_decisions.get(ticker, "이 봉의 진입 판단 완료") for ticker in entry_sig}
-        consecutive = self._cf_signal_bar == ts - timedelta(hours=1)
-        live = self._live_auto('cf')  # [2026-12-15] 실전 예측 자동주문(모의와 따로 켬)
-        enabled = self.auto_cfg.get('cf_on') or live
-        prev = self._cf_prev
-        current = {(coin, side) for coin, (side, _) in entry_sig.items()}
-        decisions = {}
-        market_rows = []
-        if enabled and consecutive and prev is not None and current - prev:
-            market_rows, _ = self._status_rows("binance")
-            if not market_rows or any(row.get("interval") != "1h" for row in market_rows):
-                return dict.fromkeys(entry_sig, "바이낸스 주문용 1시간 데이터 대기")
-        self._cf_signal_bar = ts
-        self._cf_prev = current
+
+        market_rows, mtime = self._status_rows('binance')
+        now = time.time()
+        if not market_rows or not mtime or now - mtime > STALE_SEC or any(row.get('interval') != '1h' for row in market_rows):
+            self._cf_dispatch_pending = True
+            return dict.fromkeys(entry_sig, "바이낸스 주문용 1시간 데이터 대기")
+        ready = set(pending)
+        if 'mock' in ready:
+            stamp = self._entry_epoch(self._account[1]) if self._account else None
+            if stamp is None or not -2 <= now - stamp <= 30 or self._position_reset_pending:
+                ready.remove('mock')
+        self._cf_dispatch_pending = pending != ready
+        if not ready:
+            return dict.fromkeys(entry_sig, "모의 계좌 최신 데이터 대기")
+
+        if 'plan' not in current:
+            observed = set(prev['observed']) if 'observed' in prev else None
+            reasons = {}
+            new = []
+            for ticker, (side, probability) in entry_sig.items():
+                last = self._auto_last_seen.get(('forecast:binance', ticker, side.upper()))
+                if observed is not None and ticker not in observed:
+                    reasons[ticker] = "해당 종목 직전 봉 예측 없음"
+                elif prev['signals'].get(ticker) == side:
+                    reasons[ticker] = "직전 봉에도 있던 신호"
+                elif last is not None and AUTO_RESIGNAL_GAP_H and now - last < AUTO_RESIGNAL_GAP_H * 3600:
+                    reasons[ticker] = f"최근 {AUTO_RESIGNAL_GAP_H:g}시간에 같은 신호"
+                else:
+                    new.append((ticker, side, probability))
+            new.sort(key=lambda item: (-item[2], item[0]))
+            for ticker, _, _ in new[self.CF_MAX_PER_HOUR:]:
+                reasons[ticker] = f"시간당 후보 {self.CF_MAX_PER_HOUR}개 제한"
+            current['plan'] = {ticker: side for ticker, side, _ in new[:self.CF_MAX_PER_HOUR]}
+            current['reasons'] = reasons
+        decisions = dict(current['reasons'])
+        signals = [(ticker, side.upper()) for ticker, side in current['plan'].items()
+                   if ticker in entry_sig and entry_sig[ticker][0] == side]
+        # 요청 전에 기록해 같은 마감봉을 재시작해도 이미 처리한 계좌에 다시 보내지 않는다.
+        current['checked'] = sorted(set(checked) | ready)
+        if not self._save_cf_state():
+            current['checked'] = checked
+            self._cf_dispatch_pending = True
+            return dict.fromkeys(entry_sig, "예측 진입 상태 저장 재시도 대기")
+        if not checked:
+            for ticker, (side, _) in entry_sig.items():
+                self._record_auto_signal('forecast:binance', ticker, side.upper(), now)
+            self._save_auto_seen()
         self._cf_decisions = decisions
-        new = []
-        now_ts = time.time()
-        for ticker, (side, probability) in entry_sig.items():
-            recent = self._record_auto_signal("forecast:binance", ticker, side.upper(), now_ts)
-            if not enabled:
-                decisions[ticker] = "모의·실전 예측 자동진입 OFF"
-            elif prev is None or not consecutive:
-                decisions[ticker] = "직전 봉 확인 전 · 첫 신호 기록"
-            elif (ticker, side) in prev:
-                decisions[ticker] = "직전 봉에도 있던 신호"
-            elif recent:
-                decisions[ticker] = f"최근 {AUTO_RESIGNAL_GAP_H:g}시간에 같은 신호"
-            else:
-                new.append((ticker, side.upper(), probability))
-        self._save_auto_seen()
-        if not new:
-            return decisions
-        new.sort(key=lambda item: (-item[2], item[0]))
-        for ticker, _, _ in new[self.CF_MAX_PER_HOUR:]:
-            decisions[ticker] = f"시간당 후보 {self.CF_MAX_PER_HOUR}개 제한"
-        signals = [(ticker, side) for ticker, side, _ in new[:self.CF_MAX_PER_HOUR]]
-        rows_by_t = {row["ticker"]: row for row in market_rows}
-        if live:
+        rows_by_t = {row['ticker']: row for row in market_rows}
+        if 'live' in ready and signals:
             self._send_live_signals('cf', signals, rows_by_t)
-        if self.auto_cfg.get('cf_on'):
-            self._submit_auto_signals("binance", signals, rows_by_t, source="예측", decisions=decisions)
-        else:
-            decisions.update((ticker, "실전으로 전달 (모의 OFF)") for ticker, _ in signals)
+            decisions.update((ticker, "실전 예측 주문 검사 중") for ticker, _ in signals)
+        if 'mock' in ready and signals:
+            self._submit_auto_signals('binance', signals, rows_by_t, source="예측", decisions=decisions)
+        elif 'mock' in pending:
+            decisions.update((ticker, "모의 계좌 최신 데이터 대기") for ticker, _ in signals)
         return decisions
 
     # ── [2026-11-26 수동, 사용자 요청] 상황 탭 ─────────────────────────
@@ -3980,7 +4066,7 @@ class TradingClient:
             elif not (self.auto_cfg['on'] or self.auto_cfg['cf_on']):
                 self._cfg(self.auto_entry_status, text="")
             if self.auto_cfg['cf_on'] != was_cf_on:
-                self._cf_prev = None
+                self._cf_dispatch_pending = True
                 if self.auto_cfg['cf_on']:
                     self._cfg(self.auto_entry_status, text="예측 켜짐 — 새 신호부터 진입", fg="#2f7fbf")
             self._highlight_auto_entry_button()

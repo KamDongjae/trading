@@ -6350,6 +6350,8 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
     global balance
     if not ticker: return False, "티커 없음"
     existing = positions.get(ticker)
+    if existing and entry_source == 'auto':
+        return False, "이미 보유 중인 종목 — 자동진입 건너뜀"
     if existing and existing.get('position_type') != position_type:
         return False, "반대 방향 포지션이 이미 있습니다 (먼저 청산 후 진입하세요)"
     if loss_add_mark is not None and (not existing or existing.get('loss_added')):
