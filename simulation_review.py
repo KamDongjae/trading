@@ -93,6 +93,7 @@ RETURN_REVIEW_FOCUS = (
     "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
     "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
     "return_scale_observer의 같은 종목·시각 양방향 점수는 비용을 넘긴 방향의 점수 순서를 보여줍니다. "
+    "admission_recalibration_observer는 두 점수가 모두 진입 전에 저장된 시각부터 같은 정산으로 비교합니다. "
     "policy_attribution에서는 기존 점수와 새 점수가 다르게 진입한 원인별로 정산 완료 순손익과 미정산 건수를 확인하세요. "
     "return_settlement_audit에서 독립 대조된 개별 정산과 전체 4시간 승률 표본을 구분하세요. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
@@ -314,6 +315,7 @@ def review_result_evidence(result):
     adaptive = joint.get("adaptive_thresholds", {})
     four_action = joint.get("four_action_observation", {})
     return_scale = joint.get("return_scale_observer", {})
+    admission_recalibration = joint.get("admission_recalibration_observer", {})
     rank_depth = universe.get("candidate_rank_comparison", {}).get("rank_depth_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
@@ -338,6 +340,12 @@ def review_result_evidence(result):
                                                                  "at_55", "net_delta_at_same_count_pct", "passes_forward_55_profit_and_score",
                                                                  "same_contract_direction_score_order") if key in detail}
                               for state, detail in return_scale.get("by_regime", {}).items()},
+            },
+            "admission_recalibration_observer": {
+                **{key: admission_recalibration[key] for key in ("status", "revision", "overall", "reference") if key in admission_recalibration},
+                "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "awaiting_four_hours", "at_55",
+                                                                 "same_contract_direction_score_order") if key in detail}
+                              for state, detail in admission_recalibration.get("by_regime", {}).items()},
             },
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},

@@ -9,6 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
+import score_entry_binance_candle_admission_recalibration_paper as admission_paper
 import score_entry_binance_candle_forward as storage
 import score_entry_binance_candle_four_action_paper as four_action_paper
 import score_entry_binance_candle_joint_disagreement_paper as disagreement_paper
@@ -73,6 +74,10 @@ def load(parent, path=PLAN):
         result["return_scale"] = return_scale_paper.load(meta)
     except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
         result["return_scale_error"] = str(error)
+    try:
+        result["admission_recalibration"] = admission_paper.load(result.get("return_scale"))
+    except (OSError, EOFError, KeyError, TypeError, ValueError) as error:
+        result["admission_recalibration_error"] = str(error)
     return result
 
 
@@ -191,7 +196,7 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
     adaptive_scan = None
     opportunity_scan = None
     exclusive_scan = None
-    observations = {"viability_scan": None, "disagreement_scan": None, "return_scale_scan": None}
+    observations = {"viability_scan": None, "disagreement_scan": None, "return_scale_scan": None, "admission_recalibration_scan": None}
     with db:
         db.execute("BEGIN IMMEDIATE")
         decided = max(now(), checked)
@@ -232,6 +237,16 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
                         observations["return_scale_scan"] = {"status": "unavailable", "detail": str(error)}
                     finally:
                         db.execute("RELEASE return_scale_observation")
+                if plan.get("admission_recalibration") is not None:
+                    db.execute("SAVEPOINT admission_recalibration_observation")
+                    try:
+                        observations["admission_recalibration_scan"] = admission_paper.publish(
+                            db, plan["admission_recalibration"], data, leaders, now)
+                    except (KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+                        db.execute("ROLLBACK TO admission_recalibration_observation")
+                        observations["admission_recalibration_scan"] = {"status": "unavailable", "detail": str(error)}
+                    finally:
+                        db.execute("RELEASE admission_recalibration_observation")
         existing = saved()
     if existing is None:
         return {"status": "missed_paper_fill"}
@@ -331,14 +346,17 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
         four_action = four_action_paper.summarize(db, revision, offered, raw_book, observed, checked)
     except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
         four_action = {"status": "unavailable", "detail": str(error)}
-    return_scale = {"status": "not_registered"}
-    if "return_scale_error" in plan:
-        return_scale = {"status": "unavailable", "detail": plan["return_scale_error"]}
-    elif plan.get("return_scale") is not None:
-        try:
-            return_scale = return_scale_paper.summarize(db, plan["return_scale"], offered, observed, checked)
-        except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
-            return_scale = {"status": "unavailable", "detail": str(error)}
+    score_observations = {}
+    for name, reference in (("return_scale", None), ("admission_recalibration", plan.get("return_scale"))):
+        report = {"status": "not_registered"}
+        if f"{name}_error" in plan:
+            report = {"status": "unavailable", "detail": plan[f"{name}_error"]}
+        elif plan.get(name) is not None:
+            try:
+                report = return_scale_paper.summarize(db, plan[name], offered, observed, checked, reference=reference)
+            except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
+                report = {"status": "unavailable", "detail": str(error)}
+        score_observations[f"{name}_observer"] = report
     trial = {"status": "not_registered"}
     if "opportunity_error" in plan:
         trial = {"status": "unavailable", "detail": plan["opportunity_error"]}
@@ -372,7 +390,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
             "four_action_observation": four_action,
-            "return_scale_observer": return_scale,
+            **score_observations,
             **observations,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 

@@ -52,18 +52,18 @@ def prior_logits(rows):
     return np.log(np.clip(np.column_stack([missing, native]), 1e-6, 1.))
 
 
-def forecast(past, offered, mode, *, design_matrix=design):
-    base, test_base = prior_logits(past), prior_logits(offered)
-    x, test = design_matrix(past, mode), design_matrix(offered, mode)
+def fitted_logits(base, matrix, coefficients):
+    amended = base.copy()
+    amended[:, 1:] += matrix @ coefficients
+    return amended - logsumexp(amended, axis=1, keepdims=True)
+
+
+def fit_adjustment(past, mode, *, design_matrix=design):
+    base, x = prior_logits(past), design_matrix(past, mode)
     y = np.select([past.long_net_pct.gt(0.), past.short_net_pct.gt(0.)], [1, 2], default=0)
     outcomes = np.eye(3)[y]
     weight = weighted_windows(past).to_numpy()
     penalty = np.r_[2., np.full(x.shape[1] - 1, 12.)][:, None]
-
-    def fitted_logits(base_logits, matrix, beta):
-        amended = base_logits.copy()
-        amended[:, 1:] += matrix @ beta
-        return amended - logsumexp(amended, axis=1, keepdims=True)
 
     def objective(parameters):
         beta = parameters.reshape(x.shape[1], 2)
@@ -75,8 +75,17 @@ def forecast(past, offered, mode, *, design_matrix=design):
     fitted = minimize(objective, np.zeros(x.shape[1] * 2), jac=True, method="L-BFGS-B")
     if not fitted.success:
         raise RuntimeError(f"The {mode} four-action calibration did not converge: {fitted.message}")
-    probability = np.exp(fitted_logits(test_base, test, fitted.x.reshape(x.shape[1], 2)))
+    return fitted.x.reshape(x.shape[1], 2)
+
+
+def apply_adjustment(offered, coefficients, mode, *, design_matrix=design):
+    probability = np.exp(fitted_logits(prior_logits(offered), design_matrix(offered, mode), coefficients))
     return offered.assign(calibrated_long=probability[:, 1], calibrated_short=probability[:, 2])
+
+
+def forecast(past, offered, mode, *, design_matrix=design):
+    coefficients = fit_adjustment(past, mode, design_matrix=design_matrix)
+    return apply_adjustment(offered, coefficients, mode, design_matrix=design_matrix)
 
 
 def actions(forecasts):

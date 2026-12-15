@@ -19,6 +19,10 @@ METHODS = ("all_quoted_contracts", "entry_contracts")
 
 def snapshot(past, offered):
     scores = returns.forecast_return(offered, returns.fit_distribution(past, MODE), MODE)
+    return entry_flags(scores)
+
+
+def entry_flags(scores):
     actions = CAL.actions(scores)
     fixed = FOUR.top(actions, ["probability"])
     raw = FOUR.native_control(actions)
@@ -48,33 +52,47 @@ def design(rows, mode):
                             states * changes[:, :1] * 5., states * changes[:, 1:] * 5.])
 
 
+def anchored(rows):
+    fixed_inputs = {head: rows[f"calibrated_{side}"] for head, side in zip(CAL.HEADS, SIDES, strict=True)}
+    # Design uses the saved original heads. The likelihood starts at the fixed heads.
+    return rows.rename(columns={head: f"original_{head}" for head in CAL.HEADS}).assign(**fixed_inputs)
+
+
+def original_context(rows, mode):
+    return design(rows.assign(**{head: rows[f"original_{head}"] for head in CAL.HEADS}), mode)
+
+
+def fit_recalibration(known):
+    return CAL.fit_adjustment(anchored(known), returns.REGIME_MODE, design_matrix=original_context)
+
+
+def apply_recalibration(current, coefficients):
+    adjusted = CAL.apply_adjustment(anchored(current), coefficients, returns.REGIME_MODE, design_matrix=original_context)
+    return adjusted.assign(**{head: current[head] for head in CAL.HEADS})
+
+
 def recalibrate(known, current):
-    def anchored(rows):
-        fixed_inputs = {head: rows[f"calibrated_{side}"] for head, side in zip(CAL.HEADS, SIDES, strict=True)}
-        # Design uses the saved original heads. The likelihood starts at the fixed heads.
-        return rows.rename(columns={head: f"original_{head}" for head in CAL.HEADS}).assign(**fixed_inputs)
-
-    def original_context(rows, mode):
-        return design(rows.assign(**{head: rows[f"original_{head}"] for head in CAL.HEADS}), mode)
-
     result = {}
     entries = known.loc[entry_contracts(known)]
     if entries.signal_at.nunique() < 3 * MIN_CALIBRATION:
         return result
     for method, training in zip(METHODS, (known, entries), strict=True):
-        adjusted = CAL.forecast(anchored(training), anchored(current), returns.REGIME_MODE, design_matrix=original_context)
-        result[method] = CAL.actions(adjusted.assign(**{head: current[head] for head in CAL.HEADS}))
+        result[method] = CAL.actions(apply_recalibration(current, fit_recalibration(training)))
     return result
 
 
-def prior_forecasts(earlier):
-    first_stage, predictions, seals = [], {name: [] for name in ("fixed", *METHODS)}, {}
+def fixed_snapshots(earlier):
     for month, offered in earlier.groupby("block_start", sort=True):
         base = AUDIT.recent(earlier, month)
         if base.signal_at.nunique() < 3 * MIN_CALIBRATION:
             continue
         base_proof = SCORE.fit_receipt(base, month)
-        current = snapshot(base, offered)
+        yield month, snapshot(base, offered), base_proof
+
+
+def prior_forecasts(earlier):
+    first_stage, predictions, seals = [], {name: [] for name in ("fixed", *METHODS)}, {}
+    for month, current, base_proof in fixed_snapshots(earlier):
         if first_stage:
             known = AUDIT.recent(pd.concat(first_stage, ignore_index=True), month)
             if adjusted := recalibrate(known, current):

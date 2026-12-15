@@ -44,6 +44,7 @@ def read(db, revision, offers, observed):
                                db, params=(revision, observed.isoformat()))
     for field in ("signal_at", "verified_at"):
         stored[field] = pd.to_datetime(stored[field], format="ISO8601")
+    stored = stored.astype({field: float for field in PAYOUTS.values()})
     records = offers.merge(stored, on="signal_at", validate="one_to_one")
     if len(records) != len(stored) or not records.complete_at.le(records.verified_at).all():
         raise ValueError("A four-action receipt needs the original forecast and completed holding window")

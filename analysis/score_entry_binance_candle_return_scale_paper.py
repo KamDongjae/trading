@@ -66,12 +66,8 @@ def register(parent, *, path=PLAN, now=kst_now):
     return load(parent, path)
 
 
-def publish(db, plan, paired, leaders, parent_seal, now):
-    import score_entry_binance_candle_funded_return_scale as model
-
+def leader_features(paired, leaders, fields):
     pair = paired.iloc[0]
-    if pd.Timestamp(plan["registered_at_kst"]) >= pair.signal_at:
-        return {"status": "outside_registration_window"}
     rows = []
     for role, leader in zip(("long", "short"), leaders, strict=True):
         contract = leader["contract"]
@@ -80,13 +76,16 @@ def publish(db, plan, paired, leaders, parent_seal, now):
                 or float(leader[f"p_{role}"]) != pair[f"{role}_probability"]):
             raise ValueError("The return forecast must use both original directional leader scores before fill")
         rows.append({"contract": contract, "market_regime": pair.market_regime, "long_leader": contract == pair.long_contract,
-                     "short_leader": contract == pair.short_contract, "r4": pair[f"{role}_r4"], "relative24": pair[f"{role}_relative24"],
+                     "short_leader": contract == pair.short_contract, **{key: pair[f"{role}_{key}"] for key in fields},
                      "p_calibrated_long": leader["p_long"], "p_calibrated_short": leader["p_short"]})
     features = pd.DataFrame(rows)
-    if (not np.isfinite(features[["r4", "relative24"]]).all(axis=None)
+    if (not np.isfinite(features[list(fields)]).all(axis=None)
             or features.drop_duplicates().contract.duplicated().any()):
         raise ValueError("Both roles must reproduce the same closed inputs on a shared contract")
-    scored = model.forecast_return(features, np.asarray(plan["coefficients"]), plan["mode"])
+    return features
+
+
+def seal(db, plan, pair, scored, parent_seal, now):
     payload = {f"{role}_leader_{side}_probability": float(scored[f"calibrated_{side}"].iat[index])
                for index, role in enumerate(("long", "short")) for side in ("long", "short")}
     sealed = max(parent_seal, now())
@@ -97,6 +96,17 @@ def publish(db, plan, paired, leaders, parent_seal, now):
     saved = db.execute("SELECT sealed_at FROM paper_joint_return_scale_forecast WHERE revision=? AND signal_at=?",
                        (plan["revision"], pair.signal_at.isoformat())).fetchone()
     return {"status": "sealed_before_fill", "decided_at_kst": saved[0]}
+
+
+def publish(db, plan, paired, leaders, parent_seal, now):
+    import score_entry_binance_candle_funded_return_scale as model
+
+    pair = paired.iloc[0]
+    if pd.Timestamp(plan["registered_at_kst"]) >= pair.signal_at:
+        return {"status": "outside_registration_window"}
+    features = leader_features(paired, leaders, ("r4", "relative24"))
+    scored = model.forecast_return(features, np.asarray(plan["coefficients"]), plan["mode"])
+    return seal(db, plan, pair, scored, parent_seal, now)
 
 
 def actions(offers):
@@ -124,19 +134,16 @@ def settlement_counts(scored, observed):
             "due_without_verified_settlement_after_lag": int(late.sum())}
 
 
-def summarize(db, plan, offers, observed, checked):
-    import score_entry_binance_candle_funded_return_scale as model
-
-    four = model.calibration.paid_four
+def read_forecasts(db, plan, observed):
     sealed = pd.read_sql_query("""SELECT signal_at,sealed_at,probabilities FROM paper_joint_return_scale_forecast
                                   WHERE revision=? AND joint_revision=? AND sealed_at<=?""",
                                db, params=(plan["revision"], plan["joint_revision"], observed.isoformat()))
-    result = {"status": "awaiting_first_publication" if sealed.empty else "observing", "revision": plan["revision"],
-              "registered_at_kst": plan["registered_at_kst"], "mode": "paper_only"}
-    if sealed.empty:
-        return result
     for column in ("signal_at", "sealed_at"):
         sealed[column] = pd.to_datetime(sealed[column], format="ISO8601")
+    return sealed
+
+
+def verified_actions(db, plan, offers, observed, checked, sealed):
     matched = offers.merge(sealed, on="signal_at", validate="one_to_one")
     if (len(matched) != len(sealed) or not matched.decided_at.le(matched.sealed_at).all()
             or not matched.sealed_at.lt(matched.timestamp).all() or not matched.signal_at.gt(pd.Timestamp(plan["registered_at_kst"])).all()):
@@ -150,7 +157,19 @@ def summarize(db, plan, offers, observed, checked):
     if (set(payload) != set(names) or not payload[names].apply(lambda column: column.between(0., 1.)).all(axis=None)
             or (payload[names[:2]].sum(axis=1) > 1. + 1.e-10).any() or (payload[names[2:]].sum(axis=1) > 1. + 1.e-10).any()):
         raise ValueError("Every sealed contract needs two finite, mutually exclusive probabilities")
-    candidates = actions(matched.join(payload))
+    return actions(matched.join(payload))
+
+
+def summarize(db, plan, offers, observed, checked, *, reference=None):
+    import score_entry_binance_candle_funded_return_scale as model
+
+    four = model.calibration.paid_four
+    sealed = read_forecasts(db, plan, observed)
+    result = {"status": "awaiting_first_publication" if sealed.empty else "observing", "revision": plan["revision"],
+              "registered_at_kst": plan["registered_at_kst"], "mode": "paper_only"}
+    if sealed.empty:
+        return result
+    candidates = verified_actions(db, plan, offers, observed, checked, sealed)
     raw = four.native_control(candidates)
     ranked = four.top(candidates, ["probability"])
     booked = four.STUDY.AUDIT.execute(ranked.loc[ranked.probability.ge(TARGET)], "probability")
@@ -173,6 +192,27 @@ def summarize(db, plan, offers, observed, checked):
     for regime, report in (("all", result["overall"]), *result["by_regime"].items()):
         rows = candidates if regime == "all" else candidates.loc[candidates.market_regime.eq(regime)]
         report["same_contract_direction_score_order"] = model.direction_order(rows)
+    if reference is not None:
+        reference_seals = read_forecasts(db, reference, observed)
+        matched = reference_seals.merge(sealed[["signal_at", "sealed_at"]], on="signal_at", suffixes=("", "_trial"), validate="one_to_one")
+        if len(matched) != len(sealed) or not matched.sealed_at.le(matched.sealed_at_trial).all():
+            raise ValueError("Every recalibrated forecast needs an earlier fixed forecast at the same clock")
+        control = verified_actions(db, reference, offers, observed, checked, matched)
+        control_rank = four.top(control, ["probability"])
+        control_book = four.STUDY.AUDIT.execute(control_rank.loc[control_rank.probability.ge(TARGET)], "probability")
+
+        def reference_summary(rows, trial_rank, ref_rank, trial_book, ref_book, *, by_decision=False):
+            attribution = model.policy_attribution(trial_rank, ref_rank, trial_book, ref_book)
+            return {"same_contract_direction_score_order": model.direction_order(rows)["fixed"],
+                    "at_55": four.metric(ref_book.dropna(subset=["net_pct"])),
+                    "policy_attribution": attribution if by_decision else attribution["overall"]}
+
+        compared = (control, ranked, control_rank, booked, control_book)
+        result["reference"] = {"revision": reference["revision"], "comparison_starts_at_kst": sealed.signal_at.min().isoformat(),
+                               "policy_attribution_labels": {"fixed": plan["mode"], "raw": reference["mode"]},
+                               **reference_summary(*compared, by_decision=True),
+                               "by_regime": {state: reference_summary(*(rows.loc[rows.market_regime.eq(state)] for rows in compared))
+                                             for state in model.SCORE.STATES}}
     return result
 
 
