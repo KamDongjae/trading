@@ -226,8 +226,11 @@ def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
             "opportunity_scan": opportunity_scan, "exclusive_direction_scan": exclusive_scan, **observations}
 
 
-def paired_book(db, plan, parent, sides, observed):
+def paired_book(db, plan, parent, sides, observed, *, settled_through=None):
     meta = plan["metadata"]
+    settled_through = observed if settled_through is None else settled_through
+    if settled_through < observed:
+        raise ValueError("The settlement cutoff cannot precede the observation cutoff")
     raw = pd.read_sql_query("""SELECT s.*, p.decided_at AS raw_decided_at
                               FROM paper_calibrated_joint_direction s LEFT JOIN paper_calibrated_universe_pair p
                               ON s.universe_revision=p.revision AND s.signal_at=p.signal_at
@@ -256,7 +259,7 @@ def paired_book(db, plan, parent, sides, observed):
             raise ValueError("The two settled directions must share their original market regime")
         offer[f"{label}_ticker"] = rows.ticker
         offer[f"{label}_probability"] = rows.probability
-        complete = offer.complete_at.le(observed) & rows.settled_at.le(observed)
+        complete = offer.complete_at.le(observed) & rows.settled_at.le(settled_through)
         offer[f"{label}_net_pct"] = rows.net_pct.where(complete)
         if "opposite_net_pct" in rows:
             offer[f"{label}_opposite_net_pct"] = rows.opposite_net_pct.where(complete)
@@ -269,7 +272,8 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
 
     if set(sides) != set(universe.SIDE_HEADS):
         raise ValueError("Both raw directional journals are needed to review the joint forecasts")
-    offered = paired_book(db, plan, parent, sides, observed)
+    checked = now()
+    offered = paired_book(db, plan, parent, sides, observed, settled_through=checked)
     raw = choose(offered, "raw", 0., False).set_index("signal_at")
     funded = offered.loc[offered[["long_net_pct", "short_net_pct"]].notna().all(axis=1)]
 
@@ -303,7 +307,6 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
                   **{key: last[key] for key in ("market_regime", "long_contract", "short_contract")},
                   **{field: float(last[field]) for field in FIELDS}}
     revision = plan["metadata"]["revision"]
-    checked = now()
     policy = adaptive.review(db, revision, ARMS, offered, checked)
     try:
         raw_book = STUDY.AUDIT.execute(raw.loc[raw.probability.ge(TARGET)].reset_index(), "probability")
@@ -339,7 +342,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
         observations[f"{name}_observer"] = result
     return {"status": "observing", "mode": "paper_only", "revision": revision,
             "registered_at_kst": plan["metadata"]["registered_at_kst"], "decisions_before_fill": len(offered),
-            "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
+            "both_directions_funded": len(funded), "verified_through_kst": checked.isoformat(), "recent": recent, "comparisons": comparisons,
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
             "four_action_observation": four_action,
