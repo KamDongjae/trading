@@ -313,7 +313,8 @@ def review_result_evidence(result):
                                    if key in joint.get("opportunity_filter", {})},
             "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
         },
-        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "contract_shortlist")
+        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime",
+                                                               "contract_shortlist", "raw_4h_loss_breakdown")
                                   if key in record}
                            for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
     }
@@ -1466,6 +1467,22 @@ def contract_calibration_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
+def direction_and_cost_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_direction_and_cost.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, "status": report["status"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                "raw_4h_loss_breakdown": {name: rows["all"]["raw"]["loss_breakdown"] for name, rows in report["by_calendar"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_pair_choice_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_direction_pair_choice.json"
     try:
@@ -2189,6 +2206,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "directional_calibration": directional_calibration_snapshot(root, report),
                 "directional_rescore": directional_rescore_snapshot(root, report),
                 "contract_calibration": contract_calibration_snapshot(root, report),
+                "direction_and_cost": direction_and_cost_snapshot(root, report),
                 "direction_pair_choice": direction_pair_choice_snapshot(root, report),
                 "extreme_direction_pair_training": extreme_direction_pair_training_snapshot(root, report),
                 "direction_pair_stops": direction_pair_stops_snapshot(root, report),

@@ -75,9 +75,9 @@ def adaptive_forecast(earlier, scored, fits):
     return pd.concat(forecasts, ignore_index=True), receipts
 
 
-def portfolio(offers, control):
+def portfolio(offers, control, *, floor=TARGET):
     ranked = STUDY.AUDIT.execute(offers, "probability")
-    selected = STUDY.AUDIT.execute(offers.loc[offers.probability.ge(TARGET)], "probability")
+    selected = STUDY.AUDIT.execute(offers.loc[offers.probability.ge(floor)], "probability")
     same_count = pair.raw_baseline(control, selected)
     same_clock = control.set_index("signal_at").reindex(selected.signal_at)
     if same_clock.net_pct.isna().any():

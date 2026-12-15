@@ -87,11 +87,16 @@ def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplementa
     catalog = json.loads((path / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtypes = path / "_subtypes.json"
     kinds = json.loads(subtypes.read_text(encoding="utf-8-sig")) if subtypes.is_file() else {}
-    members = {symbol: meta["coin"] for symbol, meta in catalog.items() if symbol.endswith("USDT")
-               and (kinds.get(meta["coin"]) or ["COIN"])[-1] == "COIN"}
-    frozen = dict(tuple(legacy.groupby("contract")))
-    if wide.empty:
-        members = {contract: ticker for contract, ticker in members.items() if contract in frozen}
+    active = {(symbol, meta["coin"]) for symbol, meta in catalog.items() if not wide.empty and symbol.endswith("USDT")
+              and (kinds.get(meta["coin"]) or ["COIN"])[-1] == "COIN"}
+    # A sealed historical contract retains its ticker even if the live catalog later removes it.
+    frozen = {}
+    if not legacy.empty:
+        listed_ticker = legacy.contract.map({symbol: meta["coin"] for symbol, meta in catalog.items()})
+        ticker = legacy.get("ticker", listed_ticker)
+        ticker = ticker.mask(ticker.eq(legacy.contract) & listed_ticker.notna(), listed_ticker).fillna(listed_ticker)
+        frozen = dict(tuple(legacy.groupby([legacy.contract, ticker])))
+    members = active | frozen.keys()
     btc = DENSE.asset_features(DENSE.market.bars(path / "binance_BTC_1h.csv"))[["r4", "r24"]]
     btc = btc.rename(columns={"r4": "btc_r4", "r24": "btc_r24"}).shift(freq=DENSE.HOUR)
 
@@ -110,17 +115,19 @@ def score_features(legacy, wide, *, since=payoff.direction.BOUNDARY, supplementa
             aligned = inputs.reindex(rows.signal_at).set_axis(rows.index)
             return rows.join(aligned if include_turnover else aligned.drop(columns="typical"))
 
-        rows = wide.assign(contract=contract, ticker=ticker, verdict=None, cohort=WIDE)
-        liquid = inputs.typical.reindex(rows.signal_at).ge(DENSE.market.MIN_QUOTE).to_numpy()
-        parts = [join(rows.loc[liquid])]
-        if contract in frozen:
-            parts.append(join(frozen[contract]))
+        parts = []
+        if item in active:
+            rows = wide.assign(contract=contract, ticker=ticker, verdict=None, cohort=WIDE)
+            liquid = inputs.typical.reindex(rows.signal_at).ge(DENSE.market.MIN_QUOTE).to_numpy()
+            parts.append(join(rows.loc[liquid]))
+        if item in frozen:
+            parts.append(join(frozen[item]))
         return parts
 
     print("Checking closed-hour features for the two unused calendars across", len(members), "USD-M contracts", flush=True)
     books = []
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for i, frames in enumerate(pool.map(read, sorted(members.items())), 1):
+        for i, frames in enumerate(pool.map(read, sorted(members)), 1):
             books.extend(rows for rows in frames if len(rows))
             if i % 100 == 0:
                 print("Unused-calendar feature histories checked", i, "of", len(members), flush=True)
