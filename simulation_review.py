@@ -301,6 +301,7 @@ def review_result_evidence(result):
     joint = universe.get("joint_direction_shadow", {})
     adaptive = joint.get("adaptive_thresholds", {})
     four_action = joint.get("four_action_observation", {})
+    rank_depth = universe.get("candidate_rank_comparison", {}).get("rank_depth_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
                                           "all_official_observations", "score_order") if key in paper}
@@ -315,6 +316,7 @@ def review_result_evidence(result):
             "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
             "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
         },
+        "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
         "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime",
                                                                "contract_shortlist", "raw_4h_loss_breakdown")
                                   if key in record}
@@ -1865,6 +1867,21 @@ def rank_two_switch_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def rank_depth_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_rank_depth.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, "status": report["status"],
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -2246,6 +2263,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_disagreement_paper": joint_disagreement_paper_snapshot(report),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
+                "rank_depth": rank_depth_snapshot(root, report),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),

@@ -144,21 +144,23 @@ def depth_observation(pairs, observed):
     baseline = baseline.join(sides, validate="one_to_one").reset_index()
     primary_fields = [key for key in sides if "_top_" in key]
 
-    def measure(offers):
+    booked = execute(baseline.loc[baseline.probability.ge(TARGET)], "probability")
+
+    def measure(offers, positions):
         due = offers.complete_at.le(observed)
         complete = offers[list(sides)].notna().all(axis=1)
-        booked = execute(offers.loc[offers.probability.ge(TARGET)], "probability")
-        exact = booked.loc[booked.signal_at.isin(offers.loc[due & complete, "signal_at"])]
+        exact = positions.loc[positions.signal_at.isin(offers.loc[due & complete, "signal_at"])]
         primary = exact[primary_fields].max(axis=1)
         expanded = exact[list(sides)].max(axis=1)
         return {"sealed_clocks": len(offers), "funded_clocks": int((due & complete).sum()),
-                "due_without_complete_menu": int((due & ~complete).sum()), "raw_55_positions": len(booked),
+                "due_without_complete_menu": int((due & ~complete).sum()), "raw_55_positions": len(positions),
                 "raw_55_funded": observed_target(exact.net_pct), "rank_one_wins_in_hindsight": int(primary.gt(0.).sum()),
                 "rank_one_and_two_wins_in_hindsight": int(expanded.gt(0.).sum()),
                 "only_runner_contract_could_win": int((primary.le(0.) & expanded.gt(0.)).sum())}
 
-    return {"status": "observing", "overall": measure(baseline),
-            "by_regime": {state: measure(baseline.loc[baseline.market_regime.eq(state)]) for state in adaptive.STATES}}
+    return {"status": "observing", "observed_at_kst": observed.isoformat(), "overall": measure(baseline, booked), "by_regime": {
+        state: measure(baseline.loc[baseline.market_regime.eq(state)], booked.loc[booked.market_regime.eq(state)])
+        for state in adaptive.STATES}}
 
 
 def summarize(plan, top, rank_two, observed):
@@ -171,8 +173,12 @@ def summarize(plan, top, rank_two, observed):
         views = {"all": offered, **{state: offered.loc[offered.market_regime.eq(state)] for state in universe.adaptive.STATES}}
         scopes[side] = {name: {"all_scores": measure(rows, observed),
                               "both_at_55": measure(rows.loc[rows.probability.ge(TARGET)], observed)} for name, rows in views.items()}
+    try:
+        depth = depth_observation(pairs, observed)
+    except (KeyError, TypeError, ValueError) as error:
+        depth = {"status": "unavailable", "detail": str(error)}
     return {**plan, "status": "observing", "mode": "same_direction_paper_comparison", "by_side": scopes,
-            "rank_depth_observation": depth_observation(pairs, observed)}
+            "rank_depth_observation": depth}
 
 
 if __name__ == "__main__":

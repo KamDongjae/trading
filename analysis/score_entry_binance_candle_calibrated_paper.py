@@ -560,7 +560,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                         revision = leader_rank.revision(rank_plan, side)
                         pricing_errors.extend(settle(db, revision, observed, now, cached_quote))
                         rank_books[side] = funded_book(db, revision, observed, exchange_clock, both_sides=True)
-                    rank_result = leader_rank.summarize(rank_plan, side_leaders, rank_books, now())
+                    rank_result = leader_rank.summarize(rank_plan, side_leaders, rank_books, observed)
                 except (*ERRORS, pd.errors.DatabaseError) as error:
                     rank_result = {"status": "unavailable", "detail": str(error)}
                 rank_result["retryable_pricing_errors"] = pricing_errors
