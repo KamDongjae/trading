@@ -300,6 +300,7 @@ def review_result_evidence(result):
     universe = calibrated.get("calibrated_universe_paper", {})
     joint = universe.get("joint_direction_shadow", {})
     adaptive = joint.get("adaptive_thresholds", {})
+    four_action = joint.get("four_action_observation", {})
     summary = {key: paper[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "hold_hours", "win_floor",
                                           "fee_per_side", "slippage_per_side", "journal_status", "admitted_by_policy_and_regime",
                                           "all_official_observations", "score_order") if key in paper}
@@ -312,6 +313,7 @@ def review_result_evidence(result):
             "opportunity_filter": {key: joint["opportunity_filter"][key] for key in ("status", "overall")
                                    if key in joint.get("opportunity_filter", {})},
             "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
+            "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
         },
         "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime",
                                                                "contract_shortlist", "raw_4h_loss_breakdown")
@@ -1672,6 +1674,21 @@ def four_action_choice_snapshot(root, paper):
         return {"status": "not_available"}
 
 
+def four_action_calibration_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_funded_four_action_calibration.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        expanded = paper.get("expanded_exit_paper", {}).get("revision")
+        if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
+            return {"status": "source_mismatch", "source": source}
+        return {"status": report["status"], "source": source,
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available", "source": source}
+
+
 def prefill_flow_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_prefill_flow.json"
     try:
@@ -2213,6 +2230,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_tail_budget": direction_tail_budget_snapshot(root, report),
                 "direction_market_context": direction_market_context_snapshot(root, report),
                 "four_action_choice": four_action_choice_snapshot(root, report),
+                "four_action_calibration": four_action_calibration_snapshot(root, report),
                 "prefill_flow": prefill_flow_snapshot(root, report),
                 "joint_opportunity": joint_opportunity_snapshot(root, report),
                 "joint_viability": joint_opportunity_snapshot(root, report, name="joint_viability"),

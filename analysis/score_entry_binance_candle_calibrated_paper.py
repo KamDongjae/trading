@@ -31,6 +31,7 @@ import score_entry_binance_candle_leader_rank_paper as leader_rank
 import score_entry_binance_candle_market_pressure as pressure
 import score_entry_binance_candle_universe_calibration_paper as universe_paper
 from score_entry_context import FEE, SLIP, entry_returns
+from score_entry_binance_funding_payments import opposite_returns
 from score_entry_net_policy_audit import ROOT, TARGET, kst_now
 from score_entry_binance_candle_funded_score_order_gate import concordance
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
@@ -264,10 +265,14 @@ def position_book(db, revision):
     return book.assign(block_start=book.signal_at.dt.to_period("M").dt.start_time)
 
 
-def funded_book(db, revision, observed, exchange_clock):
+def funded_book(db, revision, observed, exchange_clock, *, both_sides=False):
     book = position_book(db, revision)
     windows = funding.payment_windows(db, book, observed, exchange_clock, funding.fetch_events)
     verified = funding.settled_funding(book, windows)
+    if both_sides:
+        paid = verified.loc[verified.net_pct.notna()]
+        _, price, payments = opposite_returns(paid)
+        book = book.join((price + payments).rename("opposite_net_pct"), validate="one_to_one")
     return book.drop(columns="net_pct").join(verified[["net_pct", "price_net_pct", "funding_pct", "month"]], validate="one_to_one")
 
 
@@ -543,7 +548,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                 for side in universe_paper.SIDE_HEADS:
                     revision = universe_paper.side_revision(universe_plan, side)
                     side_errors.extend(settle(db, revision, observed, now, cached_quote))
-                    side_leaders[side] = funded_book(db, revision, observed, exchange_clock)
+                    side_leaders[side] = funded_book(db, revision, observed, exchange_clock, both_sides=True)
                 direction_result = universe_paper.side_summary(side_leaders, universe_plan, observed)
             except (*ERRORS, pd.errors.DatabaseError) as error:
                 direction_result = {"status": "unavailable", "detail": str(error)}

@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_four_action_paper as four_action_paper
 import score_entry_binance_candle_joint_disagreement_paper as disagreement_paper
 import score_entry_binance_candle_joint_exclusive_paper as exclusive_paper
 import score_entry_binance_candle_joint_opportunity_paper as opportunity_paper
@@ -144,7 +145,8 @@ def closed_inputs(parent, leaders, closed, signal, read_flow):
 def setup(db):
     import score_entry_binance_candle_joint_direction_policy as adaptive
 
-    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA + disagreement_paper.SCHEMA)
+    db.executescript(SCHEMA + adaptive.SCHEMA + opportunity_paper.SCHEMA + exclusive_paper.SCHEMA + viability_paper.SCHEMA
+                     + disagreement_paper.SCHEMA + four_action_paper.SCHEMA)
 
 
 def publish(db, plan, parent, closed, signal, now, exchange_clock, read_flow):
@@ -256,6 +258,8 @@ def paired_book(db, plan, parent, sides, observed):
         offer[f"{label}_probability"] = rows.probability
         complete = offer.complete_at.le(observed) & rows.settled_at.le(observed)
         offer[f"{label}_net_pct"] = rows.net_pct.where(complete)
+        if "opposite_net_pct" in rows:
+            offer[f"{label}_opposite_net_pct"] = rows.opposite_net_pct.where(complete)
     return offer
 
 
@@ -301,6 +305,11 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
     revision = plan["metadata"]["revision"]
     checked = now()
     policy = adaptive.review(db, revision, ARMS, offered, checked)
+    try:
+        raw_book = STUDY.AUDIT.execute(raw.loc[raw.probability.ge(TARGET)].reset_index(), "probability")
+        four_action = four_action_paper.summarize(db, revision, offered, raw_book, observed, checked)
+    except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
+        four_action = {"status": "unavailable", "detail": str(error)}
     trial = {"status": "not_registered"}
     if "opportunity_error" in plan:
         trial = {"status": "unavailable", "detail": plan["opportunity_error"]}
@@ -333,6 +342,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
             "both_directions_funded": len(funded), "recent": recent, "comparisons": comparisons,
             "opportunity_filter": trial,
             "exclusive_direction_comparison": exclusive,
+            "four_action_observation": four_action,
             **observations,
             "adaptive_thresholds": {**policy, "paper_positions": adaptive.realized(db, revision, offered, observed, checked)}}
 

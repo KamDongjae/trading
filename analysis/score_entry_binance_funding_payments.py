@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from score_entry_context import SLIP
+from score_entry_context import FEE, SLIP, entry_returns
 
 
 FUNDING_API = "https://fapi.binance.com/fapi/v1/fundingRate"
@@ -73,6 +73,19 @@ def position_payments(row, entry, events):
     held = events.loc[(events.index > row.timestamp) & (events.index < row.complete_at)]
     side = SIDE[row.verdict]
     return -100. * side * (held.rate * held.mark) / (entry * (1. + side * SLIP))
+
+
+def opposite_returns(rows):
+    """Recover opposite-side price and funding returns from the same verified fill."""
+    direction = rows.verdict.map(SIDE)
+    ratio = (1. + direction * (rows.price_net_pct / 100. + FEE)) / (1. - direction * FEE)
+    ratio *= (1. + direction * SLIP) / (1. - direction * SLIP)
+    if not np.isfinite(ratio).all() or not ratio.gt(0.).all():
+        raise ValueError("The original price return implies an invalid underlying price ratio")
+    other = rows.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})
+    _, other_price = entry_returns(other, 1., ratio)
+    other_funding = -rows.funding_pct * (1. + direction * SLIP) / (1. - direction * SLIP)
+    return other, other_price, other_funding
 
 
 def exit_funding_bounds(amounts, exit_close_at):

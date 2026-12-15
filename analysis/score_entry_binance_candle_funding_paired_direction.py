@@ -11,7 +11,7 @@ import score_entry_binance_candle_funding_break_even as breakeven
 import score_entry_binance_candle_funding_broader_calibration as audit
 import score_entry_binance_candle_funding_market_transition as transition
 import score_entry_binance_candle_rotation_cost_audit as costs
-from score_entry_context import entry_returns
+from score_entry_binance_funding_payments import opposite_returns
 from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET
 from simulation_review import write_json
 
@@ -37,21 +37,6 @@ def original_quotes(ledger, directory, refs):
     if not np.allclose(attached.original_score, ledger.probability, rtol=0., atol=1e-12):
         raise ValueError("The opposite score must come from the same ranked pre-entry proposal")
     return attached
-
-
-def opposite_returns(rows):
-    direction = rows.verdict.map({"LONG": 1., "SHORT": -1.})
-    price = rows.price_net_pct / 100.
-    # Invert the verified price-only return to recover the underlying exit/open price ratio.
-    ratio = (1. + direction * (price + audit.FEE)) / (1. - direction * audit.FEE)
-    ratio *= (1. + direction * audit.SLIP) / (1. - direction * audit.SLIP)
-    other = rows.verdict.map({"LONG": "SHORT", "SHORT": "LONG"})
-    _, other_price = entry_returns(other, 1., ratio)
-    # Funding on the same underlying position changes sign and uses its own slipped entry denominator.
-    other_funding = -rows.funding_pct * (1. + direction * audit.SLIP) / (1. - direction * audit.SLIP)
-    if not ratio.gt(0.).all():
-        raise ValueError("The original price return implies an invalid underlying price ratio")
-    return other, other_price, other_funding
 
 
 def pair_outcomes(rows):
