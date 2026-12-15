@@ -327,6 +327,7 @@ def review_result_evidence(result):
             "return_scale_observer": {
                 **{key: return_scale[key] for key in ("status", "revision", "overall") if key in return_scale},
                 "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "awaiting_four_hours", "due_without_receipts",
+                                                                 "funding_window_open_after_close", "due_without_verified_settlement_after_lag",
                                                                  "at_55", "net_delta_at_same_count_pct", "passes_forward_55_profit_and_score",
                                                                  "same_contract_direction_score_order") if key in detail}
                               for state, detail in return_scale.get("by_regime", {}).items()},

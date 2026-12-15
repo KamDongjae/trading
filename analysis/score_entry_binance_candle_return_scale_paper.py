@@ -112,6 +112,18 @@ def actions(offers):
             .drop_duplicates(["signal_at", "contract", "verdict"]))
 
 
+def settlement_counts(scored, observed):
+    from score_entry_binance_candle_funding_paper_costs import READY_LAG
+
+    completed = scored.complete_at.le(observed)
+    pending = completed & scored.net_pct.isna()
+    late = pending & (scored.complete_at + READY_LAG).le(observed)
+    return {"sealed_clocks": len(scored), "funded_clocks": int(scored.net_pct.notna().sum()),
+            "awaiting_four_hours": int((~completed).sum()), "due_without_receipts": int(pending.sum()),
+            "funding_window_open_after_close": int((pending & ~late).sum()),
+            "due_without_verified_settlement_after_lag": int(late.sum())}
+
+
 def summarize(db, plan, offers, observed, checked):
     import score_entry_binance_candle_funded_return_scale as model
 
@@ -148,19 +160,17 @@ def summarize(db, plan, offers, observed, checked):
     def measure(scored, control, entries, raw_entries, ordering):
         paid = entries.loc[entries.net_pct.notna()]
         proof = four.compare(control.dropna(subset=["net_pct"]), paid, ordering.dropna(subset=["net_pct"]))
-        due = int(scored.complete_at.le(observed).sum())
-        verified = int(scored.net_pct.notna().sum())
-        return {"sealed_clocks": len(scored), "funded_clocks": verified, "due_without_receipts": due - verified,
+        counts = settlement_counts(scored, observed)
+        return {**counts,
                 "at_55": proof["paid"], "raw_at_55": four.STUDY.AUDIT.quality(raw_entries)["verified"],
                 "net_delta_at_same_count_pct": proof["net_delta_at_same_count_pct"], "score_order": proof["score_order"],
-                "passes_forward_55_profit_and_score": bool(due == verified and proof["passes_with_same_count_improvement"])}
+                "passes_forward_55_profit_and_score": bool(not counts["due_without_receipts"] and proof["passes_with_same_count_improvement"])}
 
     result["overall"] = measure(ranked, raw, booked, raw_booked, rank_book)
     result["by_regime"] = {regime: measure(*(table.loc[table.market_regime.eq(regime)] for table in
                                                (ranked, raw, booked, raw_booked, rank_book))) for regime in model.SCORE.STATES}
     for regime, report in (("all", result["overall"]), *result["by_regime"].items()):
         rows = candidates if regime == "all" else candidates.loc[candidates.market_regime.eq(regime)]
-        report["awaiting_four_hours"] = report["sealed_clocks"] - report["funded_clocks"] - report["due_without_receipts"]
         report["same_contract_direction_score_order"] = model.direction_order(rows)
     return result
 
