@@ -2421,6 +2421,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "return_scale": funded_study_snapshot(root, report, "return_scale"),
                 "admission_recalibration": funded_study_snapshot(root, report, "admission_recalibration"),
                 "clock_ranking": funded_study_snapshot(root, report, "clock_ranking"),
+                "month_robust_ranking": funded_study_snapshot(root, report, "month_robust_ranking"),
                 "regime_score_feedback": funded_study_snapshot(root, report, "regime_feedback"),
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
