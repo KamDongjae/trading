@@ -1867,8 +1867,8 @@ def rank_two_switch_snapshot(root, paper):
         return {"status": "not_available"}
 
 
-def rank_depth_snapshot(root, paper):
-    path = root / "results" / "score_entry_binance_candle_funded_rank_depth.json"
+def four_action_study_snapshot(root, paper, study):
+    path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
     source = path.relative_to(root).as_posix()
     try:
         report = read_json(path)
@@ -2263,7 +2263,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_disagreement_paper": joint_disagreement_paper_snapshot(report),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
-                "rank_depth": rank_depth_snapshot(root, report),
+                "rank_depth": four_action_study_snapshot(root, report, "rank_depth"),
+                "peer_direction": four_action_study_snapshot(root, report, "peer_direction"),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),
