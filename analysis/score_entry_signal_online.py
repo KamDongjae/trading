@@ -150,6 +150,9 @@ def native_signal_readback(path, market, observed, started):
     tape = market.loc[market.verdict.isin(("LONG", "SHORT")), ["timestamp", "ticker", "verdict"]].copy()
     tape["previous_same_direction"] = tape.groupby(["ticker", "verdict"]).timestamp.shift()
     tape["canonical_signal"] = new_entry_signals(market).reindex(tape.index)
+    text_keys = {key: "string" for key in ("ticker", "verdict")}
+    native = native.astype(text_keys)
+    tape = tape.astype(text_keys)
     rows = native.merge(tape, on=["timestamp", "ticker", "verdict"], how="left", validate="one_to_one")
     gap = rows.timestamp - rows.previous_same_direction
     status = pd.Series("same_direction_not_a_new_edge", index=rows.index)
