@@ -69,15 +69,19 @@ def weights(rows):
     return initial.where(~eligible, HISTORICAL_WEIGHT * reweighted * mass / adjusted_mass)
 
 
-def project(known, external, offered, cutoff):
+def training_sets(known, external, cutoff):
     mature = AUDIT.recent(external, cutoff)
     # Keep the earlier year so its effect is tested separately from the 2025 extension.
     older_rows = external.loc[external.signal_at.dt.year.eq(2024) &
                               external.complete_at.add(AUDIT.SETTLEMENT_LAG).lt(cutoff)]
     prior = pd.concat([mature.loc[mature.training_source.eq("external_2025")], older_rows], ignore_index=True)
     training = merge_training(known, prior)
-    history = (training.loc[training.training_source.eq("nominated_2025")],
-               training.loc[training.training_source.ne("external_2024")], training)
+    return (training.loc[training.training_source.eq("nominated_2025")],
+            training.loc[training.training_source.ne("external_2024")], training)
+
+
+def project(known, external, offered, cutoff):
+    history = training_sets(known, external, cutoff)
     offered_features = SCORE.design(offered, by_regime=True)
     movement = offered.calibrated_long + offered.calibrated_short
     base_long = offered.calibrated_long.div(movement.where(movement.gt(0.))).fillna(.5)
