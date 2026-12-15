@@ -80,7 +80,7 @@ def scope(rows, state):
     return rows if state == "all" else rows.loc[rows.market_regime.eq(state)]
 
 
-def learn(earlier):
+def prior_picks(earlier):
     folds = []
     for month, future in earlier.groupby("block_start"):
         known = AUDIT.recent(earlier, month)
@@ -92,7 +92,10 @@ def learn(earlier):
             continue
         SCORE.fit_receipt(known, month)
         folds.append(entered_positions(ranked_positions(forecast(known, future))))
-    walked = pd.concat(folds, ignore_index=True)
+    return pd.concat(folds, ignore_index=True)
+
+
+def learn(walked):
     trials, rules = {}, {}
     for state in ("all", *SCORE.STATES):
         prior = scope(walked, state)
@@ -121,7 +124,7 @@ def evaluate(actions, trials, rules):
     return report
 
 
-def run():
+def priced_books():
     source, supplement, hashes = returns.archive.sources()
     original = returns.archive.context.observations(source, supplement)
     rows = returns.calibration.contracts(original)
@@ -139,8 +142,13 @@ def run():
     fit = SCORE.fit_receipt(earlier, cutoff)
     if set(held.calendar) != set(validation) or held.signal_at.lt(cutoff).any() or held.duplicated(["signal_at", "contract"]).any():
         raise ValueError("Use two distinct held-out paid calendars after the earlier-only fit")
+    return source, hashes, fit, earlier, held
+
+
+def run():
+    source, hashes, fit, earlier, held = priced_books()
     print("Testing severe-loss veto on the frozen funded score", fit["clocks"], "training clocks", flush=True)
-    trials, rules = learn(earlier)
+    trials, rules = learn(prior_picks(earlier))
     result = {name: evaluate(forecast(earlier, group), trials, rules) for name, group in held.groupby("calendar")}
     passed = [state for state in rules if all(report[state]["frozen_2025_rule"]["passes_55_profit_tail_and_controls"]
                                                and report[state]["same_contract_direction_order"]["fixed"]["ordering_supported"]
