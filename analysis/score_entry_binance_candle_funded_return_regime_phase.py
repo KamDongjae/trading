@@ -6,7 +6,7 @@ import pandas as pd
 
 import score_entry_binance_candle_funded_regime_transition_direction as transition
 import score_entry_binance_candle_funded_return_tail_veto as base
-from score_entry_net_policy_audit import ROOT, kst_now
+from score_entry_net_policy_audit import MIN_CALIBRATION, ROOT, kst_now
 from simulation_review import write_json
 
 
@@ -25,29 +25,34 @@ def market_inputs(entries, market):
                           aligned_market_momentum=exact & momentum.gt(0.))
 
 
-def compare(entered):
+def compare_phase_gate(entered, matching, selected):
+    combined = base.FOUR.compare(entered, selected, selected)
+    same_phase = base.FOUR.compare(matching, selected, selected)
+    return {**combined, "same_phase_control": same_phase["same_count_native"],
+            "net_delta_vs_same_phase_pct": same_phase["net_delta_at_same_count_pct"],
+            "same_phase_omission_delta_pct": same_phase["net_delta_by_month_omission"],
+            "passes_both_same_count_controls": bool(combined["passes_with_same_count_improvement"]
+                                                    and same_phase["passes_with_same_count_improvement"])}
+
+
+def compare(entered, risk_caps):
     result = {"fixed_55": base.FOUR.metric(entered),
               "unmatched_or_unknown_age": int(entered.phase.eq(UNKNOWN).sum()), "phases": {}}
     for phase in PHASES:
         matching = entered.loc[entered.phase.eq(phase)]
         aligned = matching.loc[matching.aligned_market_momentum]
-        stage = base.FOUR.compare(entered, matching, matching)
-        combined = base.FOUR.compare(entered, aligned, aligned)
-        on_same_phase = base.FOUR.compare(matching, aligned, aligned)
-        result["phases"][phase] = {
-            "phase_only": stage,
-            "with_market_direction": {**combined, "same_phase_control": on_same_phase["same_count_native"],
-                                      "net_delta_vs_same_phase_pct": on_same_phase["net_delta_at_same_count_pct"],
-                                      "same_phase_omission_delta_pct": on_same_phase["net_delta_by_month_omission"],
-                                      "passes_both_same_count_controls": bool(combined["passes_with_same_count_improvement"]
-                                                                              and on_same_phase["passes_with_same_count_improvement"])},
-        }
+        arms = {"phase_only": base.FOUR.compare(entered, matching, matching),
+                "with_market_direction": compare_phase_gate(entered, matching, aligned)}
+        if phase in risk_caps:
+            cap = risk_caps[phase]
+            safer = matching.loc[matching.severe_loss_probability.le(cap)]
+            arms["with_low_tail_risk"] = {**compare_phase_gate(entered, matching, safer), "earlier_risk_ceiling": cap}
+        result["phases"][phase] = arms
     return result
 
 
-def evaluate(entered, market):
-    rounds = market_inputs(entered, market)
-    return {state: compare(base.scope(rounds, state)) for state in ("all", *STATES)}
+def evaluate(rounds, risk_caps):
+    return {state: compare(base.scope(rounds, state), risk_caps) for state in ("all", *STATES)}
 
 
 def qualifying(cases):
@@ -64,7 +69,10 @@ def run():
     fields = ["market_state", "regime_phase", "market_change_4h"]
     timeline = market.loc[market.index.isin(pd.concat([earlier.signal_at, held.signal_at])), fields]
     hashes = {**hashes, "closed_phase_inputs_sha256": sha256(timeline.to_json(date_format="iso", orient="split").encode()).hexdigest()}
-    prior = evaluate(base.prior_picks(earlier), market)
+    walked = market_inputs(base.prior_picks(earlier), market)
+    risk_caps = {phase: float(rows.severe_loss_probability.median()) for phase, rows in walked.groupby("phase")
+                 if phase in PHASES and len(rows) >= MIN_CALIBRATION}
+    prior = evaluate(walked, risk_caps)
     rules = {}
     for state in STATES:
         candidates = qualifying(prior[state])
@@ -75,13 +83,16 @@ def run():
                 return min(best["net_delta_by_month_omission"].values()), best["paid"]["n"]
             phase, policy = max(candidates, key=evidence)
             rules[state] = {"phase": phase, "policy": policy}
-    by_calendar = {calendar: evaluate(base.entered_positions(base.ranked_positions(base.forecast(earlier, rows))), market)
-                   for calendar, rows in held.groupby("calendar")}
+    by_calendar = {}
+    for calendar, rows in held.groupby("calendar"):
+        entered = base.entered_positions(base.ranked_positions(base.forecast(earlier, rows)))
+        by_calendar[calendar] = evaluate(market_inputs(entered, market), risk_caps)
     passed = [state for state, rule in rules.items() if all(
         (rule["phase"], rule["policy"]) in qualifying(values[state]) for values in by_calendar.values())]
     keys = ("revision", "expanded_revision", *base.returns.PRIOR.paper.COSTS)
     write_json(OUT, {**{key: source[key] for key in keys}, "status": "historical_validation", "observed_at_kst": observed.isoformat(),
                      "sources": hashes, "fit": fit, "rules_from_2025": rules, "earlier_out_of_time": prior,
+                     "earlier_median_severe_loss_risk_by_phase": risk_caps,
                      "by_calendar": by_calendar, "passes_both_calendars_by_regime": passed})
     print("Funded phase rules fitted in 2025", rules, "passed both calendars", passed, flush=True)
 
