@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.special import stdtr, stdtrit
+from scipy.special import expit, stdtr, stdtrit
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_funded_four_action_calibration as calibration
@@ -18,7 +18,7 @@ OUT = calibration.OUTPUT.with_stem("score_entry_binance_candle_funded_return_sca
 DEGREES = 4.
 LOW, HIGH = -.5, .5
 REGIME_MODE = "regime_and_leader"
-MODES = ("constant_adjustment", "conditional_volatility")
+MODES = ("constant_adjustment", "conditional_volatility", "regime_tail_asymmetry")
 
 
 def paid_labels(rows, fee, slip):
@@ -55,29 +55,43 @@ def design(rows, mode):
         measures = rows[["sd24", "range24", "atr_pct"]].to_numpy()
         volatility = np.log((measures + [.15, .5, .2]) / [1., 5., 2.]).clip(-3., 3.)
         spread = np.column_stack([state, volatility])
-    return location, spread
+    asymmetry = state[:, :1 + len(SCORE.STATES)] if mode == "regime_tail_asymmetry" else state[:, :0]
+    return location, spread, asymmetry
+
+
+def lower_tail(boundary, mean, log_scale, skew):
+    difference = boundary - mean
+    right = difference >= 0.
+    side_skew = np.where(right, skew, -skew)
+    mass = 2. * expit(2. * side_skew) * stdtr(DEGREES, -np.abs(difference) * np.exp(-log_scale - side_skew))
+    return np.where(right, 1. - mass, mass)
 
 
 def fit_return(past, offered, mode):
     raw_mean, raw_log_scale = base_return(past)
-    x, z = design(past, mode)
+    x, z, q = design(past, mode)
     weights = weighted_windows(past).to_numpy()
     outcome = past.funded_return_in_cost_units.to_numpy()
-    columns = x.shape[1]
-    penalty = np.full(columns + z.shape[1], 12.)
-    penalty[[0, columns]] = 3.
+    loc_end = x.shape[1]
+    scale_end = loc_end + z.shape[1]
+    penalty = np.full(scale_end + q.shape[1], 12.)
+    penalty[[0, loc_end]] = 3.
 
     def objective(coefficients):
-        mean = raw_mean + x @ coefficients[:columns]
-        log_scale = raw_log_scale + z @ coefficients[columns:]
-        inv_scale = np.exp(-log_scale)
-        residual = (outcome - mean) * inv_scale
+        mean = raw_mean + x @ coefficients[:loc_end]
+        log_scale = raw_log_scale + z @ coefficients[loc_end:scale_end]
+        skew = q @ coefficients[scale_end:]
+        distance = outcome - mean
+        side = np.sign(distance)
+        inv_scale = np.exp(-log_scale - side * skew)
+        residual = distance * inv_scale
         square = residual ** 2
         denom = DEGREES + square
-        log_loss = log_scale + .5 * (DEGREES + 1.) * np.log1p(square / DEGREES)
+        log_loss = log_scale + np.logaddexp(skew, -skew) - np.log(2.) + .5 * (DEGREES + 1.) * np.log1p(square / DEGREES)
         loss = weights @ log_loss + .5 * (penalty @ coefficients ** 2)
+        scale_gradient = (DEGREES + 1.) * square / denom
         gradient = np.r_[x.T @ (weights * -(DEGREES + 1.) * residual * inv_scale / denom),
-                         z.T @ (weights * (1. - (DEGREES + 1.) * square / denom))]
+                         z.T @ (weights * (1. - scale_gradient)), q.T @ (weights * (np.tanh(skew) - side * scale_gradient))]
         return loss, gradient + penalty * coefficients
 
     with threadpool_limits(limits=1):
@@ -85,11 +99,12 @@ def fit_return(past, offered, mode):
     if not fitted.success:
         raise RuntimeError(f"The {mode} funded return fit did not converge: {fitted.message}")
     mean, log_scale = base_return(offered)
-    test_x, test_z = design(offered, mode)
-    mean += test_x @ fitted.x[:columns]
-    scale = np.exp(log_scale + test_z @ fitted.x[columns:])
-    long = stdtr(DEGREES, (mean - HIGH) / scale)
-    short = stdtr(DEGREES, (LOW - mean) / scale)
+    test_x, test_z, test_q = design(offered, mode)
+    mean += test_x @ fitted.x[:loc_end]
+    log_scale += test_z @ fitted.x[loc_end:scale_end]
+    skew = test_q @ fitted.x[scale_end:]
+    long = 1. - lower_tail(HIGH, mean, log_scale, skew)
+    short = lower_tail(LOW, mean, log_scale, skew)
     return offered.assign(calibrated_long=long, calibrated_short=short)
 
 
@@ -115,7 +130,7 @@ def compare(panels, method, floor):
     booked = ranked.loc[ranked.probability.ge(floor)]
     stats = four.compare(chosen, booked, ranked)
     controls = ["direct"] if method != "direct" else []
-    if method == "conditional_volatility":
+    if method in ("conditional_volatility", "regime_tail_asymmetry"):
         controls.append("constant_adjustment")
     comparisons = {name: four.compare(four.top(panels[name], ["probability"]), booked, ranked) for name in controls}
     return {**results, **stats, "loss_breakdown": failure_counts(booked),
