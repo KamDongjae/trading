@@ -139,7 +139,9 @@ def case_report(row, account=None):
     result = {"ts": pd.Timestamp(row["ts"]).isoformat(), "ticker": row["ticker"], "side": row["side"],
               "recorded_adverse_pct": row.get("max_adverse_pct"), "model_5x": _modeled_exit(row)}
     if account is not None:
-        result["account"] = {"recorded_roi_pct": account.get("actual_roi"), "linear_5x_roi_pct": account.get("roi_at_5x"),
+        result["entry_ts"] = pd.Timestamp(row["entry_ts"]).isoformat()
+        result["account"] = {"entry_time": account.get("entry_time"), "recorded_roi_pct": account.get("actual_roi"),
+                             "linear_5x_roi_pct": account.get("roi_at_5x"),
                              "liquidation_recorded": account.get("liquidation_recorded"), "status": account.get("status")}
     return result
 
@@ -156,7 +158,39 @@ def _account_key(ts, ticker, side):
     return time.floor("h"), ticker, side
 
 
-def summarize_backtest(trades, preds, split, *, account_records=None):
+def _account_match_coverage(account_index, trade_counts, source_records, matched_n):
+    keys = trade_counts.keys() - {None}
+    hours = [key[0] for key in keys]
+    earliest, latest = (min(hours), max(hours)) if hours else (None, None)
+    sides = {side for _, _, side in keys}
+    contracts = {(ticker, side) for _, ticker, side in keys}
+    counts = Counter()
+    side_counts = Counter()
+    for key, choices in account_index.items():
+        hour, ticker, side = key
+        n = len(choices)
+        counts["binance_valid_n"] += n
+        side_counts[side] += n
+        if earliest is None or not earliest <= hour <= latest:
+            continue
+        counts["in_backtest_entry_span_n"] += n
+        if side not in sides:
+            continue
+        counts["same_side_n"] += n
+        if (ticker, side) not in contracts:
+            continue
+        counts["same_ticker_and_side_n"] += n
+        if key in keys:
+            counts["same_hour_n"] += n
+    return {"source_n": source_records, **{key: counts[key] for key in (
+        "binance_valid_n", "in_backtest_entry_span_n", "same_side_n", "same_ticker_and_side_n", "same_hour_n")},
+        "ambiguous_exact_n": counts["same_hour_n"] - matched_n, "matched_n": matched_n,
+        "binance_sides": dict(side_counts),
+        "earliest_backtest_entry_kst": earliest.isoformat() if earliest is not None else None,
+        "latest_backtest_entry_kst": latest.isoformat() if latest is not None else None}
+
+
+def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
     result = summarize(trades, preds, split)
     if trades is None or trades.empty:
         return result
@@ -169,7 +203,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None):
             key = _account_key(account.get("entry_time"), account.get("ticker"), account.get("side"))
             if key is not None:
                 account_index.setdefault(key, []).append(account)
-    trade_keys = [_account_key(row["ts"], row["ticker"], row["side"]) for row in records]
+    trade_keys = [_account_key(row.get("entry_ts"), row["ticker"], row["side"]) for row in records]
     key_counts = Counter(trade_keys)
     changes, matched, modeled = [], [], []
     for row, key in zip(records, trade_keys, strict=True):
@@ -189,14 +223,17 @@ def summarize_backtest(trades, preds, split, *, account_records=None):
     for name, keys in (("month", legacy.ts.dt.to_period("M")), ("hour_kst", legacy.ts.dt.hour), ("ticker", legacy.ticker)):
         groups[name] = {str(key): {"n": len(group), "loss_n": int(group.loss.sum()), "touch_n": int(group.touch.sum())}
                         for key, group in legacy.groupby(keys)}
+    coverage = _account_match_coverage(account_index, key_counts, len(accounts), len(matched))
+    if account_source is not None:
+        coverage["source"] = account_source
     return {**result, "legacy_group_counts": groups,
             "model_5x": {"method": ESTIMATE_METHOD, "n": len(records),
                          "adverse_48h_period": "진입 뒤 48개 1시간 봉 전체",
-                         "account_match_method": "바이낸스·종목·방향별 KST 진입 시각을 한 시간 단위로 맞춰 유일한 기록만 연결",
-                         "time_basis": "캔들 ts_kst 열의 한국 표준시",
+                         "account_match_method": "바이낸스·종목·방향·KST 진입 시간대가 같고 일대일인 기록 연결. 공통 주문 식별자는 없음",
+                         "time_basis": "캔들 ts_kst는 시작 시각, 백테스트 진입은 해당 1시간 봉의 종가 확정 시각",
                          **{f"{field}_n": sum(row[field] is True for row in modeled) for field in ("loss", "touch", "liq5")},
                          "uncertain_n": {field: sum(row[field] is None for row in modeled) for field in ("loss", "touch", "liq5")},
-                         "classification_changes": changes, "account_matches": len(matched),
+                         "classification_changes": changes, "account_matches": len(matched), "account_match_coverage": coverage,
                          "unmatched_account_n": len(accounts) - len(matched), "matched_account_examples": matched[:12]}}
 
 

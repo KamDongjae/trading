@@ -151,10 +151,10 @@ def main():
                 now_kst = datetime.now(timezone(timedelta(hours=9))).replace(tzinfo=None)
                 local_end = end if end.tzinfo is None else end.tz_convert("Asia/Seoul").tz_localize(None)
                 account_as_of = min(now_kst, local_end.to_pydatetime()) if a.test_end else now_kst
-                account, _ = paper_account_records(Path(SCRIPT_DIR), account_as_of)
+                account, account_source = paper_account_records(Path(SCRIPT_DIR), account_as_of)
             except (OSError, UnicodeError, csv.Error, ValueError, TypeError, KeyError) as error:
-                account, account_error = None, type(error).__name__
-            loss_cases = lc.summarize_backtest(runs[0][5], P, split, account_records=account) if runs else None
+                account, account_source, account_error = None, None, type(error).__name__
+            loss_cases = lc.summarize_backtest(runs[0][5], P, split, account_records=account, account_source=account_source) if runs else None
             if account_error and loss_cases is not None:
                 loss_cases["account_source_error"] = account_error
         except Exception as error:  # 분석 실패가 시뮬레이션 결과 저장을 막지 않게

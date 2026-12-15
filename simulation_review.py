@@ -324,8 +324,16 @@ def final_review_evidence(payload, *, short=False):
     result = payload["result"]
     proposal = payload["claude"]
     reply = payload["gpt"]
-    loss_summary = {key: result["loss_cases"][key] for key in ("leverage", "threshold_roi", "all", "halves", "pnl3_of_loss_cases")
-                    if key in result.get("loss_cases", {})}
+    loss = result.get("loss_cases") or {}
+    loss_summary = {key: loss[key] for key in ("leverage", "threshold_roi", "all", "halves", "pnl3_of_loss_cases") if key in loss}
+    if "model_5x" in loss:
+        model = loss["model_5x"]
+        loss_summary["model_5x"] = {key: model[key] for key in (
+            "n", "loss_n", "touch_n", "liq5_n", "uncertain_n", "account_matches", "unmatched_account_n",
+            "account_match_method", "time_basis", "account_match_coverage")
+            if key in model}
+    if "account_source_error" in loss:
+        loss_summary["account_source_error"] = loss["account_source_error"]
     account = proposal.get("auto_entry_losses", {})
     account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "matched_records",
                                                     "realized_loss_count", "unrealized_loss_count") if key in account}

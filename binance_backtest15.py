@@ -90,7 +90,9 @@ def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, repo
             adverse_prices = fut['high'] if side == 'short' else fut['low']
             through_exit = adverse_prices.loc[:ex]
             extreme = max if side == 'short' else min
-            trade.update(exit_reason='liquidation' if liq else 'take_profit' if target_hit else 'timeout',
+            # The entry price is the close of the hour labeled by its open time.
+            trade.update(entry_ts=ts + pd.Timedelta(hours=1),
+                         exit_reason='liquidation' if liq else 'take_profit' if target_hit else 'timeout',
                          entry_price=px, exit_price=None if liq or target_hit else float(fut['close'].iloc[-1]),
                          take_profit_pct=take_profit_pct if target_hit else None,
                          entry_fee_pct=round(ENTRY_COST * 100 / lev, 12), exit_fee_pct=exit_pct, original_leverage=lev,
