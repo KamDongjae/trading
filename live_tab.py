@@ -31,6 +31,7 @@ from decimal import Decimal
 from tkinter import messagebox, ttk
 
 import live_trader
+import sizing_rule
 from live_trader import BinanceError, BinanceFutures, floor_step, fmt_qty
 
 KEY_SAVE_FILE = live_trader.KEY_CANDIDATES[0 if os.name == "nt" else 1]
@@ -46,7 +47,10 @@ AUTH_RETRY_SEC = 60      # 자동 정리할 포지션이 있으면 키 오류여
 LOCK_PORT = 47653        # 이 포트를 잡은 클라이언트만 실전 주문을 맡음(프로그램이 꺼지면 바로 풀림)
 LIQ_BLOCK_H = live_trader.LIQ_BLOCK_H
 SOURCES = {"score": "점수", "cf": "예측"}
-AUTO_DEFAULT = {"score_on": False, "cf_on": False, "margin": 30.0, "lev": 3, "max_pos": 5,
+AMT_MODES = ("usd", "pct", "rule")       # 1회 증거금: 고정 금액 / 총자산의 % / 사용자 정의(sizing_rule.py, 모의와 같은 문법)
+MAX_ENTRY_CASH_PCT = live_trader.MAX_ENTRY_CASH_PCT   # %·사용자 정의 결과가 사용가능 잔고의 이 %를 넘으면 여기까지로 줄임
+AUTO_DEFAULT = {"score_on": False, "cf_on": False, "amt_mode": "usd", "margin": 30.0, "pct": 3.0, "rule": "",
+                "start_seed": 0.0, "lev": 3, "max_pos": 5,
                 "hold_h": 48.0, "stop_pct": 20.0, "skip_bear_long": True, "strong_x2": False}
 REALIZED_TYPES = ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE")
 
@@ -173,6 +177,37 @@ def plan_order(api, coin, side, margin, lev):
             "notional": notional, "margin": notional / lev}
 
 
+def entry_margin(cfg, acc, short=False, strong=False):
+    """설정과 지금 계좌로 1회 증거금(USDT) 계산. 총자산 = 지갑잔고 + 미실현 손익."""
+    mult = 2 if strong and cfg["strong_x2"] else 1
+    if cfg["amt_mode"] == "usd":
+        return cfg["margin"] * mult
+    if cfg["amt_mode"] == "pct":
+        margin = acc["equity"] * cfg["pct"] / 100
+    else:
+        try:
+            margin = sizing_rule.run(cfg["rule"], cfg["start_seed"], acc["equity"], len(acc["positions"]),
+                                     int(short), int(strong), cfg["lev"], cash=acc["available"])
+        except Exception as e:
+            raise OrderError(f"사용자 정의 식 오류: {e}")
+    margin *= mult
+    if not math.isfinite(margin) or margin < 1:
+        raise OrderError(f"계산된 증거금이 {margin:g} USDT라 진입 안 해 (총자산 {acc['equity']:,.2f}).")
+    if MAX_ENTRY_CASH_PCT > 0:
+        margin = min(margin, acc["available"] * MAX_ENTRY_CASH_PCT / 100)
+    return math.floor(margin * 100) / 100
+
+
+def plan_auto(api, cfg, coin, side, strong):
+    """자동 주문: 그 순간 계좌로 증거금을 계산한 뒤 plan_order."""
+    acc = fetch_account(api) if cfg["amt_mode"] != "usd" else None
+    return plan_order(api, coin, side, entry_margin(cfg, acc, side == "short", strong), cfg["lev"])
+
+
+def amount_text(cfg):
+    return {"usd": f"{cfg['margin']:g} USDT", "pct": f"총자산의 {cfg['pct']:g}%", "rule": "사용자 정의 식"}[cfg["amt_mode"]]
+
+
 def _filled(res, symbol):
     qty = float(res.get("executedQty") or 0)
     if qty <= 0:
@@ -250,6 +285,8 @@ class LivePanel(tk.Frame):
         self._signals = []       # 주문 차례를 기다리는 자동 신호
         self._closing = set()
         self._picked = None
+        self._acc = None         # 마지막으로 조회한 계좌
+        self._amount_default = ("", "")   # 아래 금액·배율 칸에 자동으로 채운 값(사용자가 고치면 안 덮음)
         self._close_retry = {}
         self._lock_sock = None
         self._lock_try_at = 0.0
@@ -320,12 +357,28 @@ class LivePanel(tk.Frame):
         for t in (self.pos_tree, self.closed_tree):
             t.delete(*t.get_children())
         self._positions = {}
+        self._acc = None
         self.pos_title.config(text="포지션")
 
     # ── 조회 ──
     def set_active(self, on):
         """탭이 보이거나, 자동 정리할 포지션이 있을 때만 바이낸스에 조회한다."""
         self.active = on
+
+    def fill_amount(self):
+        """아래 금액·배율 칸에 실전 설정으로 계산한 기본값을 채운다. 직접 고친 값은 그대로 둔다."""
+        if not self.active or self._lock_sock is None or (self._acc is None and self.cfg["amt_mode"] != "usd"):
+            return
+        try:
+            amount = f"{entry_margin(self.cfg, self._acc):.2f}".rstrip("0").rstrip(".")
+        except OrderError:
+            amount = ""
+        new = (amount, str(self.cfg["lev"]))
+        for entry, old, value in zip((self._amount_entry, self._lev_entry), self._amount_default, new):
+            if entry.get() == old and old != value:
+                entry.delete(0, tk.END)
+                entry.insert(0, value)
+        self._amount_default = new
 
     def _watching(self):
         return bool(self._tracked) and self._lock_sock is not None
@@ -405,6 +458,7 @@ class LivePanel(tk.Frame):
                                fg="black" if not signed else ("#2fa84f" if v >= 0 else "#e04040"))
 
     def _show_account(self, a):
+        self._acc = a
         for k in ("equity", "wallet", "available"):
             self._put(k, a[k])
         self._put("upnl", a["upnl"], True)
@@ -421,6 +475,7 @@ class LivePanel(tk.Frame):
                 f"{p['roi']:+.1f}%" if p["roi"] is not None else "-",
                 _price(p["entry"]), _price(p["mark"]), _price(p["liq"]), self._exit_cell(iid)])
         t.selection_set([i for i in selected if i in self._positions])
+        self.fill_amount()
 
     def _show_income(self, r):
         suffix = " (일부)" if r["partial"] else ""
@@ -747,7 +802,7 @@ class LivePanel(tk.Frame):
         if why:
             self._auto_skip(source, ticker, side, why)
             return
-        api, margin = self.api, self.cfg["margin"] * (2 if strong and self.cfg["strong_x2"] else 1)
+        api = self.api
         self._ordering = True
 
         def planned(plan, err):
@@ -759,7 +814,7 @@ class LivePanel(tk.Frame):
                 err = OrderError(f"강제청산 후 {LIQ_BLOCK_H:g}h 차단(~{datetime.fromtimestamp(until):%m-%d %H:%M})")
             self._ordering = False
             self._auto_skip(source, ticker, side, self._why(err) if err else "실전 자동주문 꺼짐")
-        self._order_run(plan_order, (api, ticker, side, margin, self.cfg["lev"]), planned)
+        self._order_run(plan_auto, (api, dict(self.cfg), ticker, side, strong), planned)
 
     def _refresh_auto_button(self):
         if self._lock_sock is None:
@@ -769,7 +824,7 @@ class LivePanel(tk.Frame):
         on = c["score_on"] or c["cf_on"]
         text = f"실전 자동주문 설정 · 점수 {'ON' if c['score_on'] else 'OFF'} · 예측 {'ON' if c['cf_on'] else 'OFF'}"
         if on:
-            text += f" · {c['margin']:g} USDT × {c['lev']}배 · 최대 {c['max_pos']}개"
+            text += f" · {amount_text(c)} × {c['lev']}배 · 최대 {c['max_pos']}개"
         self.btn_auto.config(text=text, bg="#c0392b" if on else "#555555")
 
     def open_auto_dialog(self):
@@ -795,10 +850,34 @@ class LivePanel(tk.Frame):
                         ("strong_x2", "강한 숏(4h예상 -1% 이하)은 증거금 2배")):
             flags[k] = tk.BooleanVar(value=bool(self.cfg[k]))
             tk.Checkbutton(body, text=text, variable=flags[k], font=fb if k.endswith("_on") else f).pack(anchor="w")
+        box = tk.LabelFrame(body, text=" 1회 진입 금액 (증거금) ", font=fb, padx=8, pady=6)
+        box.pack(fill="x", pady=(8, 0))
+        mode = tk.StringVar(value=self.cfg["amt_mode"])
+        amounts = {k: tk.StringVar(value=f"{self.cfg[k]:g}") for k in ("margin", "pct")}
+        seed = self.cfg["start_seed"] or (round(self._acc["equity"], 2) if self._acc else 0)
+        amounts["start_seed"] = tk.StringVar(value=f"{seed:.2f}".rstrip("0").rstrip(".") if seed else "")
+        for m, label, k, unit in (("usd", "고정 금액", "margin", "USDT"), ("pct", "전체 금액(총자산)의", "pct", "%"),
+                                  ("rule", "사용자 정의 (C언어 식)  처음 시드(start_seed)", "start_seed", "USDT")):
+            row = tk.Frame(box)
+            row.pack(fill="x", pady=1)
+            tk.Radiobutton(row, text=label, variable=mode, value=m, font=f).pack(side="left")
+            tk.Entry(row, textvariable=amounts[k], width=9, font=f).pack(side="left", padx=3)
+            tk.Label(row, text=unit, font=f).pack(side="left")
+        rule = tk.Text(box, width=58, height=7, font=("Consolas", self.fs), undo=True)
+        rule.pack(fill="x", pady=(3, 2))
+        rule.insert("1.0", self.cfg["rule"] or self._mock_rule() or sizing_rule.EXAMPLE)
+        tk.Label(box, justify="left", anchor="w", font=f, fg="#555555",
+                 text="변수: start_seed current_seed(총자산) cash(사용가능) open_positions is_short strong_short leverage\n"
+                      "결과: position_size = 금액;  (1 미만이면 진입 안 함)  함수: int round min max abs\n"
+                      f"%·사용자 정의는 사용가능 잔고의 {MAX_ENTRY_CASH_PCT:g}%까지만 들어가.").pack(anchor="w")
+        check_label = tk.Label(box, text="", justify="left", anchor="w", font=f)
+        form = {"flags": flags, "nums": None, "mode": mode, "amounts": amounts, "rule": rule, "check": check_label}
+        tk.Button(box, text="계산해보기", font=f, command=lambda: self._check_amount(dlg, form)).pack(anchor="w")
+        check_label.pack(fill="x")
         grid = tk.Frame(body)
         grid.pack(anchor="w", pady=6)
         nums = {}
-        for i, (k, text) in enumerate((("margin", "1회 증거금 (USDT)"), ("lev", f"배율 (1~{MAX_LEVERAGE})"),
+        for i, (k, text) in enumerate((("lev", f"배율 (1~{MAX_LEVERAGE})"),
                                        ("max_pos", "자동 포지션 최대 개수"),
                                        ("hold_h", "몇 시간 뒤 자동 정리 (0 = 안 함)"),
                                        ("stop_pct", "가격 몇 % 역행하면 손절 (0 = 안 함)"))):
@@ -809,34 +888,89 @@ class LivePanel(tk.Frame):
                  text="· 자동 정리·손절은 새로 여는 포지션부터 적용되고, 수동 실전 주문에도 똑같이 적용돼.\n"
                       "· 클라이언트가 꺼져 있으면 진입도 정리도 안 해. 다시 켜면 이어서 관리해.\n"
                       "· 폰과 PC 중 한 곳에서만 켜줘. 둘 다 켜면 주문이 두 번 나갈 수 있어.").pack(anchor="w", pady=4)
+        form["nums"] = nums
         btns = tk.Frame(body)
         btns.pack(pady=(6, 0))
         tk.Button(btns, text="저장", font=fb, bg="#2fa84f", fg="white", padx=14,
-                  command=lambda: self._save_auto(dlg, flags, nums)).pack(side="left", padx=4)
+                  command=lambda: self._save_auto(dlg, form)).pack(side="left", padx=4)
         tk.Button(btns, text="취소", font=f, padx=10, command=dlg.destroy).pack(side="left", padx=4)
 
-    def _save_auto(self, dlg, flags, nums):
+    def _mock_rule(self):
+        """처음 열 때 모의 자동진입에 저장된 사용자 정의 식을 가져온다."""
         try:
-            new = {k: float(v.get()) for k, v in nums.items()}
-            ok = (all(map(math.isfinite, new.values())) and new["margin"] > 0 and new["hold_h"] >= 0
+            with open(os.path.join(os.path.dirname(self._state_file), "auto_entry.json"), encoding="utf-8") as f:
+                return str(json.load(f).get("rule") or "")
+        except (OSError, ValueError):
+            return ""
+
+    def _read_auto_form(self, dlg, form):
+        """설정 창 값을 검사해서 새 설정으로. 잘못됐으면 안내하고 None."""
+        new, mode = dict(self.cfg), form["mode"].get()
+        used = {"usd": ("margin",), "pct": ("pct",), "rule": ("start_seed",)}[mode]
+        try:
+            new.update({k: float(v.get()) for k, v in form["nums"].items()})
+            for k, v in form["amounts"].items():      # 안 쓰는 방식의 칸은 비어 있거나 틀려도 예전 값 유지
+                try:
+                    value = float(v.get())
+                    if not math.isfinite(value) or value <= 0 or (k == "pct" and value > 100):
+                        raise ValueError
+                    new[k] = value
+                except ValueError:
+                    if k in used:
+                        raise
+            ok = (all(math.isfinite(new[k]) for k in form["nums"]) and new["hold_h"] >= 0
                   and 0 <= new["stop_pct"] < 100 and 1 <= new["lev"] <= MAX_LEVERAGE and new["max_pos"] >= 1
                   and new["lev"].is_integer() and new["max_pos"].is_integer())
         except ValueError:
             ok = False
         if not ok:
-            messagebox.showwarning("입력 오류", "숫자를 확인해줘. 배율과 최대 개수는 정수야.", parent=dlg)
+            messagebox.showwarning("입력 오류", "숫자를 확인해줘. 금액은 0보다 커야 하고, %는 100 이하, 배율과 최대 개수는 정수야.",
+                                   parent=dlg)
+            return None
+        new.update(lev=int(new["lev"]), max_pos=int(new["max_pos"]), amt_mode=mode,
+                   **{k: bool(v.get()) for k, v in form["flags"].items()})
+        rule = form["rule"].get("1.0", "end").strip()
+        if mode == "rule":
+            good, msg, _ = sizing_rule.check(rule, new["start_seed"], new["lev"])
+            if not good:
+                form["check"].config(text=f"❌ {msg}", fg="#e04040")
+                messagebox.showwarning("사용자 정의 식 오류", msg, parent=dlg)
+                return None
+        new["rule"] = rule
+        return new
+
+    def _amount_preview(self, cfg):
+        if self._acc is None and cfg["amt_mode"] != "usd":
+            return "계좌 조회 전이라 지금 금액은 계산 못 했어."
+        try:
+            return f"지금 계좌 기준 1회 증거금 {entry_margin(cfg, self._acc):,.2f} USDT"
+        except OrderError as e:
+            return str(e)
+
+    def _check_amount(self, dlg, form):
+        new = self._read_auto_form(dlg, form)
+        if new is None:
             return
-        new.update(lev=int(new["lev"]), max_pos=int(new["max_pos"]), **{k: bool(v.get()) for k, v in flags.items()})
+        text = "✅ " + self._amount_preview(new)
+        if new["amt_mode"] == "rule":
+            rows = sizing_rule.check(new["rule"], new["start_seed"], new["lev"])[2]
+            text += "\n" + "  ".join(f"{name}: {cur:,.0f} → {size:g}" for name, cur, size in rows)
+        form["check"].config(text=text, fg="#2fa84f")
+
+    def _save_auto(self, dlg, form):
+        new = self._read_auto_form(dlg, form)
+        if new is None:
+            return
         if new["score_on"] or new["cf_on"]:
             if self.api is None:
                 messagebox.showwarning("실전 자동주문", "먼저 API 키를 등록해줘.", parent=dlg)
                 return
-            total = new["margin"] * new["max_pos"] * (2 if new["strong_x2"] else 1)
             which = " + ".join(n for k, n in SOURCES.items() if new[f"{k}_on"])
             if not messagebox.askyesno(
                     "실전 자동주문 켜기",
                     f"⚠️ 앞으로 {which} 신호가 새로 뜨면 묻지 않고 실제 주문을 넣어.\n\n"
-                    f"1회 증거금 {new['margin']:g} USDT × {new['lev']}배 · 최대 {new['max_pos']}개 (증거금 합계 최대 {total:,.0f} USDT)\n"
+                    f"1회 증거금 {amount_text(new)} × {new['lev']}배 · 최대 {new['max_pos']}개\n"
+                    f"{self._amount_preview(new)}{' (강한 숏은 2배)' if new['strong_x2'] else ''}\n"
                     f"{exit_text(new['hold_h'], new['stop_pct'])}\n\n켤까?",
                     icon="warning", default=messagebox.NO, parent=dlg):
                 return
@@ -848,6 +982,7 @@ class LivePanel(tk.Frame):
             messagebox.showerror("저장 실패", f"{self._state_file}\n{e.strerror}", parent=dlg)
             return
         self._refresh_auto_button()
+        self.fill_amount()
         dlg.destroy()
 
     # ── API 키 등록 팝업 ──

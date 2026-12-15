@@ -1228,6 +1228,8 @@ class TradingClient:
         if self.live_panel is not None:  # [2026-12-15] 실전 탭
             self.live_panel.pack_forget()
             self.live_panel.set_active(mode == 'live')
+            if mode == 'live':
+                self.live_panel.fill_amount()
         if mode == 'coins':
             self._hide_pos_panel()
             self.pos_sort_bar.pack_forget()
@@ -1291,6 +1293,13 @@ class TradingClient:
         """[2026-12-15] 실전 탭: 모의 잔고·모의 전용 버튼을 숨기고 롱/숏/청산 버튼에 '실전'을 붙인다."""
         for b, name in zip(self._order_btns, ("롱 진입", "숏 진입", "청산")):
             self._cfg(b, text="실전 " + name.split()[0] if live else name)
+        # 금액·배율 칸은 모의와 실전 값을 따로 기억(실전은 실전 설정으로 계산한 값이 채워짐)
+        fields = (self.amount_entry, self.leverage_entry)
+        restore = getattr(self, '_other_amounts', ("", ""))
+        self._other_amounts = tuple(e.get() for e in fields)
+        for e, value in zip(fields, restore):
+            e.delete(0, tk.END)
+            e.insert(0, value)
         mock_only = self._order_btns[4:]   # 빠른입력, 기록 보기
         if live:
             for w in (self.info_outer, *mock_only):
@@ -3775,6 +3784,8 @@ class TradingClient:
 
     def _fill_order_defaults(self):
         """Prefill the base amount before a manual order's ticker and side are chosen."""
+        if self.view_mode == 'live':   # 지금 칸에 있는 건 실전 값 — 모의 기본값은 탭을 나간 뒤 채움
+            return
         lev = self._auto_entry_leverage()
         cash, account_time, positions = self._account
         mode = self.auto_cfg.get('amt_mode')
