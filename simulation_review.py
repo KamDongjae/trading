@@ -317,7 +317,7 @@ def review_result_evidence(result):
             "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
-        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime",
+        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "policy_admissions_by_calendar",
                                                                "contract_shortlist", "raw_4h_loss_breakdown")
                                   if key in record}
                            for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
@@ -1867,7 +1867,7 @@ def rank_two_switch_snapshot(root, paper):
         return {"status": "not_available"}
 
 
-def four_action_study_snapshot(root, paper, study):
+def funded_study_snapshot(root, paper, study):
     path = root / "results" / f"score_entry_binance_candle_funded_{study}.json"
     source = path.relative_to(root).as_posix()
     try:
@@ -1876,8 +1876,13 @@ def four_action_study_snapshot(root, paper, study):
         expanded = paper.get("expanded_exit_paper", {}).get("revision")
         if any(report[key] != paper[key] for key in fields) or (expanded is not None and expanded != report["expanded_revision"]):
             return {"source": source, "status": "source_mismatch"}
+        if "joint_revision" in report:
+            joint = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {})
+            if report["joint_revision"] != joint.get("revision"):
+                return {"source": source, "status": "source_mismatch"}
         return {"source": source, "status": report["status"],
-                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"]}
+                "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
+                **{key: report[key] for key in ("policy_admissions_by_calendar",) if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2263,8 +2268,9 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_disagreement_paper": joint_disagreement_paper_snapshot(report),
                 "rank_two_replay": rank_two_replay_snapshot(root, report),
                 "rank_two_switch": rank_two_switch_snapshot(root, report),
-                "rank_depth": four_action_study_snapshot(root, report, "rank_depth"),
-                "peer_direction": four_action_study_snapshot(root, report, "peer_direction"),
+                "rank_depth": funded_study_snapshot(root, report, "rank_depth"),
+                "peer_direction": funded_study_snapshot(root, report, "peer_direction"),
+                "joint_policy_replay": funded_study_snapshot(root, report, "joint_policy_replay"),
                 "universe_expected_net": universe_expected_net_snapshot(root, report),
                 "universe_protective_exits": universe_protective_exit_snapshot(root, report),
                 "universe_paired_switch": universe_paired_switch_snapshot(root, report),

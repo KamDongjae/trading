@@ -67,21 +67,25 @@ def payout_book(db, revision, offers, observed):
     return book
 
 
-def proof(offers, rule):
+def proof(offers, rule, *, qualifying_only=False):
     model, cut, payoff = rule["model"], rule["cut"], rule["positive_expected_net"]
     scored = choice.choose(offers, model, cut, payoff)
-    ranked = AUDIT.execute(scored, "probability")
     booked = AUDIT.execute(scored.loc[scored.admitted], "probability")
     verified = booked.dropna(subset=["long_net_pct", "short_net_pct"])
+    enough_trades = len(verified) >= MIN_CALIBRATION and verified.block_start.nunique() >= 3
+    robust = enough_trades and choice.STUDY.frontier.robust_at_cost(verified)
+    if qualifying_only and (not robust or len(booked) != len(verified)):
+        return None
+    ranked = AUDIT.execute(scored, "probability")
     ordered = ranked.dropna(subset=["long_net_pct", "short_net_pct"])
     order = choice.SCORE.REPLAY.concordance(ordered, ("verdict",))
     control = choice.choose(offers, "raw", 0., False).set_index("signal_at")
     delta = verified.net_pct.to_numpy() - control.loc[verified.signal_at, "net_pct"].to_numpy()
     omissions = {month.isoformat(): float(delta[verified.block_start.ne(month)].sum()) for month in verified.block_start.unique()}
     due_unverified = max(len(booked) - len(verified), len(ranked) - len(ordered))
-    enough = len(verified) >= MIN_CALIBRATION and verified.block_start.nunique() >= 3 and due_unverified == 0
+    enough = enough_trades and due_unverified == 0
     improved = model == "raw" or (bool(omissions) and min(omissions.values()) > 0.)
-    passed = bool(enough and choice.STUDY.frontier.robust_at_cost(verified) and order["ordering_supported"] and improved)
+    passed = bool(enough and robust and order["ordering_supported"] and improved)
     quality = AUDIT.quality(verified)["verified"]
     return {"verified_positions": len(verified), "unverified_clocks": due_unverified, "months": int(verified.block_start.nunique()),
             "latest_verified_at_kst": ordered.verified_at.max().isoformat() if len(ordered) else None,
@@ -98,8 +102,8 @@ def choose_rule(offers, arms):
         for model, positive in methods:
             for cut in choice.CUTS:
                 rule = {"model": model, "cut": cut, "positive_expected_net": positive}
-                checked = proof(offers, rule)
-                if checked["passes_55_profit_and_score"]:
+                checked = proof(offers, rule, qualifying_only=True)
+                if checked is not None and checked["passes_55_profit_and_score"]:
                     candidates.append((checked["worst_net_pct_after_month_omission"], checked["verified_positions"], -cut, rule, checked))
     return max(candidates, key=lambda item: item[:3])[-2:] if candidates else (None, None)
 
