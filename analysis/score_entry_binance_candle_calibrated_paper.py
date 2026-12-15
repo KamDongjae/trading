@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS calibrated_paper_signal (
     CHECK (admitted = 0 OR sealed_at IS NOT NULL),
     CHECK (settled_at IS NULL OR (sealed_at IS NOT NULL AND settled_at >= complete_at))
 );
+CREATE TABLE IF NOT EXISTS calibrated_paper_market_scan (
+    revision TEXT NOT NULL,
+    signal_at TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_checked_at TEXT NOT NULL,
+    market_regime TEXT,
+    breadth_contracts INTEGER,
+    scan_status TEXT NOT NULL,
+    joint_status TEXT NOT NULL,
+    PRIMARY KEY (revision, signal_at),
+    CHECK (first_seen_at >= signal_at AND last_checked_at >= first_seen_at)
+);
 """
 
 
@@ -104,6 +116,66 @@ def market_regime(frames, closed):
     return breadth.rotation.ARCHIVE.market_states(pd.concat(context)).at[closed, "market_regime"], len(context)
 
 
+def record_market_scan(db, revision, signal, started, checked, context, scan_status, joint_status):
+    state, coverage = context if context is not None else (None, None)
+    state = state if state in study.CALIBRATION.STATES else None
+    with db:
+        db.execute("""INSERT INTO calibrated_paper_market_scan VALUES (?,?,?,?,?,?,?,?)
+                      ON CONFLICT(revision, signal_at) DO UPDATE SET
+                        market_regime=COALESCE(calibrated_paper_market_scan.market_regime, excluded.market_regime),
+                        breadth_contracts=CASE WHEN calibrated_paper_market_scan.market_regime IS NULL
+                            THEN COALESCE(excluded.breadth_contracts, calibrated_paper_market_scan.breadth_contracts)
+                            ELSE calibrated_paper_market_scan.breadth_contracts END,
+                        scan_status=excluded.scan_status, joint_status=excluded.joint_status,
+                        last_checked_at=excluded.last_checked_at
+                      WHERE excluded.last_checked_at >= calibrated_paper_market_scan.last_checked_at""",
+                   (revision, signal.isoformat(), started.isoformat(), checked.isoformat(), state, coverage, scan_status, joint_status))
+
+
+def market_scan_coverage(db, revision, joint_revision, observed):
+    seen = pd.read_sql_query("""SELECT signal_at,market_regime,scan_status,joint_status FROM calibrated_paper_market_scan
+                               WHERE revision=? AND first_seen_at<=? ORDER BY signal_at""",
+                             db, params=(revision, observed.isoformat()))
+    if seen.empty:
+        return {"status": "awaiting_first_hour"}
+    seen.signal_at = pd.to_datetime(seen.signal_at, format="ISO8601")
+    start = seen.signal_at.iat[0]
+    deadline = (observed - study.ROTATION.ENTRY).floor("h")
+    elapsed = seen.loc[seen.signal_at.le(deadline)]
+    expected = max(0, (deadline - start) // HOUR + 1)
+    parent = pd.read_sql_query("""SELECT signal_at,market_regime FROM calibrated_paper_signal
+                                 WHERE revision=? AND signal_at>=? AND sealed_at<=?""",
+                               db, params=(revision, start.isoformat(), observed.isoformat()))
+    parent.signal_at = pd.to_datetime(parent.signal_at, format="ISO8601")
+    checked = elapsed.merge(parent, on="signal_at", how="left", validate="one_to_one", suffixes=("", "_sealed"))
+    if joint_revision is not None:
+        joint = pd.read_sql_query("""SELECT signal_at FROM paper_calibrated_joint_direction
+                                    WHERE revision=? AND signal_at>=? AND decided_at<=?""",
+                                  db, params=(joint_revision, start.isoformat(), observed.isoformat()))
+        checked["joint_sealed"] = checked.signal_at.isin(pd.to_datetime(joint.signal_at, format="ISO8601"))
+    regimes = {}
+    for state in study.CALIBRATION.STATES:
+        rows = checked.loc[checked.market_regime.eq(state)]
+        sealed = int(rows.market_regime_sealed.notna().sum())
+        joint_sealed = int(rows.joint_sealed.sum()) if joint_revision is not None else None
+        regimes[state] = {"classified_hours": len(rows), "sealed_baseline": sealed, "sealed_joint": joint_sealed,
+                          "missing_joint_seal": len(rows) - joint_sealed if joint_sealed is not None else None,
+                          "scan_statuses": rows.scan_status.value_counts().to_dict(),
+                          "joint_statuses": rows.joint_status.value_counts().to_dict()}
+    known = checked.market_regime.isin(study.CALIBRATION.STATES)
+    conflicts = known & checked.market_regime_sealed.notna() & checked.market_regime.ne(checked.market_regime_sealed)
+    pending = seen.loc[seen.signal_at.gt(deadline)]
+    open_slot = None
+    if not pending.empty:
+        latest = pending.iloc[-1]
+        open_slot = {"signal_at_kst": latest.signal_at.isoformat(), "market_regime": latest.market_regime,
+                     "scan_status": latest.scan_status, "joint_status": latest.joint_status}
+    return {"status": "observing", "first_observed_signal_at_kst": start.isoformat(), "verification_as_of_kst": observed.isoformat(),
+            "elapsed_hourly_slots": expected, "slots_without_scan_attempt": expected - len(elapsed),
+            "attempted_without_known_regime": int((~known).sum()), "regime_conflicts_with_sealed_signal": int(conflicts.sum()),
+            "open_publication_window": open_slot, "by_regime": regimes}
+
+
 def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None, cached=None):
     columns = [*hourly.feed.QUOTES, hourly.feed.FLOW_COLUMN]
     if cached is not None and set(columns).issubset(cached.columns):
@@ -131,8 +203,8 @@ def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None, cached=None):
     return breadth.rotation.clean_hours(bars)
 
 
-def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_details=None, exchange_symbols=None):
-    state, coverage = market_regime(frames, signal - HOUR)
+def find_candidate(plan, signal, catalog, frames, *, paired=False, candidate_details=None, exchange_symbols=None, market_context=None):
+    state, coverage = market_context if market_context is not None else market_regime(frames, signal - HOUR)
     if state not in study.CALIBRATION.STATES:
         return None, None, {"status": "undefined_market_regime", "breadth_contracts": coverage}
     subtype_file = hourly.feed.history_source / "_subtypes.json"
@@ -389,11 +461,22 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
         except ERRORS as error:
             break_even_result = {"status": "unavailable", "detail": str(error)}
             break_even_evidence = None
-        if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= now() < signal + study.ROTATION.ENTRY:
+        started = now()
+        if signal is not None and pd.Timestamp(timing["registered_at_kst"]) < signal <= started < signal + study.ROTATION.ENTRY:
+            market_context = None
+            coverage_context = None
             try:
+                market_context = market_regime(frames, signal - HOUR)
+                classified = now()
+                if classified < signal + study.ROTATION.ENTRY:
+                    coverage_context = market_context
+                try:
+                    record_market_scan(db, timing["revision"], signal, started, classified, coverage_context, "classified", joint_scan["status"])
+                except sqlite3.Error as error:
+                    print(f"Calibrated market coverage could not record the classification: {error}", flush=True)
                 candidates = {} if break_even_evidence is not None or expanded_plan is not None else None
                 choice, contender, status = find_candidate(plan, signal, catalog, frames, paired=comparison is not None,
-                                                           candidate_details=candidates, exchange_symbols=exchange_symbols)
+                                                           candidate_details=candidates, exchange_symbols=exchange_symbols, market_context=market_context)
                 if choice is not None:
                     def cached_flow(contract, hour, **options):
                         return read_flow(contract, hour, cached=frames.get(catalog[contract]["coin"]), **options)
@@ -477,6 +560,10 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                             book_scan = {"status": "unavailable", "detail": str(error)}
             except ERRORS as error:
                 status = {"status": "source_unavailable", "detail": str(error)}
+            try:
+                record_market_scan(db, timing["revision"], signal, started, now(), coverage_context, status["status"], joint_scan["status"])
+            except sqlite3.Error as error:
+                print(f"Calibrated market coverage could not record the scan: {error}", flush=True)
         observed = min(now(), exchange_clock())
         cached_quote = cache(quote)
         errors = settle(db, timing["revision"], observed, now, cached_quote)
@@ -584,8 +671,14 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                     joint_result = {"status": "unavailable", "detail": str(error)}
             universe_result["joint_direction_shadow"] = {**joint_result, "scan": joint_scan}
         universe_result = {**universe_result, "scan": universe_scan}
+        try:
+            joint_revision = joint_plan["metadata"]["revision"] if joint_plan is not None else None
+            coverage = market_scan_coverage(db, timing["revision"], joint_revision, observed)
+        except (*ERRORS, pd.errors.DatabaseError) as error:
+            coverage = {"status": "unavailable", "detail": type(error).__name__}
         result = {**timing, "observed_at_kst": observed.isoformat(), "scan": status, "retryable_pricing_errors": errors,
-                  **summarize(baseline, observed), "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
+                  **summarize(baseline, observed), "market_observation_coverage": coverage,
+                  "liquidity_comparison": comparison_result, "btc_payoff_comparison": btc_result,
                   "liquid_direction_comparison": side_result, "break_even_comparison": break_even_result,
                   "market_pressure_comparison": pressure_result, "order_book_comparison": book_result,
                   "expanded_exit_paper": expanded_result, "calibrated_universe_paper": universe_result}

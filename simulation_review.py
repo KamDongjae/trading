@@ -89,6 +89,7 @@ RETURN_REVIEW_FOCUS = (
     "return_scale_observer의 같은 종목·시각 양방향 점수는 비용을 넘긴 방향의 점수 순서를 보여줍니다. "
     "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
+    "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
@@ -311,7 +312,8 @@ def review_result_evidence(result):
                                           "all_official_observations", "score_order") if key in paper}
     summary["calibrated_liquid_universe"] = {
         **{key: calibrated[key] for key in ("source", "status", "observed_at_kst", "same_review_slot", "score_floor", "hold_hours",
-                                          "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper")
+                                          "published_before_fill", "by_regime", "joint_viability_paper", "joint_disagreement_paper",
+                                          "market_observation_coverage")
            if key in calibrated},
         "joint_direction_shadow": {
             **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
@@ -2255,6 +2257,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "observed_at_kst": observed.isoformat(), "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 "score_floor": report["score_floor"], "hold_hours": report["hold_minutes"] / 60,
                 "published_before_fill": report["published_before_fill"], "by_regime": regimes,
+                "market_observation_coverage": report.get("market_observation_coverage", {"status": "awaiting_first_hour"}),
                 "liquidity_comparison": liquidity, "btc_payoff_comparison": btc_comparison,
                 "liquid_direction_comparison": side_comparison, "break_even_comparison": break_even_comparison,
                 "market_pressure_comparison": pressure_observer, "order_book_comparison": book_observer,
