@@ -42,6 +42,7 @@ def main():
     ap.add_argument('--months', type=int, default=12)
     ap.add_argument('--cuts', type=float, nargs='+', default=CUTS)
     ap.add_argument('--result-json', type=Path)
+    ap.add_argument('--require-prediction-cache', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--min-listing-days', type=int)
     ap.add_argument('--atr-max', type=float)
     ap.add_argument('--server-baseline-cut', type=float)
@@ -56,6 +57,8 @@ def main():
     a = ap.parse_args()
     if a.test_end and not a.result_json:
         ap.error('--test-end requires --result-json')
+    if a.require_prediction_cache and not a.result_json:
+        ap.error('--require-prediction-cache requires --result-json')
     if (a.daily_tuning or a.tuning_holdout) and (not a.result_json or len(a.cuts) != 1):
         ap.error('Tuning requires a JSON output and one fixed exp4 cut')
     if a.tuning_holdout and (a.daily_tuning or not a.test_end):
@@ -105,9 +108,10 @@ def main():
         window_path = Path(b14.CACHE_DIR) / "prediction-window.json"
         window = [test_start.isoformat(), end.isoformat()]
         reuse_cache = window_path.exists() and json.loads(window_path.read_text(encoding="utf-8")) == window
-        window_path.unlink(missing_ok=True)
-    P = b14.get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=reuse_cache)
-    if a.result_json:
+        if not a.require_prediction_cache:
+            window_path.unlink(missing_ok=True)
+    P = b14.get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=reuse_cache, cache_only=a.require_prediction_cache)
+    if a.result_json and not a.require_prediction_cache:
         write_json(window_path, window)
     uni = b8.band_universe(M, onboard, meme_set, *b14.FULL)
     P = P[b3.membership_mask(P['ts'], P['ticker'].values, uni)]

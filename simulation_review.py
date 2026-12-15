@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 
 from auto_entry_loss_review import collect_auto_entry_losses
@@ -570,15 +571,29 @@ def apply_pending(root, strategy_path, pending_path):
     print(f"Published {STRATEGY_FILE} to {PUBLISH_REF} at {commit}", flush=True)
 
 
-def simulate(root, output, profile, cuts, entry_rule, timeout, *, daily_tuning=False):
-    subprocess.run(
-        [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
-         "--result-json", str(output), "--min-listing-days", str(profile["min_listing_days"]),
-         "--atr-max", str(profile["atr_max"]), "--server-baseline-cut", str(profile["baseline_cut"]),
-         "--entry-rule", entry_rule, "--cuts", *map(str, cuts),
-         *(["--daily-tuning"] if daily_tuning else [])],
-        cwd=root, check=True, timeout=timeout,
-    )
+def predictions_saved_since(output, started):
+    cache = output.parent / ".cache"
+    paths = (cache / "binance_v3_preds_1-300_v2.pkl", cache / "prediction-window.json")
+    try:
+        return all(path.stat().st_mtime_ns >= started for path in paths)
+    except OSError:
+        return False
+
+
+def simulate(root, output, profile, cuts, entry_rule, timeout, *, daily_tuning=False, retry_cached_timeout=False):
+    command = [sys.executable, str(root / "binance_backtest16.py"), "--months", "12",
+               "--result-json", str(output), "--min-listing-days", str(profile["min_listing_days"]),
+               "--atr-max", str(profile["atr_max"]), "--server-baseline-cut", str(profile["baseline_cut"]),
+               "--entry-rule", entry_rule, "--cuts", *map(str, cuts),
+               *(["--daily-tuning"] if daily_tuning else [])]
+    started = time.time_ns()
+    try:
+        subprocess.run(command, cwd=root, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if not retry_cached_timeout or not predictions_saved_since(output, started):
+            raise
+        print("Simulation timed out after saving forecasts. Retrying once with that prediction cache.", flush=True)
+        subprocess.run([*command, "--require-prediction-cache"], cwd=root, check=True, timeout=1800)
     return read_json(output)
 
 
@@ -2370,7 +2385,7 @@ def run(root, now, simulate_only):
         cuts = dict.fromkeys((cut, baseline, *COMPARISON_CUTS))
         pending = results / f".{day}-pending.json"
         try:
-            measured = simulate(root, pending, profile, cuts, rule, timeout=5400)
+            measured = simulate(root, pending, profile, cuts, rule, timeout=5400, retry_cached_timeout=True)
             daily["runs"][run_id] = {**measured, "date": day, "run_id": run_id}
         finally:
             pending.unlink(missing_ok=True)

@@ -46,12 +46,14 @@ RSI_MIN = 50
 RESIGNAL_H = 6
 
 
-def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True):
+def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True, cache_only=False):
     if reuse_cache and os.path.exists(PRED_PKL):
         P = pd.read_pickle(PRED_PKL)
         if P['ts'].min() >= test_start - pd.Timedelta(days=1) and P['ts'].max() >= end - pd.Timedelta(days=2):
             log(f"V3 예측 불러옴: {PRED_PKL} ({len(P):,}행)")
             return P
+    if cache_only:
+        raise ValueError("The completed prediction cache no longer matches the review window")
     ref = b8.band_universe(M, onboard, meme_set, 1, b11.REF_N)
     uni = b8.band_universe(M, onboard, meme_set, *FULL)
     X = b11.build_ref_table(bf, onboard, ref, uni, test_start)
