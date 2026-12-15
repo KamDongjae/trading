@@ -130,13 +130,24 @@ except NameError:
 # 어떤 파일관리자로든, PC에 USB로 연결해서든 바로 찾을 수 있게 한다.
 # (termux-setup-storage로 저장소 권한을 먼저 허용해야 함)
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
+# [2026-12-15 점검 수정] 테스트 파일 이름을 프로세스마다 다르게 + 5번 재시도.
+#   서버와 수집기가 거의 동시에 켜질 때 같은 '.write_test'를 서로 열고 지우다 실패하면
+#   대체 경로(trading 폴더)로 빠져 빈 계좌($10,000)로 도는 문제(12/15 17:37 재시작) 방지.
+#   되돌리기: backups\20261215\trading_server.py
 try:
     os.makedirs(_ANDROID_PUBLIC_DIR, exist_ok=True)
     # 실제로 쓰기 가능한지 테스트 (권한 없으면 예외 발생)
-    _test_path = os.path.join(_ANDROID_PUBLIC_DIR, ".write_test")
-    with open(_test_path, "w") as _f:
-        _f.write("ok")
-    os.remove(_test_path)
+    _test_path = os.path.join(_ANDROID_PUBLIC_DIR, f".write_test_{os.getpid()}")
+    for _try in range(5):
+        try:
+            with open(_test_path, "w") as _f:
+                _f.write("ok")
+            os.remove(_test_path)
+            break
+        except OSError:
+            if _try == 4:
+                raise
+            time.sleep(0.5)
     SCRIPT_DIR = _ANDROID_PUBLIC_DIR
     print(f"✅ 데이터 저장 위치: {SCRIPT_DIR} (공용 저장소)")
 except Exception:
