@@ -104,8 +104,9 @@ def actions(offers):
     parts = []
     for role in ("long", "short"):
         for side in ("long", "short"):
+            raw = offers.get(f"{role}_leader_raw_{side}_probability", offers[f"{role}_probability"] if role == side else np.nan)
             parts.append(offers.assign(ticker=offers[f"{role}_ticker"], contract=offers[f"{role}_contract"],
-                                       verdict=side.upper(), native=role == side, raw_score=offers[f"{role}_probability"],
+                                       verdict=side.upper(), native=role == side, raw_score=raw,
                                        probability=offers[f"{role}_leader_{side}_probability"], net_pct=offers[f"{role}_leader_{side}_pct"]))
     return (pd.concat(parts, ignore_index=True).sort_values("native", ascending=False, kind="stable")
             .drop_duplicates(["signal_at", "contract", "verdict"]))
@@ -157,6 +158,10 @@ def summarize(db, plan, offers, observed, checked):
     result["overall"] = measure(ranked, raw, booked, raw_booked, rank_book)
     result["by_regime"] = {regime: measure(*(table.loc[table.market_regime.eq(regime)] for table in
                                                (ranked, raw, booked, raw_booked, rank_book))) for regime in model.SCORE.STATES}
+    for regime, report in (("all", result["overall"]), *result["by_regime"].items()):
+        rows = candidates if regime == "all" else candidates.loc[candidates.market_regime.eq(regime)]
+        report["awaiting_four_hours"] = report["sealed_clocks"] - report["funded_clocks"] - report["due_without_receipts"]
+        report["same_contract_direction_score_order"] = model.direction_order(rows)
     return result
 
 

@@ -86,6 +86,9 @@ RETURN_REVIEW_FOCUS = (
     "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
     "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
     "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
+    "return_scale_observer의 같은 종목·시각 양방향 점수는 비용을 넘긴 방향의 점수 순서를 보여줍니다. "
+    "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
+    "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
     "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
     "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
@@ -314,12 +317,15 @@ def review_result_evidence(result):
             **{key: joint[key] for key in ("status", "decisions_before_fill", "both_directions_funded", "scan") if key in joint},
             "opportunity_filter": {key: joint["opportunity_filter"][key] for key in ("status", "overall")
                                    if key in joint.get("opportunity_filter", {})},
-            "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "by_regime") if key in adaptive},
+            "adaptive_thresholds": {key: adaptive[key] for key in ("status", "block_kst", "sealed_at_kst", "by_regime", "verification_as_of_kst",
+                                                                    "minimum_verified_positions_per_rule", "minimum_verified_months_per_rule",
+                                                                    "training_readiness") if key in adaptive},
             "four_action_observation": {key: four_action[key] for key in ("status", "revision", "overall") if key in four_action},
             "return_scale_observer": {
                 **{key: return_scale[key] for key in ("status", "revision", "overall") if key in return_scale},
-                "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "due_without_receipts", "at_55",
-                                                                 "net_delta_at_same_count_pct", "passes_forward_55_profit_and_score")}
+                "by_regime": {state: {key: detail[key] for key in ("sealed_clocks", "funded_clocks", "awaiting_four_hours", "due_without_receipts",
+                                                                 "at_55", "net_delta_at_same_count_pct", "passes_forward_55_profit_and_score",
+                                                                 "same_contract_direction_score_order") if key in detail}
                               for state, detail in return_scale.get("by_regime", {}).items()},
             },
         },
@@ -362,6 +368,21 @@ def final_review_evidence(payload, *, short=False):
                 if key in opinion:
                     opinion[key] = opinion[key][:1200]
     return {"result": basis, "claude": original, "gpt": critique, "previous_code_change": payload.get("previous_code_change")}
+
+
+def return_review_basis(result):
+    paper = result.get("binance_funded_four_hour_paper") or {}
+    calibrated = paper.get("calibrated_liquid_universe") or {}
+    joint = calibrated.get("joint_direction_shadow") or {}
+    observer = joint.get("return_scale_observer") or {}
+    if "revision" not in observer:
+        return None
+    fields = ("sealed_clocks", "funded_clocks", "awaiting_four_hours", "due_without_receipts")
+    overall = observer.get("overall", {})
+    return {"observed_at_kst": calibrated.get("observed_at_kst"), "same_review_slot": calibrated.get("same_review_slot"),
+            "observer_revision": observer["revision"], "observer_status": observer.get("status"),
+            "adaptive_block_kst": joint.get("adaptive_thresholds", {}).get("block_kst"),
+            **{field: overall[field] for field in fields if field in overall}}
 
 
 def finalize_review(author, instruction, payload, fields):
@@ -698,11 +719,13 @@ def review(root, result, strategy_path, pending_path):
     critic = author if solo else "codex"
     note = solo_note(author, critic)
     reviewed_result = review_result_evidence(result)
+    paper_basis = return_review_basis(reviewed_result)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     refreshed_account = (result.get("loss_cases") or {}).get("account_refresh")
     regenerate_proposal = (proposal.get("run_id") != run_id or proposal.get("cut") not in candidates or "entry_rule" not in proposal
                            or not {"loss_analysis", "auto_entry_losses"} <= proposal.keys()
-                           or (refreshed_account is not None and proposal.get("account_refresh") != refreshed_account))
+                           or (refreshed_account is not None and proposal.get("account_refresh") != refreshed_account)
+                           or (paper_basis is not None and proposal.get("return_review_basis") != paper_basis))
     if regenerate_proposal:
         breach_path = root / "results" / "auto_entry_loss_breaches.json"
         prior_breaches = read_json(breach_path) if breach_path.exists() else []
@@ -731,6 +754,8 @@ def review(root, result, strategy_path, pending_path):
                     "author": AGENT_NAMES[author], "mode": status["mode"]}
         if refreshed_account is not None:
             proposal["account_refresh"] = refreshed_account
+        if paper_basis is not None:
+            proposal["return_review_basis"] = paper_basis
         try:
             proposal["entry_rule"] = normalize_rule(proposal["entry_rule"])
         except ValueError as error:
@@ -755,7 +780,8 @@ def review(root, result, strategy_path, pending_path):
     reply = read_json(reply_path) if reply_path.exists() else {}
     if (regenerate_proposal or reply.get("run_id") != run_id or reply.get("cut") not in candidates or "entry_rule" not in reply
             or "loss_review" not in reply or not reply.get("includes_account_losses")
-            or (refreshed_account is not None and reply.get("account_refresh") != refreshed_account)):
+            or (refreshed_account is not None and reply.get("account_refresh") != refreshed_account)
+            or (paper_basis is not None and reply.get("return_review_basis") != paper_basis)):
         reply = critique_review(critic,
                     note + RETURN_REVIEW_FOCUS + "Claude 제안에 동의하거나 반박하고 추가 개선안을 제시하세요. "
                     "전반기와 후반기의 일관성과 과최적화 가능성을 점검하세요. "
@@ -785,6 +811,8 @@ def review(root, result, strategy_path, pending_path):
                  "independent_cross_review": not solo}
         if refreshed_account is not None:
             reply["account_refresh"] = refreshed_account
+        if paper_basis is not None:
+            reply["return_review_basis"] = paper_basis
         reply["entry_rule"] = normalize_rule(reply["entry_rule"])
         archive_discussion(discussion, "gpt_to_claude", reply)
         write_json(reply_path, reply)

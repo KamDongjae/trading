@@ -273,6 +273,10 @@ def paired_book(db, plan, parent, sides, observed, *, settled_through=None):
             raise ValueError("The two settled directions must share their original market regime")
         offer[f"{label}_ticker"] = rows.ticker
         offer[f"{label}_probability"] = rows.probability
+        for direction in ("long", "short"):
+            name = f"p_{direction}"
+            if name in rows:
+                offer[f"{label}_leader_raw_{direction}_probability"] = rows[name]
         complete = offer.complete_at.le(observed) & rows.settled_at.le(settled_through)
         offer[f"{label}_net_pct"] = rows.net_pct.where(complete)
         if "opposite_net_pct" in rows:

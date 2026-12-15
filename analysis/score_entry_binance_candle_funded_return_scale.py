@@ -19,6 +19,9 @@ DEGREES = 4.
 LOW, HIGH = -.5, .5
 REGIME_MODE = "regime_and_leader"
 MODES = ("constant_adjustment", "conditional_volatility", "regime_tail_asymmetry")
+PRESERVED_DIRECTION = "original_direction_share"
+DIRECT_DIRECTION = "direct_direction_share"
+METHODS = (*MODES, PRESERVED_DIRECTION, DIRECT_DIRECTION)
 
 
 def paid_labels(rows, fee, slip):
@@ -114,9 +117,23 @@ def forecast_return(offered, coefficients, mode):
     return offered.assign(calibrated_long=long, calibrated_short=short)
 
 
+def preserve_direction(scored, baseline):
+    """Keep the fitted chance of a funded win while retaining the reference side proportions."""
+    fitted = scored[["calibrated_long", "calibrated_short"]].to_numpy(dtype=float)
+    mass = baseline.sum(axis=1, keepdims=True)
+    opportunity = fitted.sum(axis=1, keepdims=True)
+    proportions = np.divide(baseline, mass, out=np.zeros_like(baseline), where=mass > 0.)
+    combined = np.where(mass > 0., opportunity * proportions, fitted)
+    return scored.assign(calibrated_long=combined[:, 0], calibrated_short=combined[:, 1])
+
+
 def predict(past, offered):
     calibrations = {mode: forecast_return(offered, fit_distribution(past, mode), mode) for mode in MODES}
-    calibrations["direct"] = calibration.forecast(past, offered, REGIME_MODE)
+    direct = calibration.forecast(past, offered, REGIME_MODE)
+    scored = calibrations["constant_adjustment"]
+    calibrations[PRESERVED_DIRECTION] = preserve_direction(scored, offered[list(calibration.HEADS)].to_numpy(dtype=float))
+    calibrations[DIRECT_DIRECTION] = preserve_direction(scored, direct[["calibrated_long", "calibrated_short"]].to_numpy(dtype=float))
+    calibrations["direct"] = direct
     return {key: calibration.actions(rows) for key, rows in calibrations.items()}
 
 
@@ -125,6 +142,17 @@ def failure_counts(paid):
     loss = paid.net_pct.le(0.)
     return {"wrong_price_direction_losses": int((loss & ~right_price).sum()),
             "right_price_direction_losses": int((loss & right_price).sum())}
+
+
+def direction_order(actions):
+    """Compare scores on the two funded directions of each identical contract and clock."""
+    keys = ("signal_at", "contract")
+    verified = actions.dropna(subset=["raw_score", "probability", "net_pct"])
+    if verified.duplicated([*keys, "verdict"]).any():
+        raise ValueError("A direction comparison needs at most one score per side of a contract and clock")
+    paired = verified.loc[verified.groupby(list(keys)).verdict.transform("nunique").eq(2)]
+    concordance = SCORE.REPLAY.concordance
+    return {"fixed": concordance(paired, keys), "raw": concordance(paired.assign(probability=paired.raw_score), keys)}
 
 
 def compare(panels, method, floor):
@@ -136,7 +164,7 @@ def compare(panels, method, floor):
     booked = ranked.loc[ranked.probability.ge(floor)]
     stats = four.compare(chosen, booked, ranked)
     controls = ["direct"] if method != "direct" else []
-    if method in ("conditional_volatility", "regime_tail_asymmetry"):
+    if method in ("conditional_volatility", "regime_tail_asymmetry", PRESERVED_DIRECTION, DIRECT_DIRECTION):
         controls.append("constant_adjustment")
     comparisons = {name: four.compare(four.top(panels[name], ["probability"]), booked, ranked) for name in controls}
     return {**results, **stats, "loss_breakdown": failure_counts(booked),
@@ -151,7 +179,7 @@ def scope(forecasts, regime):
 
 
 def learn(earlier):
-    batches = {name: [] for name in (*MODES, "direct")}
+    batches = {name: [] for name in (*METHODS, "direct")}
     for month, future in earlier.groupby("block_start"):
         known = STUDY.AUDIT.recent(earlier, month)
         if known.signal_at.nunique() < 3 * MIN_CALIBRATION:
@@ -164,7 +192,7 @@ def learn(earlier):
     for state in SCORE.STATES:
         alternatives = []
         rows = scope(panels, state)
-        for method in MODES:
+        for method in METHODS:
             for cut in calibration.contract.pair.CUTS:
                 results = compare(rows, method, cut)
                 if results["beats_matched_controls"]:
@@ -198,6 +226,8 @@ def run():
         for state in ("all", *SCORE.STATES):
             scoped = scope(panels, state)
             tests = {method: compare(scoped, method, TARGET) for method in panels}
+            for method, scored in scoped.items():
+                tests[method]["same_contract_direction_score_order"] = direction_order(scored)
             if state in rules:
                 tests["prior_2025_rule"] = compare(scoped, **rules[state])
             report[calendar][state] = tests

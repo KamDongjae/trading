@@ -10,6 +10,7 @@ from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET
 
 
 AUDIT, STATES = choice.STUDY.AUDIT, choice.SCORE.STATES
+MIN_CONFIRMATION_MONTHS = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_joint_policy_payout (
     revision TEXT NOT NULL,
@@ -72,7 +73,7 @@ def proof(offers, rule, *, qualifying_only=False):
     scored = choice.choose(offers, model, cut, payoff)
     booked = AUDIT.execute(scored.loc[scored.admitted], "probability")
     verified = booked.dropna(subset=["long_net_pct", "short_net_pct"])
-    enough_trades = len(verified) >= MIN_CALIBRATION and verified.block_start.nunique() >= 3
+    enough_trades = len(verified) >= MIN_CALIBRATION and verified.block_start.nunique() >= MIN_CONFIRMATION_MONTHS
     robust = enough_trades and choice.STUDY.frontier.robust_at_cost(verified)
     if qualifying_only and (not robust or len(booked) != len(verified)):
         return None
@@ -97,7 +98,7 @@ def proof(offers, rule, *, qualifying_only=False):
 
 def choose_rule(offers, arms):
     candidates = []
-    if offers.signal_at.nunique() >= MIN_CALIBRATION and offers.block_start.nunique() >= 3:
+    if offers.signal_at.nunique() >= MIN_CALIBRATION and offers.block_start.nunique() >= MIN_CONFIRMATION_MONTHS:
         methods = dict.fromkeys([("raw", False), *arms.values()])
         for model, positive in methods:
             for cut in choice.CUTS:
@@ -131,20 +132,29 @@ def review(db, revision, arms, offers, checked_at):
     block = checked_at.floor("6h").isoformat()
     latest = db.execute("""SELECT block_at,sealed_at,rules FROM paper_joint_policy_review
                            WHERE revision=? AND block_at<=? ORDER BY block_at DESC LIMIT 1""", (revision, block)).fetchone()
+    book = payout_book(db, revision, offers, checked_at)
+    # Keep the normal settlement lag so awaiting quotes do not bias the most recent review block.
+    eligible = book.loc[(book.complete_at + AUDIT.SETTLEMENT_LAG).lt(checked_at)]
     if latest is None or latest["block_at"] != block:
         previous = {} if latest is None else json.loads(latest["rules"])
-        book = payout_book(db, revision, offers, checked_at)
-        # Keep the normal settlement lag so awaiting quotes do not bias the most recent review block.
-        book = book.loc[(book.complete_at + AUDIT.SETTLEMENT_LAG).lt(checked_at)]
-        rules = {state: next_state(book.loc[book.market_regime.eq(state)], previous.get(state, {}), arms, checked_at)
+        rules = {state: next_state(eligible.loc[eligible.market_regime.eq(state)], previous.get(state, {}), arms, checked_at)
                  for state in STATES}
         with db:
             db.execute("INSERT OR IGNORE INTO paper_joint_policy_review VALUES (?,?,?,?)",
                        (revision, block, checked_at.isoformat(), json.dumps(rules, allow_nan=False)))
             latest = db.execute("SELECT block_at,sealed_at,rules FROM paper_joint_policy_review WHERE revision=? AND block_at=?",
                                 (revision, block)).fetchone()
+    recent = AUDIT.recent(eligible, checked_at).dropna(subset=["verified_at"])
+    readiness = {}
+    for state in STATES:
+        paid = recent.loc[recent.market_regime.eq(state)]
+        months = int(paid.block_start.nunique())
+        readiness[state] = {"verified_training_clocks": len(paid), "verified_training_months": months,
+                            "training_input_minimum_met": len(paid) >= MIN_CALIBRATION and months >= MIN_CONFIRMATION_MONTHS}
     return {"status": "reviewed", "cadence_hours": 6, "block_kst": latest["block_at"], "sealed_at_kst": latest["sealed_at"],
-            "by_regime": json.loads(latest["rules"])}
+            "by_regime": json.loads(latest["rules"]), "verification_as_of_kst": checked_at.isoformat(),
+            "minimum_verified_positions_per_rule": MIN_CALIBRATION, "minimum_verified_months_per_rule": MIN_CONFIRMATION_MONTHS,
+            "training_readiness": readiness}
 
 
 def admit(db, revision, row, now, forecast_seal):
