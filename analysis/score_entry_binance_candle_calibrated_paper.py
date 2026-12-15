@@ -133,7 +133,7 @@ def record_market_scan(db, revision, signal, started, checked, context, scan_sta
 
 
 def market_scan_coverage(db, revision, joint_revision, observed):
-    seen = pd.read_sql_query("""SELECT signal_at,market_regime,scan_status,joint_status FROM calibrated_paper_market_scan
+    seen = pd.read_sql_query("""SELECT signal_at,market_regime,breadth_contracts,scan_status,joint_status FROM calibrated_paper_market_scan
                                WHERE revision=? AND first_seen_at<=? ORDER BY signal_at""",
                              db, params=(revision, observed.isoformat()))
     if seen.empty:
@@ -158,8 +158,11 @@ def market_scan_coverage(db, revision, joint_revision, observed):
         rows = checked.loc[checked.market_regime.eq(state)]
         sealed = int(rows.market_regime_sealed.notna().sum())
         joint_sealed = int(rows.joint_sealed.sum()) if joint_revision is not None else None
+        minimum_breadth = rows.breadth_contracts.min()
         regimes[state] = {"classified_hours": len(rows), "sealed_baseline": sealed, "sealed_joint": joint_sealed,
                           "missing_joint_seal": len(rows) - joint_sealed if joint_sealed is not None else None,
+                          "minimum_breadth_contracts": int(minimum_breadth) if pd.notna(minimum_breadth) else None,
+                          "full_breadth_hours": int(rows.breadth_contracts.eq(len(breadth.UNIVERSE)).sum()),
                           "scan_statuses": rows.scan_status.value_counts().to_dict(),
                           "joint_statuses": rows.joint_status.value_counts().to_dict()}
     known = checked.market_regime.isin(study.CALIBRATION.STATES)
@@ -169,11 +172,12 @@ def market_scan_coverage(db, revision, joint_revision, observed):
     if not pending.empty:
         latest = pending.iloc[-1]
         open_slot = {"signal_at_kst": latest.signal_at.isoformat(), "market_regime": latest.market_regime,
+                     "breadth_contracts": int(latest.breadth_contracts) if pd.notna(latest.breadth_contracts) else None,
                      "scan_status": latest.scan_status, "joint_status": latest.joint_status}
     return {"status": "observing", "first_observed_signal_at_kst": start.isoformat(), "verification_as_of_kst": observed.isoformat(),
             "elapsed_hourly_slots": expected, "slots_without_scan_attempt": expected - len(elapsed),
             "attempted_without_known_regime": int((~known).sum()), "regime_conflicts_with_sealed_signal": int(conflicts.sum()),
-            "open_publication_window": open_slot, "by_regime": regimes}
+            "open_publication_window": open_slot, "reference_breadth_contracts": len(breadth.UNIVERSE), "by_regime": regimes}
 
 
 def read_flow(symbol, signal, *, hours=FLOW_HOURS, min_hours=None, cached=None):
