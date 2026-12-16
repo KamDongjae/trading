@@ -330,7 +330,7 @@ def cross_section_paper_review(source):
     try:
         import score_entry_binance_candle_cross_section_paper as cross_section
 
-        return cross_section.refresh(source, exchange_clock)
+        return cross_section.refresh(source, exchange_clock, wait_for_maturing=True)
     except (EOFError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
         return {"status": "unavailable", "detail": str(error)}
 
@@ -450,7 +450,8 @@ def refresh_hour(observers):
         "status", "detail", "scan", "published_before_fill", "settled_with_funding") if key in calibrated}
     cross_section = cross_section_review.result()
     report["cross_section_paper"] = {key: cross_section[key] for key in (
-        "status", "detail", "scan", "observed_at_kst", "published_clocks", "independent_contract_receipts") if key in cross_section}
+        "status", "detail", "scan", "observed_at_kst", "published_clocks", "independent_contract_receipts",
+        "settlement_followup") if key in cross_section}
     write_json(REPORT, report)
     if cached is not None:
         try:

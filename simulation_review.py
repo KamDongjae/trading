@@ -1743,7 +1743,8 @@ def cross_section_forward_snapshot(root, slot):
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
-                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification") if key in report},
+                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification",
+                                               "settlement_followup") if key in report},
                 **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}

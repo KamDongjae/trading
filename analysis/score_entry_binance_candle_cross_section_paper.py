@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import sqlite3
 from threading import local
+from time import sleep
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,7 @@ HOUR, HOLD, DELAY = pd.Timedelta(hours=1), pd.Timedelta(hours=4), pd.Timedelta(m
 PRICES = [*feed.QUOTES, feed.FLOW_COLUMN]
 THREAD = local()
 MAX_SETTLEMENTS_PER_POLL = 12
+MAX_SETTLEMENT_WAIT = pd.Timedelta(minutes=7)
 FIELDS = ["contract", "ticker", "verdict", "probability", "price_up_probability", "price_down_probability"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cross_section_clock (
@@ -499,8 +501,35 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
     return result
 
 
+def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, wait):
+    issues = {revision: settle(db, revision, observed, quote, payments) for revision in revisions}
+    if wait is None:
+        return observed, issues, None
+    start = (observed - READY_LAG).isoformat()
+    end = (observed + MAX_SETTLEMENT_WAIT - READY_LAG).isoformat()
+    upcoming = [db.execute("SELECT MAX(complete_at) FROM cross_section_clock "
+                           "WHERE revision=? AND complete_at>? AND complete_at<=?", (revision, start, end)).fetchone()[0]
+                for revision in revisions]
+    times = [pd.Timestamp(value) + READY_LAG for value in upcoming if value is not None]
+    if not times:
+        return observed, issues, None
+    ready_at = max(times)
+    delay = (ready_at - now()).total_seconds()
+    if delay > 0.:
+        wait(delay + .25)
+    try:
+        followup = min(now(), clock())
+    except (KeyError, ValueError, RuntimeError, requests.RequestException) as error:
+        return observed, issues, {"status": "clock_unavailable", "ready_at_kst": ready_at.isoformat(), "error": str(error)}
+    if followup < ready_at:
+        return observed, issues, {"status": "awaiting_exchange_maturity", "ready_at_kst": ready_at.isoformat()}
+    for revision in revisions:
+        issues[revision] = settle(db, revision, followup, quote, payments)
+    return followup, issues, {"status": "checked", "ready_at_kst": ready_at.isoformat()}
+
+
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
-            model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN):
+            model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False):
     plan = registration.load(model_path)
     if plan is None:
         return {"status": "not_registered"}
@@ -519,10 +548,15 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
-        issues = settle(db, plan["metadata"]["revision"], observed, quote, payments)
-        parent_book = read_book(db, plan["metadata"]["revision"], observed)
+        revision = plan["metadata"]["revision"]
+        revisions = [revision] if specialist is None else [revision, specialist["metadata"]["revision"]]
+        observed, issues, followup = settle_after_maturity(db, revisions, observed, now, clock, quote, payments,
+                                                           sleep if wait_for_maturing else None)
+        parent_book = read_book(db, revision, observed)
         result = {**audit(db, plan["metadata"], observed, book=parent_book), "observed_at_kst": observed.isoformat(), "scan": scan,
-                  "latest_settlement_errors": issues[:8], "settlement_error_count": len(issues)}
+                  "latest_settlement_errors": issues[revision][:8], "settlement_error_count": len(issues[revision])}
+        if followup is not None:
+            result["settlement_followup"] = followup
         try:
             raw_short = raw_short_paper.audit(plan["metadata"], parent_book, observed, READY_LAG)
             if raw_short is not None:
@@ -531,7 +565,7 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
             result["raw_short_paper"] = {"status": "unavailable", "error": str(error)}
         if specialist is not None:
             meta = specialist["metadata"]
-            trial_issues = settle(db, meta["revision"], observed, quote, payments)
+            trial_issues = issues[meta["revision"]]
             trial_book = read_book(db, meta["revision"], observed)
             paired, adaptive = specialist_comparison(db, meta, parent_book, trial_book, observed)
             result["regime_specialist_paper"] = {**audit(db, meta, observed, report_adaptive=False, book=trial_book), "side": "SHORT",
