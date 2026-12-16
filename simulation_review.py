@@ -649,7 +649,7 @@ def direction_research_evidence(calibrated):
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit"):
+                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -825,7 +825,8 @@ def compact_paper_decision(paper):
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
                                      "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                                      "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit")))
+                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit",
+                                     "minute_label_refit")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -5214,6 +5215,55 @@ def quarterly_refit_snapshot(directory, parent, expanded):
         return {"source": source, "status": "not_available"}
 
 
+def minute_label_refit_snapshot(directory, parent, quarterly):
+    name = "score_entry_binance_candle_minute_label_refit.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        reference = read_json(directory / "score_entry_binance_candle_quarterly_refit.json")
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                 "hold_minutes", "score_floor")
+        plan, evidence = report["plan"], report["evidence"]
+        training = report["training"]
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        original = plan["registered"]
+        fields = ("signal_at", "contract", "timestamp", "complete_at")
+        windows = [{key: row[key] for key in fields} for row in original]
+        operating = evidence["chronological_six_hour_review"]
+        if (quarterly["status"] != "historical_validation" or report["sources"] != reference["sources"]
+                or report["hourly_windows_sha256"] != reference["proxy_windows_sha256"]
+                or any(report[key] != parent[key] for key in terms) or set(training) != set(reference["training"])
+                or digest(plan) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or digest(windows) != report["held_windows_sha256"]
+                or original != reference["plan"]["registered"] or evidence["independent_clocks"] != len(original)
+                or any([{key: row[key] for key in fields} for row in rows] != windows for rows in plan.values())
+                or any(not (row["start_kst"] <= row["latest_label_end_kst"] < cutoff == row["fit_before_kst"])
+                       for cutoff, pair in training.items() for row in (pair["hourly_fit"], pair["minute_fit"]))
+                or any(pair["hourly_fit"]["contract_windows"] != pair["minute_fit"]["contract_windows"] for pair in training.values())
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] for row in operating["actions"])
+                or any(row["latest_prior_settlement_kst"] and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                       for row in operating["transitions"])):
+            return {"source": source, "status": "source_mismatch"}
+        pairs = ("same_original_55_clocks", "equal_count_month_regime_side_at_55")
+        measures = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "fixed_direction_hits", "trial_direction_hits", "passes")
+        results = {scope: {mode: {**{key: result[key] for key in ("directions_and_actual_win_rate", "at_55")},
+                                 **{key: {item: result[key][item] for item in measures} for key in pairs}}
+                           for mode, result in arms.items()}
+                   for scope, arms in evidence["comparisons"].items() if not scope.startswith("calendar/")}
+        transitions = [{**{key: row[key] for key in ("regime", "side", "status", "review_at_kst")},
+                        **{key: row["rule"][key] for key in ("model", "cut")},
+                        "training": row["rule"]["training"]["funded"],
+                        "forward": row["rule"].get("forward", {}).get("funded")}
+                       for row in operating["transitions"] if row["rule"]]
+        return {"source": source, "status": report["status"], "independent_clocks": len(original), "coverage": report["coverage"],
+                "fit_chronology": training, "six_hour_admission": operating["positions"],
+                "six_hour_candidate_transitions": transitions, "results": results}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5326,6 +5376,7 @@ def cross_section_direction_snapshot(root, paper):
         capacity_confirmation = capacity_confirmation_snapshot(directory, report, capacity)
         vintage_contracts = vintage_contract_selection_snapshot(directory, report, capacity_confirmation)
         refitted_pool = refitted_candidate_pool_snapshot(directory, report, vintage_contracts)
+        quarterly = quarterly_refit_snapshot(directory, report, refitted_pool)
         severity = severity_direction_snapshot(root, report, admission)
         break_even = direction_overlay_snapshot(root, report, severity, "funded_break_even_curve")
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
@@ -5386,7 +5437,8 @@ def cross_section_direction_snapshot(root, paper):
                 "vintage_contract_selection": vintage_contracts,
                 "refitted_candidate_pool": refitted_pool,
                 "replacement_loss_risk": replacement_loss_risk_snapshot(directory, report, refitted_pool),
-                "quarterly_refit": quarterly_refit_snapshot(directory, report, refitted_pool),
+                "quarterly_refit": quarterly,
+                "minute_label_refit": minute_label_refit_snapshot(directory, report, quarterly),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
