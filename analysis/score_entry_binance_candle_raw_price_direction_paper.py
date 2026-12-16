@@ -11,6 +11,7 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_forward as storage
+import score_entry_binance_candle_raw_direction_policy as entry_policy
 import score_entry_binance_candle_return_scale_paper as baseline
 import score_entry_binance_candle_universe_calibration_paper as universe
 from score_entry_net_policy_audit import ROOT, STATES, TARGET, kst_now, observed_target
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS paper_raw_price_direction_forecast (
     FOREIGN KEY(joint_revision, signal_at) REFERENCES paper_calibrated_joint_direction(revision, signal_at),
     CHECK(signal_at <= sealed_at AND sealed_at < fill_at)
 );
-"""
+""" + entry_policy.SCHEMA
 
 
 def load(parent, path=PLAN):
@@ -114,12 +115,14 @@ def publish(db, candidate, paired, leaders, now):
     nominated = features.iloc[[index]].assign(
         calibrated_long=raw[f"{role}_leader_long_probability"], calibrated_short=raw[f"{role}_leader_short_probability"])
     forecast = research.forecast(candidate["model"], nominated, METHOD).iloc[0]
+    adaptive_entry = entry_policy.admission(db, meta["revision"], signal, forecast.market_regime, float(forecast.probability))
     sealed = max(now(), pd.Timestamp(fixed["sealed_at"]))
     if not signal <= sealed < fill:
         return {"status": "missed_paper_fill"}
     payload = {"fixed_side": fixed_side.upper(), "fixed_score": float(fixed_score), "verdict": forecast.verdict,
                **{key: float(forecast[key]) for key in ("probability", "price_up_probability", "price_down_probability",
-                                                      "price_flat_probability", "calibrated_long", "calibrated_short")}}
+                                                      "price_flat_probability", "calibrated_long", "calibrated_short")},
+               "adaptive_entry": adaptive_entry}
     db.execute("INSERT OR IGNORE INTO paper_raw_price_direction_forecast VALUES (?,?,?,?,?,?,?,?)",
                (meta["revision"], meta["joint_revision"], signal.isoformat(), fill.isoformat(), sealed.isoformat(),
                 contract, role, json.dumps(payload, allow_nan=False)))
@@ -131,48 +134,6 @@ def publish(db, candidate, paired, leaders, now):
 def quote_ratio(price_only, direction, fee, slip):
     sign = 1. if direction == "long" else -1.
     return (1. + sign * (price_only / 100. + fee)) / (1. - sign * fee) * (1. + sign * slip) / (1. - sign * slip)
-
-
-def matched_trade_outcomes(rows):
-    months = {}
-    for row in rows:
-        months.setdefault(row["signal_at"][:7], []).append(row)
-    arms = {"trial": [], "fixed": []}
-    reserved, by_month, pending = {}, {}, {}
-    for month, group in sorted(months.items()):
-        ranked = {}
-        for arm, score in (("trial", "probability"), ("fixed", "fixed_score")):
-            ranked[arm] = sorted((row for row in group if row[score] >= TARGET),
-                                 key=lambda row: (-row[score], row["signal_at"]))
-        count = min(map(len, ranked.values()))
-        if not count:
-            continue
-        reserved[month] = count
-        selected = {arm: eligible[:count] for arm, eligible in ranked.items()}
-        missing = {row["signal_at"] for arm, eligible in selected.items() for row in eligible if row[f"{arm}_net"] is None}
-        if missing:
-            pending[month] = len(missing)
-            continue
-        for arm, eligible in selected.items():
-            arms[arm].extend((month, row[f"{arm}_net"]) for row in eligible)
-        by_month[month] = count
-
-    def results(omit=None):
-        reports = {}
-        for arm, positions in arms.items():
-            net = pd.Series([value for month, value in positions if month != omit], dtype=float)
-            reports[arm] = {**observed_target(net), "losses": int(net.le(0.).sum())}
-        trial, fixed = reports["trial"], reports["fixed"]
-        return {**reports, "positions_per_arm": trial["n"],
-                "net_delta_pct_points": trial["sum_net_pct"] - fixed["sum_net_pct"] if trial["n"] else None,
-                "losses_avoided": fixed["losses"] - trial["losses"] if trial["n"] else None}
-
-    omissions = {}
-    for month in by_month:
-        result = results(month)
-        omissions[month] = {key: result[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")}
-    return {**results(), "reserved_positions_by_month": reserved, "matched_positions_by_month": by_month,
-            "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
 
 
 def cohort_metrics(rows):
@@ -202,14 +163,17 @@ def cohort_metrics(rows):
                       "funded_at_55": {**observed_target(net), "losses": int(net.le(0.).sum())},
                       "loss_reason_at_55": losses}
     fixed_admitted = [row for row in paid if row["fixed_score"] >= TARGET]
+    adaptive_admitted = [row for row in rows if row.get("adaptive_entry", {}).get("eligible")]
+    adaptive_paid = pd.Series([row["trial_net"] for row in adaptive_admitted if row["trial_net"] is not None], dtype=float)
     return {"verified_clocks": len(paid), "price_verified_clocks": len(priced),
             "direction_changes": sum(row["verdict"] != row["fixed_side"] for row in paid), **shown,
-            "same_count_and_cost_at_55": matched_trade_outcomes(rows),
+            "same_count_and_cost_at_55": entry_policy.matched_trade_outcomes(rows),
+            "adaptive_admissions": {"funded": observed_target(adaptive_paid), "due_without_funding": len(adaptive_admitted) - len(adaptive_paid)},
             "same_fixed_admission_clocks": {arm: observed_target(pd.Series([row[f"{arm}_net"] for row in fixed_admitted], dtype=float))
                                             for arm in ("trial", "fixed")}}
 
 
-def summarize(db, candidate, parent, offers, observed, checked):
+def summarize(db, candidate, parent, offers, observed, checked, *, update_policy=False):
     from score_entry_binance_candle_return_settlement_audit import disjoint_signals
 
     meta = candidate["metadata"]
@@ -262,6 +226,7 @@ def summarize(db, candidate, parent, offers, observed, checked):
                 raise ValueError("A raw price observation needs finite positive boundary prices")
             sign = 0 if abs(ratio - 1.) <= 1.e-12 else (1 if ratio > 1. else -1)
         settled[row["signal_at"]] = {**action, "signal_at": row["signal_at"], "market_regime": current.market_regime,
+                                    "complete_at": pd.Timestamp(row["fill_at"]) + hold,
                                     "price_sign": sign, "trial_net": row[f"{role}_leader_{action['verdict'].lower()}_pct"],
                                     "fixed_net": row[f"{role}_leader_{action['fixed_side'].lower()}_pct"]}
 
@@ -273,16 +238,18 @@ def summarize(db, candidate, parent, offers, observed, checked):
                           "due_without_funding": sum(row["trial_net"] is None for row in selected)}
 
     global_outcomes, coverage = observed_cohort(history)
-    separate = {}
+    separate, regime_outcomes = {}, {}
     for state in STATES:
         candidates = [row for row in history if states[row["signal_at"]] == state]
         state_outcomes, state_coverage = observed_cohort(candidates)
+        regime_outcomes[state] = state_outcomes
         separate[state] = {"published_before_fill": len(candidates), **state_coverage, **cohort_metrics(state_outcomes)}
+    adaptive = {"adaptive_thresholds": entry_policy.review(db, meta["revision"], regime_outcomes, checked)} if update_policy else {}
 
     return {"status": "observing" if history else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_before_fill": len(history),
             **coverage, "sealed_score_direction_alignment": alignment, "overall": cohort_metrics(global_outcomes),
             "by_regime": {state: cohort_metrics([row for row in global_outcomes if row["market_regime"] == state]) for state in STATES},
-            "separate_regime_cohorts": separate,
+            "separate_regime_cohorts": separate, **adaptive,
             "same_count_scope": "Within each month, rank mature reserved scores at or above 55 and use the smaller arm count. Wait for all selected funding receipts before comparing the month. The same-fixed-admission output forces both choices on identical fixed-55 clocks.",
             "separate_cohort_scope": "Each regime reserves non-overlapping four-hour windows. Different regimes can overlap and are not aggregated."}

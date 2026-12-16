@@ -52,15 +52,16 @@ def cost_anchors(rows):
     return rows.assign(**{name: rows[head] for name, head in zip(CAL.HEADS, HEADS, strict=True)})
 
 
-def fit(earlier):
+def fit(earlier, *, methods=METHODS):
     signed = earlier.loc[earlier.price_sign.ne(0.)]
     label = signed.price_sign.gt(0.)
     support = label.value_counts().reindex([False, True], fill_value=0)
     if support.min() < MIN_CALIBRATION:
         raise ValueError("The actual up and down labels each need enough earlier four-hour clocks")
     weights = weighted_windows(signed)
-    price = {method: LogisticRegression(C=.10, max_iter=500).fit(price_features(signed, with_lag), label, sample_weight=weights)
-             for method, with_lag in zip(METHODS, (False, True), strict=True)}
+    price = {method: LogisticRegression(C=.10, max_iter=500).fit(price_features(signed, method == "price_with_lag"),
+                                                               label, sample_weight=weights)
+             for method in methods}
     anchored = cost_anchors(signed)
     # Each branch is trained on the realized price direction, and predicts both funded sides plus neither.
     costs = {sign: CAL.fit_adjustment(anchored.loc[anchored.price_sign.eq(sign)], lag.RETURNS.REGIME_MODE, design_matrix=cost_features)

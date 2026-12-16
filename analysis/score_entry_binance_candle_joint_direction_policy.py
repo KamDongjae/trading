@@ -6,11 +6,10 @@ import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_funded_direction_pair_choice as choice
-from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET
+from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTHS, TARGET
 
 
 AUDIT, STATES = choice.STUDY.AUDIT, choice.SCORE.STATES
-MIN_CONFIRMATION_MONTHS = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_joint_policy_payout (
     revision TEXT NOT NULL,

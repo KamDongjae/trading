@@ -18,6 +18,7 @@ TARGET = .55
 STATES = ("up", "down", "range", "surge", "crash", "unknown")
 CUTS = (.15, .20, .25, .30, .35, .40, .45, .50, .55, .60, .65, .70)
 MIN_CALIBRATION = 12
+MIN_CONFIRMATION_MONTHS = 3
 FEATURES = (
     "long_score", "short_score", "atr_pct", "rsi", "rsi_delta", "bb_percent",
     "vol_z", "oi_change_pct", "funding", "chg_30m_pct", "ls_ratio", "exp4",

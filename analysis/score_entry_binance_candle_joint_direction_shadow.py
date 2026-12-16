@@ -378,7 +378,7 @@ def summarize(db, plan, parent, sides, observed, *, now=kst_now):
         raw_price = {"status": "unavailable", "detail": plan["raw_price_direction_error"]}
     elif plan.get("raw_price_direction") is not None:
         try:
-            raw_price = price_direction_paper.summarize(db, plan["raw_price_direction"], parent, offered, observed, checked)
+            raw_price = price_direction_paper.summarize(db, plan["raw_price_direction"], parent, offered, observed, checked, update_policy=True)
         except (KeyError, TypeError, ValueError, pd.errors.DatabaseError, sqlite3.Error) as error:
             raw_price = {"status": "unavailable", "detail": str(error)}
     trial = {"status": "not_registered"}

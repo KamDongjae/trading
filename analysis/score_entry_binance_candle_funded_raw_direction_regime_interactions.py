@@ -36,13 +36,13 @@ def with_baseline_prior(rows, with_lag):
 DESIGNS = {"regime_interactions": interactions, "regime_interactions_with_baseline_prior": with_baseline_prior}
 
 
-def predict(earlier, offered):
-    pooled, *cost_terms = raw.fit(earlier)
+def predict(earlier, offered, *, designs=DESIGNS):
+    pooled, *cost_terms = raw.fit(earlier, methods=(POOLED,))
     known = earlier.loc[earlier.price_sign.ne(0.)]
     label = known.price_sign.gt(0.)
     weight = weighted_windows(known)
     output = {"fixed": raw.FOUR.top(raw.CAL.actions(offered), ["probability"])}
-    for name, design in ((POOLED, raw.price_features), *DESIGNS.items()):
+    for name, design in ((POOLED, raw.price_features), *designs.items()):
         model = (pooled[POOLED] if name == POOLED else
                  LogisticRegression(C=.10, max_iter=500).fit(design(known, False), label, sample_weight=weight))
         rows = raw.forecast(({POOLED: model}, *cost_terms), offered, POOLED, price_design=design)

@@ -1,0 +1,144 @@
+"""Freeze and confirm paper entry cutoffs for the raw price direction model."""
+
+import json
+
+import pandas as pd
+
+from score_entry_binance_candle_funding_broader_calibration import LOOKBACK
+from score_entry_binance_candle_funding_paper_costs import READY_LAG
+from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTHS, STATES, TARGET, observed_target, score_win_order
+
+
+CUTS = (TARGET, .575, .60)
+REGIMES = tuple(state for state in STATES if state != "unknown")
+REVIEW_HOURS = 6
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_raw_price_direction_policy_review (
+    revision TEXT NOT NULL,
+    block_at TEXT NOT NULL,
+    sealed_at TEXT NOT NULL CHECK(sealed_at >= block_at),
+    rules TEXT NOT NULL,
+    PRIMARY KEY(revision, block_at)
+);
+"""
+
+
+def matched_trade_outcomes(rows, trial_cut=TARGET):
+    months = {}
+    for row in rows:
+        months.setdefault(row["signal_at"][:7], []).append(row)
+    arms = {"trial": [], "fixed": []}
+    reserved, by_month, pending = {}, {}, {}
+    for month, group in sorted(months.items()):
+        ranked = {}
+        for arm, score, floor in (("trial", "probability", trial_cut), ("fixed", "fixed_score", TARGET)):
+            ranked[arm] = sorted((row for row in group if row[score] >= floor),
+                                 key=lambda row: (-row[score], row["signal_at"]))
+        count = min(map(len, ranked.values()))
+        if not count:
+            continue
+        reserved[month] = count
+        selected = {arm: eligible[:count] for arm, eligible in ranked.items()}
+        missing = {row["signal_at"] for arm, eligible in selected.items() for row in eligible if row[f"{arm}_net"] is None}
+        if missing:
+            pending[month] = len(missing)
+            continue
+        for arm, eligible in selected.items():
+            arms[arm].extend((month, row[f"{arm}_net"]) for row in eligible)
+        by_month[month] = count
+
+    def results(omit=None):
+        reports = {}
+        for arm, positions in arms.items():
+            net = pd.Series([value for month, value in positions if month != omit], dtype=float)
+            reports[arm] = {**observed_target(net), "losses": int(net.le(0.).sum())}
+        trial, fixed = reports["trial"], reports["fixed"]
+        return {**reports, "positions_per_arm": trial["n"],
+                "net_delta_pct_points": trial["sum_net_pct"] - fixed["sum_net_pct"] if trial["n"] else None,
+                "losses_avoided": fixed["losses"] - trial["losses"] if trial["n"] else None}
+
+    omissions = {}
+    for month in by_month:
+        result = results(month)
+        omissions[month] = {key: result[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")}
+    return {**results(), "reserved_positions_by_month": reserved, "matched_positions_by_month": by_month,
+            "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
+
+
+def proof(rows, cut):
+    admitted = [row for row in rows if row["probability"] >= cut]
+    verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None]
+    net = pd.Series([row["trial_net"] for row in verified], dtype=float)
+    months = {row["signal_at"][:7] for row in verified}
+    matched = matched_trade_outcomes(rows, cut)
+    enough = (len(admitted) == len(verified) >= MIN_CALIBRATION and len(months) >= MIN_CONFIRMATION_MONTHS
+              and len(matched["matched_positions_by_month"]) >= MIN_CONFIRMATION_MONTHS
+              and matched["positions_per_arm"] >= MIN_CALIBRATION and not matched["missing_matched_funding_clocks_by_month"])
+    paid = observed_target(net)
+    trimmed = observed_target(net.drop(net.idxmax())) if len(net) else paid
+    price_gain = sum(int((row["price_sign"] > 0) == (row["verdict"] == "LONG"))
+                     - int((row["price_sign"] > 0) == (row["fixed_side"] == "LONG"))
+                     for row in verified if row["price_sign"] != 0)
+    realized_scores = pd.DataFrame([row for row in rows if row["trial_net"] is not None],
+                                   columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})
+    ordering = score_win_order(realized_scores, "probability", ("verdict",))
+    passes = (enough and paid["meets_55_and_positive_net_in_this_sample"] and trimmed["meets_55_and_positive_net_in_this_sample"]
+              and price_gain >= 0 and ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.
+              and all(item["net_delta_pct_points"] > 0. and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()))
+    return {"enough_evidence": bool(enough), "admitted_clocks": len(admitted), "verified_clocks": len(verified),
+            "verified_trade_months": len(months), "funded": paid, "funded_without_best_trade": trimmed,
+            "extra_correct_price_directions_on_same_clocks": price_gain, "score_order": ordering,
+            "matched_trade_count_and_cost": matched, "passes": bool(passes)}
+
+
+def next_state(rows, previous, checked):
+    cut = previous.get("cut")
+    if cut is not None and previous["status"] != "confirmation_failed":
+        expected = [row for row in rows if row["signal_at"] > previous["selected_at_kst"]]
+        forward = proof(expected, cut)
+        status = "awaiting_confirmation"
+        if forward["enough_evidence"]:
+            status = "confirmed" if forward["passes"] else "confirmation_failed"
+        return {**previous, "status": status, "forward": forward}
+    recent = [row for row in rows if row["signal_at"] >= (checked - LOOKBACK).isoformat()]
+    training = [(cut, proof(recent, cut)) for cut in CUTS]
+    candidates = [(min(item["net_delta_pct_points"] for item in evidence["matched_trade_count_and_cost"]["omit_each_month"].values()),
+                   evidence["verified_clocks"], -cut, evidence) for cut, evidence in training if evidence["passes"]]
+    if not candidates:
+        return {"status": "awaiting_training", "cut": None,
+                "settled_training_clocks": sum(row["trial_net"] is not None and row["price_sign"] is not None for row in recent)}
+    _, _, negative_cut, evidence = max(candidates, key=lambda candidate: candidate[:3])
+    return {"status": "awaiting_confirmation", "cut": -negative_cut, "selected_at_kst": checked.isoformat(), "training": evidence}
+
+
+def review(db, revision, regimes, checked):
+    block = checked.floor(f"{REVIEW_HOURS}h").isoformat()
+    latest = db.execute("""SELECT block_at,sealed_at,rules FROM paper_raw_price_direction_policy_review
+                           WHERE revision=? AND sealed_at<=? ORDER BY block_at DESC LIMIT 1""",
+                        (revision, checked.isoformat())).fetchone()
+    if latest is None or latest["block_at"] != block:
+        previous = {} if latest is None else json.loads(latest["rules"])
+        rules = {state: next_state([row for row in regimes[state] if pd.Timestamp(row["complete_at"]) + READY_LAG <= checked],
+                                   previous.get(state, {}), checked) for state in REGIMES}
+        with db:
+            db.execute("INSERT OR IGNORE INTO paper_raw_price_direction_policy_review VALUES (?,?,?,?)",
+                       (revision, block, checked.isoformat(), json.dumps(rules, allow_nan=False)))
+        latest = db.execute("SELECT block_at,sealed_at,rules FROM paper_raw_price_direction_policy_review WHERE revision=? AND block_at=?",
+                            (revision, block)).fetchone()
+        if latest["sealed_at"] > checked.isoformat():
+            raise ValueError("A paper rule cannot be read before its review was sealed")
+    return {"status": "reviewed", "cadence_hours": REVIEW_HOURS, "block_kst": latest["block_at"],
+            "sealed_at_kst": latest["sealed_at"], "by_regime": json.loads(latest["rules"])}
+
+
+def admission(db, revision, signal, state, probability):
+    latest = db.execute("""SELECT sealed_at,rules FROM paper_raw_price_direction_policy_review
+                           WHERE revision=? AND sealed_at<? ORDER BY block_at DESC LIMIT 1""",
+                        (revision, signal.isoformat())).fetchone()
+    if latest is None:
+        return {"status": "awaiting_review", "eligible": False}
+    rule = json.loads(latest["rules"]).get(state, {})
+    cut = rule.get("cut")
+    status = rule.get("status", "awaiting_training")
+    return {"status": status, "cut": cut, "review_sealed_at_kst": latest["sealed_at"],
+            "eligible": status == "confirmed" and probability >= cut}

@@ -106,6 +106,7 @@ RETURN_REVIEW_FOCUS = (
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
     "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
+    "새 가격 방향 모델의 장세별 진입 컷은 raw_price_direction_observer.adaptive_thresholds에서 확인하고, 컷을 고른 뒤 발생한 독립 정산으로 판정하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2093,6 +2094,13 @@ def funded_study_snapshot(root, paper, study):
         snapshot = {"source": source, "status": report["status"],
                     "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
                     **{key: report[key] for key in ("policy_admissions_by_calendar",) if key in report}}
+        if study == "raw_direction_admission_attribution":
+            snapshot["admission_replacements_by_calendar"] = {calendar: {
+                state: {"different_side_clocks": sample["different_side_clocks"],
+                        **{group: {"side_disagreements": row["side_disagreements"],
+                                   **{key: row["price_only"]["funded"][key] for key in ("n", "wins", "sum_net_pct")}}
+                           for group, row in sample["admission_overlap_and_replacements"].items()}}
+                for state, sample in states.items()} for calendar, states in report["attribution_by_calendar"].items()}
         if study == "raw_price_direction":
             diagnostics = path.with_stem(path.stem + "_rule_diagnostics")
             try:
@@ -2545,6 +2553,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "raw_price_direction": funded_study_snapshot(root, report, "raw_price_direction"),
                 "capped_price_expectancy": funded_study_snapshot(root, report, "capped_price_expectancy"),
                 "raw_direction_regime_interactions": funded_study_snapshot(root, report, "raw_direction_regime_interactions"),
+                "raw_direction_admission_attribution": funded_study_snapshot(root, report, "raw_direction_admission_attribution"),
                 "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
