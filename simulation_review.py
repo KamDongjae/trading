@@ -645,7 +645,7 @@ def direction_research_evidence(calibrated):
                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
                     "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction", "local_price_paths",
                     "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
-                    "direction_model_weights"):
+                    "direction_model_weights", "peer_tail_direction"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -816,7 +816,7 @@ def compact_paper_decision(paper):
                                      "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
                                      "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction", "local_price_paths",
                                      "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
-                                     "direction_model_weights")))
+                                     "direction_model_weights", "peer_tail_direction")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4460,7 +4460,9 @@ def direction_context_snapshot(directory, parent, study):
                             "regime_breadth_sensitivity": ({"removed_per_subset": 2, "minimum_breadth_contracts": 18, "minimum_breadth_panels": 96},
                                                            "matched_at_55_vs_reported_regime"),
                             "contract_outcome_feedback": ({"lookback_days": 180, "half_window_days": 90, "prior_weight": 24.},
-                                                          "matched_at_55_vs_pooled_calibration")}[study]
+                                                          "matched_at_55_vs_pooled_calibration"),
+                            "peer_tail_direction": ({"lookback_days": 7, "minimum_peers": 18, "tail_multiple": 2.},
+                                                    "matched_at_55_vs_regime_only")}[study]
     try:
         report = read_json(directory / name)
         proof = report["evidence"]
@@ -4501,6 +4503,8 @@ def direction_context_snapshot(directory, parent, study):
         return {"source": source, "status": report["status"], **{key: report[key] for key in expected}, "fit": fits[-1],
                 "coverage": proof["coverage"], "independent": outcomes, "passes_across_2026_calendars": proof["passes_across_2026_calendars"],
                 **({"contract_confirmation": proof["contract_confirmation"]} if study == "contract_outcome_feedback" else {}),
+                **({key: proof[key] for key in ("direction_by_peer_stress", "direction_by_peer_tail_balance")}
+                   if study == "peer_tail_direction" else {}),
                 "registered_direction_veto": {"cuts_frozen_before_2026": veto["cuts_frozen_before_2026"], "independent": veto_outcomes},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
@@ -4596,6 +4600,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_breadth_sensitivity": direction_context_snapshot(directory, report, "regime_breadth_sensitivity"),
                 "contract_outcome_feedback": direction_context_snapshot(directory, report, "contract_outcome_feedback"),
                 "direction_model_weights": direction_model_weights_snapshot(directory, report),
+                "peer_tail_direction": direction_context_snapshot(directory, report, "peer_tail_direction"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
