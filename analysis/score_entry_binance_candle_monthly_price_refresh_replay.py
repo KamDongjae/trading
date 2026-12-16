@@ -55,7 +55,7 @@ def update_archive(earlier_report, holdout):
     return archive, {"prior_2025": len(first), "update_2026": len(eligible), "excluded_overlapping_holdout": len(update) - len(eligible)}, hashes
 
 
-def closed_holdout(identities, original, expanded, baseline, price, *, extra_measurements=None):
+def closed_leader_inputs(identities, original, expanded, baseline, *, extra_measurements=None):
     frozen = leaders.verified_plan(identities, original, identities["sources"])
     use = frozen[[*REF.CLOCK, "contract", "ticker", "cohort"]]
 
@@ -67,7 +67,12 @@ def closed_holdout(identities, original, expanded, baseline, price, *, extra_mea
     if (len(use) != len(features) or features.duplicated(REF.KEYS).any()
             or not pd.MultiIndex.from_frame(use[REF.KEYS]).isin(pd.MultiIndex.from_frame(features[REF.KEYS])).all()):
         raise ValueError("Rebuild exactly the two already sealed leaders without collecting future bars")
-    offered = RAW.lag.nominate(REF.leaders_from_features(features, expanded, baseline)).set_index(REF.KEYS).sort_index()
+    return REF.leaders_from_features(features, expanded, baseline)
+
+
+def closed_holdout(identities, original, expanded, baseline, price, *, extra_measurements=None):
+    leaders = closed_leader_inputs(identities, original, expanded, baseline, extra_measurements=extra_measurements)
+    offered = RAW.lag.nominate(leaders).set_index(REF.KEYS).sort_index()
     existing = original.set_index(REF.KEYS).sort_index()
     anchor = RAW.forecast(price["model"], offered, MODEL)
     components = ["probability", "price_up_probability", "price_down_probability", "price_flat_probability"]

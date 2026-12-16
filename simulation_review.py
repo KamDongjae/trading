@@ -128,6 +128,7 @@ RETURN_REVIEW_FOCUS = (
     "candidate_depth_price_replay에서는 같은 4시간 구간에서 롱·숏별 후보 수를 늘린 효과를 비교하세요. "
     "candidate_menu_by_calendar의 방향별 최고점과 55점 충족 건수는 최종 종목 선택 전의 점수입니다. "
     "long_score_audit은 같은 계약의 롱·숏 정산을 비교하며 55점 미만은 진입 규칙으로 사용하지 않습니다. "
+    "native_direction_replay에서는 롱·숏 원래 후보를 같은 비용과 시각에서 함께 학습한 점수와 따로 학습한 점수로 비교합니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -335,6 +336,45 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
     return answer
 
 
+def direction_research_evidence(calibrated):
+    def paid(row):
+        return {key: row[key] for key in ("n", "wins", "win_pct", "sum_net_pct") if key in row}
+
+    def summarize_native(calendars):
+        summary = {}
+        for cohort, families in calendars.items():
+            models = summary[cohort] = {}
+            for name, method in families.items():
+                sides = {}
+                for side, states in method["by_side"].items():
+                    sides[side] = {}
+                    for state, scores in states.items():
+                        if state in ("all", "up", "down", "range"):
+                            row = scores["0.550"]
+                            sides[side][state] = {**paid(row["funded"]), "aligned_clocks": row["price_aligned_clocks"],
+                                                  "highest_aligned_score": row["highest_aligned_score"]}
+                models[name] = {"overall": paid(method["one_trade_per_clock"]["all"]["funded"]), "by_side_at_55": sides}
+        return summary
+
+    result = {}
+    depth = calibrated.get("candidate_depth_price_replay", {})
+    if depth.get("status") == "settled":
+        separate = "outside_price_model_tests"
+        rows = depth["by_calendar"].get(separate, {}).get("all", {})
+        menu = depth.get("candidate_menu_by_calendar", {}).get(separate, {}).get("all", {}).get("8", {}).get("LONG", {})
+        reviewed = depth.get("long_score_audit", {}).get("by_calendar", {}).get(separate, {}).get("all", {})
+        result["candidate_depth"] = {"source": depth["source"],
+            "portfolio_by_depth": {key: paid(entry["vs_registered"]["funded"]) for key, entry in rows.items()},
+            "long_menu_score_at_depth_eight": menu,
+            "long_floor_audit": {floor: paid(reviewed[floor]["long_funded"]) for floor in ("0.00", "0.50", "0.55") if floor in reviewed}}
+    native = calibrated.get("native_direction_replay", {})
+    if native.get("status") == "settled":
+        result["native_direction"] = {"source": native["source"], "historical": summarize_native(native["historical"]),
+                                      "independent": summarize_native(native["by_calendar"]),
+                                      "actual_earlier_price_profiles": native.get("actual_price_profiles", {}).get("earlier_fit", {})}
+    return result
+
+
 def review_result_evidence(result):
     """Keep the decision inputs and link to the full accumulated paper studies."""
     paper = result.get("binance_funded_four_hour_paper")
@@ -383,6 +423,7 @@ def review_result_evidence(result):
             },
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
+        "direction_research_evidence": direction_research_evidence(calibrated),
         "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "policy_admissions_by_calendar",
                                                                "contract_shortlist", "raw_4h_loss_breakdown", "prior_gate_diagnostics")
                                   if key in record}
@@ -2217,6 +2258,35 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
         return {"source": source, "status": "not_available"}
 
 
+def native_direction_replay_snapshot(root, paper):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_native_direction_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        parents = {"reference_quotes_sha256": "score_entry_binance_candle_raw_direction_independent_calendar.json",
+                   "frozen_leaders_sha256": "score_entry_binance_candle_two_leader_replay.json",
+                   "raw_price_report_sha256": "score_entry_binance_candle_funded_raw_price_direction.json"}
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in parents.items())
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        groups = report.get("by_calendar", {})
+        matched = {cohort: {side: {state: {key: row["matched_trade_count_and_cost"][key] for key in
+                                           ("positions_per_arm", "net_delta_pct_points", "losses_avoided", "omit_each_month")}
+                                    for state, row in states.items()} for side, states in sides.items()}
+                   for cohort, sides in report.get("same_count_comparisons", {}).items()}
+        return {"source": source, "status": report["status"], "fit_by_side": report["fit_by_side"],
+                "historical": report["historical"], "by_calendar": groups, "same_count_comparisons": matched,
+                **{key: report[key] for key in ("actual_price_profiles",) if key in report},
+                "funding_coverage": {key: report.get("funding_coverage", {}).get(key) for key in
+                                     ("required_contract_clocks", "new_exact", "reused_exact", "missing_exact")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def candidate_depth_price_replay_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_candidate_depth_price_replay.json"
@@ -2781,6 +2851,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "hourly_prior_nomination_calibration": funded_study_snapshot(root, report, "hourly_prior_nomination_calibration"),
                 "two_leader_replay": two_leader_replay_snapshot(root, report),
                 "candidate_depth_price_replay": candidate_depth_price_replay_snapshot(root, report),
+                "native_direction_replay": native_direction_replay_snapshot(root, report),
                 "ex_contract_breadth": funded_study_snapshot(root, report, "ex_contract_breadth"),
                 "ex_contract_breadth_replay": joint_price_and_win_replay_snapshot(root, report, study="ex_contract_breadth"),
                 "monthly_price_refresh_replay": joint_price_and_win_replay_snapshot(root, report, study="monthly_price_refresh"),
