@@ -1619,6 +1619,8 @@ def funded_holdout_inventory_snapshot(root, slot):
         counts = {year: {name: report["by_regime"][name] for name in ("outside_declared_actions", "disjoint")}
                   for year, report in inventory["by_year"].items()}
         return {"source": source, "status": inventory["status"], "observed_at_kst": inventory["observed_at_kst"], "by_year": counts,
+                **{key: inventory["sources"][key] for key in ("sealed_paper_windows", "sealed_cross_section_paper_windows")
+                   if key in inventory["sources"]},
                 "summary_sources_without_action_times": [row["source"] for row in inventory["known_summary_ranges"]
                                                         if row["explicit_action_windows"] == 0]}
     except FileNotFoundError:

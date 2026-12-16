@@ -54,9 +54,15 @@ def occupied(now):
     if database.is_file():
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             paper = db.execute("SELECT DISTINCT fill_at, complete_at FROM calibrated_paper_signal WHERE sealed_at IS NOT NULL").fetchall()
-    logged = pd.DataFrame(paper, columns=WINDOW).apply(pd.to_datetime, format="ISO8601")
+    cross_section_db = RESULTS / "score_entry_binance_candle_cross_section_paper.sqlite"
+    cross_section = []
+    if cross_section_db.is_file():
+        with closing(sqlite3.connect(cross_section_db.as_uri() + "?mode=ro", uri=True)) as db:
+            cross_section = db.execute("SELECT DISTINCT fill_at, complete_at FROM cross_section_clock").fetchall()
+    logged = pd.DataFrame([*paper, *cross_section], columns=WINDOW).apply(pd.to_datetime, format="ISO8601")
     combined = pd.concat([used, additional[WINDOW], declared, logged], ignore_index=True)
-    return PRIOR.EXCLUSION.merge_windows(combined), {**sources, "research_reports": reports, "sealed_paper_windows": len(paper)}, summaries
+    return PRIOR.EXCLUSION.merge_windows(combined), {**sources, "research_reports": reports, "sealed_paper_windows": len(paper),
+                                                    "sealed_cross_section_paper_windows": len(cross_section)}, summaries
 
 
 def summary_ranges(summaries):
