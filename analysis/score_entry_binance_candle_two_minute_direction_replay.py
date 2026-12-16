@@ -198,7 +198,7 @@ def compare(fixed, alternative):
                                                      "trial": loss_attribution(severity.entries(alternative))}}
 
 
-def expanded_transfer(covered):
+def expanded_transfer(covered, *, predictor=forecast, methods=METHODS):
     earlier = covered.loc[covered.signal_at.lt(REF.START)]
     held = covered.loc[covered.signal_at.ge(REF.START)]
     availability = earlier.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
@@ -208,9 +208,9 @@ def expanded_transfer(covered):
         last = availability.loc[known.index].max()
         if not last < lock <= offered.signal_at.min():
             raise ValueError("The added calibration year cannot use later settlements")
-        estimates = forecast(known, offered)
+        estimates = predictor(known, offered)
         baseline = estimates.pop(CONTROL)
-        trial = confirmation_filters(baseline, estimates)[STRENGTH_FILTER]
+        trial = confirmation_filters(baseline, estimates, methods=methods)[STRENGTH_FILTER]
         training.append({"frozen_at_kst": lock.isoformat(), "latest_prior_settlement_kst": last.isoformat(),
                          "fit_contracts": len(known), "test_contracts": len(offered)})
         return baseline, trial
