@@ -584,6 +584,9 @@ def direction_research_evidence(calibrated):
         btc_factor = cross.get("btc_factor", {})
         if btc_factor.get("status") == "historical_validation":
             section["btc_factor"] = btc_factor
+        pair_rank = cross.get("pair_rank", {})
+        if pair_rank.get("status") in {"settled", "incomplete_pricing"}:
+            section["pair_rank"] = pair_rank
         result["cross_section_direction"] = section
     return result
 
@@ -652,6 +655,14 @@ def compact_paper_decision(paper):
 
     result = pick(paper, ("source", "status", "observed_at_kst", "same_review_slot", "full_results_file", "hold_hours", "win_floor",
                           "fee_per_side", "slippage_per_side", "all_official_observations", "cross_section_forward_paper", "independent_holdout_inventory"))
+    historical = paper.get("historical_signed_direction", {})
+    replay_2022 = historical.get("2022", {})
+    bounds = replay_2022.get("funding_mark_bounds", {})
+    if bounds:
+        result["historical_signed_direction"] = {"2022": {**pick(replay_2022, ("source", "status")),
+            "net_at_55": bounds["at_55"], "loss_breakdown_at_55": pick(bounds.get("loss_breakdown_at_55", {}), ("all", "direction_audit_at_55"))}}
+    if direct := historical.get("direct_price_score"):
+        result.setdefault("historical_signed_direction", {})["direct_price_score"] = direct
     model = paper.get("calibrated_liquid_universe", {})
     joint = model.get("joint_direction_shadow", {})
     raw = joint.get("raw_price_direction_observer", {})
@@ -719,6 +730,12 @@ def compact_paper_decision(paper):
     btc_factor = cross.get("btc_factor", {})
     if btc_factor:
         cross_summary["btc_factor"] = btc_factor
+    if pair_rank := cross.get("pair_rank"):
+        cross_summary["pair_rank"] = pick(pair_rank, ("source", "status", "funding_coverage", "reserve_by_calendar")) | {
+            "all_regimes": {cohort: {side: states["all"] for side, states in sides.items()}
+                            for cohort, sides in pair_rank.get("independent", {}).items()},
+            "passed_regimes": {cohort: {side: [state for state, row in states.items() if state != "all" and row["passes"]]
+                                        for side, states in sides.items()} for cohort, sides in pair_rank.get("independent", {}).items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2869,6 +2886,54 @@ def regime_specialist_holdout_snapshot(root, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def pair_rank_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    stem = "score_entry_binance_candle_cross_section"
+    path = directory / f"{stem}_pair_rank.json"
+    source = path.relative_to(root).as_posix()
+    archives = {"cross_section_2025_exact_sha256": f"{stem}_2025_exact.json",
+                "funded_calibration_sha256": f"{stem}_funded_calibration.json", "extreme_2026_sha256": f"{stem}_extreme_2026.json",
+                "nomination_sha256": f"{stem}_regime_nomination.json", "extension_sha256": "score_entry_binance_candle_regime_specialist_holdout.json"}
+    try:
+        report = read_json(path)
+        status = report["status"]
+        if status not in {"settled", "incomplete_pricing"}:
+            return {"source": source, "status": status}
+        registration = read_json(directory / f"{stem}_paper_registration.json")
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest, "parent_revision": registration["revision"],
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        evidence = {"plan": "seal_sha256"}
+        if status == "settled":
+            evidence["independent"] = "independent_sha256"
+        if (report["sources"] != expected or any(report[key] != parent[key] for key in settings)
+                or (status == "settled") != (report["funding_coverage"]["missing_exact"] == 0)
+                or any(sha256(json.dumps(report[key], sort_keys=True, allow_nan=False).encode()).hexdigest() != report[digest]
+                       for key, digest in evidence.items())):
+            return {"source": source, "status": "source_mismatch"}
+        groups = {}
+        for cohort, sides in report.get("independent", {}).items():
+            groups[cohort] = {}
+            for side, states in sides.items():
+                groups[cohort][side] = {}
+                for state, row in states.items():
+                    if state != "all" and not row["offered"]:
+                        continue
+                    matched, clocks = row["same_count_at_55"], row["all_same_clocks"]
+                    groups[cohort][side][state] = {
+                        "offered": row["offered"], "new_nominees": clocks["new_nominees"], "passes": row["passes"],
+                        "all_same_clocks": {"original_direction_hits": clocks["fixed"]["gross_direction_hits"],
+                            "alternative_direction_hits": clocks["trial"]["gross_direction_hits"], "net_delta_pct_points": clocks["net_delta_pct_points"]},
+                        "baseline_at_55": {key: row["baseline_55"][key] for key in ("funded", "direction_hits")},
+                        "alternative_at_55": {key: row["alternative_55"][key] for key in ("funded", "direction_hits")},
+                        "same_count_at_55": {key: matched[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")
+                                             if key in matched}}
+        fields = ("funding_coverage", "training", "reserve_by_calendar")
+        return {"source": source, "status": status, "independent": groups, **{key: report[key] for key in fields}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3110,6 +3175,7 @@ def cross_section_direction_snapshot(root, paper):
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
+                "pair_rank": pair_rank_snapshot(root, report, digest),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
