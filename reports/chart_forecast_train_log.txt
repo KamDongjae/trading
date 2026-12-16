@@ -9,3 +9,5 @@
   급락≥0.52 1,428건, 정밀도 0.603
   P급등 분위수(5/50/95/99%): [0.01  0.066 0.286 0.35 ]  P급락: [0.002 0.032 0.393 0.52 ]
 최종 모델 학습 291,586행
+
+저장: C:\Users\K\Desktop\trading\models\chart_forecast_v2.pkl + C:\Users\K\Desktop\trading\models\chart_forecast_v2_lite.json (학습 291,586행, lite 일치 확인)

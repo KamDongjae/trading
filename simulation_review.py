@@ -3618,7 +3618,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                    if key in proof},
                 **({"additional_2026_holdout": expanded_training_holdout_snapshot(path, report, parent),
                     "score_agreement": expanded_selection_snapshot(path, report, parent, "expanded_score_agreement"),
-                    "analog_net_gate": expanded_selection_snapshot(path, report, parent, "analog_net_gate")}
+                    "analog_net_gate": expanded_selection_snapshot(path, report, parent, "analog_net_gate"),
+                    "relative_positioning": expanded_selection_snapshot(path, report, parent, "relative_positioning")}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3683,12 +3684,18 @@ def expanded_selection_snapshot(training_path, training, parent, study):
 
         def summarize(comparison):
             matched = comparison["outcomes"]["at_55_equal_month_regime_side_count"]
-            return {**{key: comparison[key] for key in ("eligible_directions", "matched_loss_types") if key in comparison},
-                    "equal_counts_at_55": {key: matched["all"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
-                    "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
+            fields = ("fixed", "trial", "net_delta_pct_points", "losses_avoided")
+            summary = {**{key: comparison[key] for key in ("eligible_directions", "matched_loss_types") if key in comparison},
+                       "equal_counts_at_55": {key: matched["all"][key] for key in fields},
+                       "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
+            if recalibrated := comparison.get("vs_price_recalibration"):
+                matched = recalibrated["at_55_equal_month_regime_side_count"]
+                summary["vs_price_recalibration"] = {**{key: matched["all"][key] for key in fields},
+                                                     "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
+            return summary
 
         return {"source": source, "status": report["status"],
-                **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit") if key in proof},
+                **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit", "positioning_coverage", "primary_delay_minutes") if key in proof},
                 "comparisons": {cohort: {name: summarize(row) for name, row in methods.items()}
                                 for cohort, methods in proof["comparisons"].items()},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
