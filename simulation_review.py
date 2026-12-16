@@ -3617,7 +3617,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                                              "original_fit", "expanded_fit", "measured")
                    if key in proof},
                 **({"additional_2026_holdout": expanded_training_holdout_snapshot(path, report, parent),
-                    "score_agreement": expanded_score_agreement_snapshot(path, report, parent)}
+                    "score_agreement": expanded_selection_snapshot(path, report, parent, "expanded_score_agreement"),
+                    "analog_net_gate": expanded_selection_snapshot(path, report, parent, "analog_net_gate")}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3656,8 +3657,8 @@ def expanded_training_holdout_snapshot(training_path, training, parent):
         return {"source": source, "status": "not_available"}
 
 
-def expanded_score_agreement_snapshot(training_path, training, parent):
-    name = "score_entry_binance_candle_expanded_score_agreement_replay.json"
+def expanded_selection_snapshot(training_path, training, parent, study):
+    name = f"score_entry_binance_candle_{study}_replay.json"
     source = f"results/{name}"
     try:
         report = read_json(training_path.with_name(name))
@@ -3673,7 +3674,7 @@ def expanded_score_agreement_snapshot(training_path, training, parent):
                 or proof["latest_prior_settlement_kst"] >= proof["frozen_at_kst"]
                 or proof["frozen_at_kst"] != training["evidence"]["frozen_at_kst"]
                 or any(row["latest_prior_settlement_kst"] >= row["frozen_at_kst"]
-                       for row in [*proof["training"], *proof["parent_chronology"]])
+                       for row in [*proof["training"], *proof.get("parent_chronology", [])])
                 or any(row["latest_prior_settlement_kst"] is not None and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
                        for row in adaptive["transitions"])
                 or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])
@@ -3682,11 +3683,12 @@ def expanded_score_agreement_snapshot(training_path, training, parent):
 
         def summarize(comparison):
             matched = comparison["outcomes"]["at_55_equal_month_regime_side_count"]
-            return {"eligible_directions": comparison["eligible_directions"],
+            return {**{key: comparison[key] for key in ("eligible_directions", "matched_loss_types") if key in comparison},
                     "equal_counts_at_55": {key: matched["all"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
                     "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
 
-        return {"source": source, "status": report["status"], "earlier_paired_forecasts": proof["earlier_paired_forecasts"],
+        return {"source": source, "status": report["status"],
+                **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit") if key in proof},
                 "comparisons": {cohort: {name: summarize(row) for name, row in methods.items()}
                                 for cohort, methods in proof["comparisons"].items()},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
