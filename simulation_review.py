@@ -566,6 +566,9 @@ def direction_research_evidence(calibrated):
                     "switch_count": len(selection["switches"]), "independent_all_regimes": {cohort: {
                         side: nomination_result(states["all"]) for side, states in sides.items()}
                         for cohort, sides in selection["independent_by_cohort"].items()}}
+        holdout = cross.get("regime_specialist_holdout", {})
+        if holdout.get("status") in {"settled", "incomplete_pricing"}:
+            section["regime_specialist_holdout"] = holdout
         result["cross_section_direction"] = section
     return result
 
@@ -683,6 +686,9 @@ def compact_paper_decision(paper):
             "independent": {cohort: {method: {side: {state: row for state, row in states.items()
                 if state == "all" or row["at_55"]["trial_at_55"]["passes"]} for side, states in sides.items()}
                 for method, sides in methods.items()} for cohort, methods in nomination["independent"].items()}}
+    specialist_holdout = cross.get("regime_specialist_holdout", {})
+    if specialist_holdout:
+        cross_summary["regime_specialist_holdout"] = specialist_holdout
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2775,6 +2781,41 @@ def regime_nomination_snapshot(root, parent, parent_digest):
         return {"source": f"results/{stem}_regime_nomination.json", "status": "not_available"}
 
 
+def regime_specialist_holdout_snapshot(root, parent_digest):
+    directory = root / "results"
+    stem = "score_entry_binance_candle_cross_section"
+    path = directory / "score_entry_binance_candle_regime_specialist_holdout.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        replay = read_json(path)
+        plan = replay["plan"]
+        status = replay["status"]
+        if status not in {"settled", "incomplete_pricing"}:
+            return {"source": source, "status": status}
+        sources = replay["sources"]
+        parent = read_json(directory / f"{stem}_paper_registration.json")
+        specialist = read_json(directory / f"{stem}_regime_models_paper_registration.json")
+        archives = {"raw_price_calendar": "score_entry_binance_candle_raw_direction_independent_calendar.json",
+                    "extreme_market_calendar": f"{stem}_extreme_2026.json", "specialist_study": f"{stem}_regime_models.json",
+                    "whole_universe_nomination": f"{stem}_regime_nomination.json", "lower_score_calendar": f"{stem}_lower_score.json"}
+        digests = {name: sha256((directory / filename).read_bytes()).hexdigest() for name, filename in archives.items()}
+        if (sources["history_sha256"] != {**digests, "cross_section_original": parent_digest}
+                or sources["parent_revision"] != parent["revision"] or sources["specialist_revision"] != specialist["revision"]
+                or any(replay[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != replay["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        fields = ("reserved_clocks", "specialist_offered", "specialist_with_funded_score", "specialist_months", "passes",
+                  "pooled_at_55", "specialist_short_at_55", "pooled_same_raw_rank_counts", "specialist_same_counts",
+                  "same_count_unmatched", "net_delta_pct_points", "losses_avoided", "omit_each_month")
+        return {"source": source, "status": status, "scope": replay["scope"], "ranked_contract_windows": replay["ranked_contract_windows"],
+                "paper_checks": replay["paper_checks"], "funding_coverage": replay["funding_coverage"],
+                "strict_clocks": sum(row["cohort"] == "outside_recorded_activity" for row in plan["clocks"]),
+                "by_calendar": {cohort: {state: {key: row[key] for key in fields if key in row} for state, row in regimes.items()
+                    if state == "all" or row["reserved_clocks"]} for cohort, regimes in replay["by_calendar"].items()}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2806,6 +2847,7 @@ def cross_section_direction_snapshot(root, paper):
                 "lower_score": cross_section_scored_snapshot(root, report, digest, "lower_score", "plan",
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
+                "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
