@@ -136,6 +136,14 @@ def cleanup_functions(source):
             and mentions_manual_cleanup(node.name)}
 
 
+def changes_manual_cleanup(before, after, diff):
+    if cleanup_functions(before) != cleanup_functions(after):
+        return True
+    protected = {sign: Counter(line[1:].strip() for line in diff[2:] if line.startswith(sign) and mentions_manual_cleanup(line[1:]))
+                 for sign in ("+", "-")}
+    return protected["+"] != protected["-"]
+
+
 PUBLISH_REF = "refs/heads/main"
 SUMMARY_DIR = "reports/simulation_review"
 SUMMARY_DAYS = 30
@@ -925,8 +933,7 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
             if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
                 raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
             compile(after.lstrip("\ufeff"), target, "exec")
-            if (cleanup_functions(before) != cleanup_functions(after)
-                    or any(mentions_manual_cleanup(line[1:]) for line in diff[2:] if line.startswith(("+", "-")))):
+            if changes_manual_cleanup(before, after, diff):
                 raise ValueError("The candidate changes code reserved for manual position cleanup")
             evidence = {"editor_report": edited, "syntax_compiled": True}
             if target == "loss_cases.py":
