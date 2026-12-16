@@ -411,6 +411,105 @@ AUTO_DIAG_SNAPSHOT_FIELDS = (
 )
 
 
+_AUTO_LOG_FIELDS = ('time', 'exchange', 'ticker', 'side', 'usd', 'leverage', 'mode', 'status', 'message')
+_SHORT_GATE_FIELDS = ('sg_exp4', 'sg_cut', 'sg_p_up', 'sg_p_up_reference_cap', 'sg_reason', 'sg_would_block')
+_AUTO_LOG_EXTRA = _SHORT_GATE_FIELDS + ('lev_requested', 'lev_applied')
+_AUTO_LOG_SG_FIELDS = _AUTO_LOG_FIELDS[:4] + ('status',) + _AUTO_LOG_EXTRA
+_AUTO_LOG_LOCK = threading.Lock()
+
+
+def _short_gate_diag(exchange, side, ind):
+    """모의 바이낸스 숏의 참고 진단. 주문 가능 여부를 결정하지 않는다."""
+    result = dict.fromkeys(_SHORT_GATE_FIELDS, '')
+    try:
+        if exchange != 'binance' or side != 'short':
+            return result
+        result['sg_p_up_reference_cap'] = 0.5
+        for key, field in (('exp4', 'sg_exp4'), ('short_cut_applied', 'sg_cut'), ('p_up', 'sg_p_up')):
+            raw = (ind or {}).get(key)
+            try:
+                value = float(raw)
+            except Exception:
+                continue
+            if isfinite(value):
+                result[field] = value
+        if '' in (result['sg_exp4'], result['sg_cut'], result['sg_p_up']):
+            result['sg_reason'] = 'incomplete'
+            return result
+
+        reasons = []
+        if result['sg_exp4'] >= result['sg_cut']:  # 서버 apply_prob_filter 통과 조건은 e4 < _s_cut
+            reasons.append('exp4_at_or_above_cut')
+        if result['sg_p_up'] > result['sg_p_up_reference_cap']:
+            reasons.append('p_up_above_ref')
+        result['sg_reason'] = '|'.join(reasons) or 'ok'
+        result['sg_would_block'] = int(bool(reasons))
+    except Exception:
+        result['sg_reason'] = 'diag_error'
+    return result
+
+
+def _auto_log_extended(path):
+    """구버전과 공유하는 잠금이 없으므로 기존 로그를 교체하지 않고 헤더만 확인한다."""
+    try:
+        with open(path, 'rb') as source:
+            header = source.readline()
+        if not header:
+            return True
+        columns = next(csv.reader([header.decode('utf-8-sig')]), ())
+        return tuple(columns) == _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA
+    except FileNotFoundError:
+        return True
+    except (UnicodeError, csv.Error):
+        return False
+
+
+def _windows_auto_log_opener(path, flags):
+    # Windows의 일반 'a'는 파일 끝 탐색과 쓰기가 분리된다. 커널이 매번 끝에 쓰도록
+    # FILE_WRITE_DATA 없이 FILE_APPEND_DATA만 요청한다. 구버전 핸들에는 영향을 주지 않는다.
+    import _winapi
+    import msvcrt
+
+    FILE_APPEND_DATA, SHARE_READ_WRITE, OPEN_ALWAYS = 0x0004, 0x0003, 4
+    handle = _winapi.CreateFile(path, FILE_APPEND_DATA, SHARE_READ_WRITE, 0, OPEN_ALWAYS, 0, 0)
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except Exception:
+        _winapi.CloseHandle(handle)
+        raise
+
+
+def _append_auto_log(path, fields, row):
+    opener = _windows_auto_log_opener if os.name == 'nt' else None
+    with open(path, 'a', newline='', encoding='utf-8', opener=opener) as f:
+        writer = csv.writer(f)
+        if f.tell() == 0:
+            if os.name == 'nt':
+                _write_windows_auto_log_header(f, fields)
+            else:
+                writer.writerow(fields)
+        writer.writerow(row)
+
+
+def _write_windows_auto_log_header(f, fields):
+    # 같은 세션에서 새 기록자들이 빈 파일을 동시에 열어도 헤더는 한 번만 쓴다.
+    import _winapi
+
+    mutex = _winapi.CreateMutexW(0, False, r'Local\TradingClientAutoLogHeader')
+    try:
+        result = _winapi.WaitForSingleObject(mutex, 1000)
+        if result not in (_winapi.WAIT_OBJECT_0, _winapi.WAIT_ABANDONED_0):
+            raise TimeoutError("자동진입 기록 헤더 대기 시간 초과")
+        try:
+            if os.fstat(f.fileno()).st_size == 0:
+                csv.writer(f).writerow(fields)
+                f.flush()
+        finally:
+            _winapi.ReleaseMutex(mutex)
+    finally:
+        _winapi.CloseHandle(mutex)
+
+
 def read_market_snapshot(path=None):
     global current_min_score, pp_current_min_score, watch_current_min_score, current_interval, current_regime
     path = path or MARKET_SNAPSHOT
@@ -1722,7 +1821,8 @@ class TradingClient:
             self._send_live_signals('cf', signals, rows_by_t)
             decisions.update((ticker, "실전 예측 주문 검사 중") for ticker, _ in signals)
         if 'mock' in ready and signals:
-            self._submit_auto_signals('binance', signals, rows_by_t, source="예측", decisions=decisions)
+            self._submit_auto_signals('binance', signals, rows_by_t, source="예측", decisions=decisions,
+                                      is_mock=mock)
         elif 'mock' in pending:
             decisions.update((ticker, "모의 계좌 최신 데이터 대기") for ticker, _ in signals)
         return decisions
@@ -3868,9 +3968,11 @@ class TradingClient:
         except Exception as e:
             print(f"자동진입 설정 저장 실패: {e}")
 
-    def _auto_entry_leverage(self):
-        lev = int(self.auto_cfg.get('lev', AUTO_ENTRY_LEVERAGE))
-        return min(lev, AUTO_ENTRY_LEV_MAX) if AUTO_ENTRY_LEV_MAX else lev
+    def _auto_entry_leverage(self, *, with_requested=False):
+        requested = self.auto_cfg.get('lev', AUTO_ENTRY_LEVERAGE)
+        lev = int(requested)
+        applied = min(lev, AUTO_ENTRY_LEV_MAX) if AUTO_ENTRY_LEV_MAX else lev
+        return (requested, applied) if with_requested else applied
 
     def _auto_entry_amount(self, cash, equity, n_open, lev, *, short=False, strong=False):
         cfg = self.auto_cfg
@@ -4236,7 +4338,7 @@ class TradingClient:
         if live_ready:
             self._send_live_signals('score', new_signals, rows_by_t)
         if enabled:
-            self._submit_auto_signals(ex, new_signals, rows_by_t, source="일반")
+            self._submit_auto_signals(ex, new_signals, rows_by_t, source="일반", is_mock=enabled)
 
     def _auto_signal_block(self, t, ptype, rows_by_t, lev, skip_bear_long, ex):
         """모의·실전 공용 진입 필터. 막히면 사유, 통과면 None."""
@@ -4264,9 +4366,21 @@ class TradingClient:
             return "하락장 롱 제외"
         return None
 
-    def _submit_auto_signals(self, ex, new_signals, rows_by_t, *, source, decisions=None):
+    def _submit_auto_signals(self, ex, new_signals, rows_by_t, *, source, decisions=None, is_mock=False):
         def log(ticker, side, status, message, *args):
-            self._auto_log(ex, ticker, side, status, message, *args)
+            diag = {}
+            try:
+                if ex == 'binance' and side == 'short' and is_mock:
+                    ind = rows_by_t.get(ticker, {})
+                    if '_auto_diag' in ind:
+                        # 원본 값 사용: 변환 실패 시 화면 표시용 기본값 0으로 진단하지 않는다.
+                        ind = dict(zip(AUTO_DIAG_SNAPSHOT_FIELDS, ind['_auto_diag']))
+                    diag = _short_gate_diag(ex, side, ind)
+                    if status == 'submitted' and len(args) >= 2:
+                        diag.update(lev_requested=lev_requested, lev_applied=args[1])
+            except Exception:
+                diag = {'sg_reason': 'diag_error'}
+            self._auto_log(ex, ticker, side, status, message, *args, diag=diag)
             if decisions is not None:
                 decisions[ticker] = "주문 요청됨" if status == "submitted" else message
 
@@ -4275,7 +4389,8 @@ class TradingClient:
                 decisions.update((ticker, "포지션 초기화 대기") for ticker, _ in new_signals)
             return
         c = self.auto_cfg
-        usd, lev = float(c.get('usd', AUTO_ENTRY_USD)), self._auto_entry_leverage()
+        usd = float(c.get('usd', AUTO_ENTRY_USD))
+        lev_requested, lev = self._auto_entry_leverage(with_requested=True)
         action = 'open_force' if c.get('force') else 'open'
 
         held = {p['ticker']: p.get('position_type', '') for p in (self._account[2] if self._account else [])}
@@ -4635,16 +4750,31 @@ class TradingClient:
         except Exception as e:
             print(f"자동진입 진단 기록 실패: {e}")
 
-    def _auto_log(self, ex, t, ptype, status, msg, usd=0, lev=0, action=''):
+    def _auto_log(self, ex, t, ptype, status, msg, usd=0, lev=0, action='', *, diag=None):
         try:
-            new = not os.path.exists(AUTO_ENTRY_LOG)
-            with open(AUTO_ENTRY_LOG, 'a', newline='', encoding='utf-8') as f:
-                w = csv.writer(f)
-                if new:
-                    w.writerow(['time', 'exchange', 'ticker', 'side', 'usd', 'leverage', 'mode', 'status', 'message'])
-                mode = {'open_force': '잔고무시', 'open': '잔고내', 'close': '자동정리'}.get(action, '')
-                w.writerow([time.strftime('%Y-%m-%d %H:%M:%S'), ex, t, ptype, usd or '', lev or '',
-                            mode, status, msg])
+            path = os.fspath(AUTO_ENTRY_LOG)
+            mode = {'open_force': '잔고무시', 'open': '잔고내', 'close': '자동정리'}.get(action, '')
+            row = (time.strftime('%Y-%m-%d %H:%M:%S'), ex, t, ptype, usd or '', lev or '', mode, status, msg)
+            locked = extended = False
+            try:
+                try:
+                    locked = _AUTO_LOG_LOCK.acquire(timeout=1)
+                    extended = locked and _auto_log_extended(path)
+                except Exception as e:
+                    print(f"자동진입 기록 9열로 유지: {e}")
+                extra = tuple((diag or {}).get(field, '') for field in _AUTO_LOG_EXTRA)
+                if extended:
+                    _append_auto_log(path, _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA, row + extra)
+                else:
+                    _append_auto_log(path, _AUTO_LOG_FIELDS, row)
+                    sidecar = os.path.splitext(path)[0] + '.sg.csv'
+                    try:
+                        _append_auto_log(sidecar, _AUTO_LOG_SG_FIELDS, row[:4] + (status,) + extra)
+                    except Exception as e:
+                        print(f"자동진입 진단 별도 기록 실패: {e}")
+            finally:
+                if locked:
+                    _AUTO_LOG_LOCK.release()
         except Exception as e:
             print(f"자동진입 기록 실패: {e}")
 
