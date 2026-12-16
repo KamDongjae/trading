@@ -643,7 +643,7 @@ def direction_research_evidence(calibrated):
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                    "direction_confidence"):
+                    "direction_confidence", "pair_score_history"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -812,7 +812,7 @@ def compact_paper_decision(paper):
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                                      "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                                     "direction_confidence")))
+                                     "direction_confidence", "pair_score_history")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3270,6 +3270,49 @@ def same_side_win_uplift_snapshot(root, parent, ranking):
         return {"source": source, "status": "not_available"}
 
 
+def pair_score_history_snapshot(root, parent, ranking):
+    path = root / "results" / "score_entry_binance_candle_pair_score_history.json"
+    source = path.relative_to(root).as_posix()
+    if ranking.get("status") != "settled":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        raw = (root / ranking["source"]).read_bytes()
+        original = json.loads(raw)
+        report = read_json(path)
+        proof = report["evidence"]
+        adaptive = proof["adaptive_six_hours"]
+        confirmation = proof["extra_clock_confirmation"]
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation" or report["lag_hours"] != [1, 4]
+                or report["sources"] != {**original["sources"], "pair_rank_sha256": sha256(raw).hexdigest()}
+                or any(report[key] != parent[key] for key in settings)
+                or confirmation["unchanged_cut"] != parent["score_floor"]
+                or confirmation["source_sha256"] != sha256((path.parent / "score_entry_binance_candle_admission_walk.json").read_bytes()).hexdigest()
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(fold["last_receipt_kst"] >= fold["fit_before_kst"] for fold in proof["training"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
+                or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
+                       for action in adaptive["actions"])):
+            return {"source": source, "status": "source_mismatch"}
+        matched = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "direction_hits", "passes")
+        anchors = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "swaps", "fixed_price_hits", "trial_price_hits", "passes")
+        held = {key: {method: {**{field: row[field] for field in ("available_slots", "different_contracts", "at_55")},
+                               **{scheme: {field: row[scheme][field] for field in anchors}
+                                  for scheme in ("fixed_raw_entry_clocks", "all_raw_clocks")},
+                               "same_count_at_55": {field: row["same_count_at_55"][field] for field in matched}}
+                      for method, row in methods.items()} for key, methods in proof["held_out"].items()}
+        return {"source": source, "status": report["status"], "lag_hours": report["lag_hours"], "coverage": proof["coverage"],
+                "training": proof["training"][-1], "held_out": held,
+                "extra_clock_confirmation": {"focus_context": confirmation["focus_context"], "calendar_counts": confirmation["calendar_counts"],
+                    "outcomes": {key: {**{field: row[field] for field in ("available_slots", "raw_at_55", "at_55", "price_hits_at_55")},
+                                     "same_count_at_55": {field: row["same_count_at_55"][field] for field in matched if field != "direction_hits"}}
+                                 for key, row in confirmation["outcomes"].items()}},
+                "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
+                                       "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def nominee_direction_snapshot(root, parent, ranking, study="nominee_direction"):
     path = root / "results" / f"score_entry_binance_candle_{study}_replay.json"
     source = path.relative_to(root).as_posix()
@@ -4367,6 +4410,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "pair_rank": rank, "same_side_win_uplift": same_side_win_uplift_snapshot(root, report, rank),
+                "pair_score_history": pair_score_history_snapshot(root, report, rank),
                 "nominee_direction": nominee_direction_snapshot(root, report, rank),
                 "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension,
                 "admission_walk": admission, "severity_direction": severity,
