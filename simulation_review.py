@@ -4073,6 +4073,52 @@ def btc_factor_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
+def post_funding_cost_clearance_snapshot(directory, parent):
+    name = "score_entry_binance_candle_post_funding_cost_clearance.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        initial = report["initial_plan"]
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        refs = {"original_events_sha256": "score_entry_binance_candle_post_funding_event.json",
+                "post_funding_confirmation_sha256": "score_entry_binance_candle_post_funding_confirmation.json"}
+        if (any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in refs.items())
+                or any(report[key] != parent[key] for key in fields)
+                or sha256(json.dumps(initial, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["initial_seal_sha256"]
+                or any(row["complete_at"] >= initial["frozen_at_kst"] for row in initial["development"])):
+            return {"source": source, "status": "source_mismatch"}
+        summary = {"source": source, "status": report["status"], "development_clocks": len(initial["development"]),
+                   "reserved_clocks": len(initial["test_baseline"])}
+        if report["status"] != "historical_validation":
+            return summary
+        proof, seal = report["evidence"], report["test_plan"]
+        adaptive = proof["adaptive_six_hours"]
+        if (report["development_coverage"]["missing_exact"] or report["funding_coverage"]["missing_exact"]
+                or report["development_coverage"]["required_contract_clocks"] != summary["development_clocks"]
+                or report["funding_coverage"]["required_contract_clocks"] != summary["reserved_clocks"]
+                or sha256(json.dumps(seal, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["test_seal_sha256"]
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or len(seal) != summary["reserved_clocks"]
+                or any(any(row[key] != earlier[key] for key in ("signal_at", "contract", "verdict", "signed_strength", "prefill_price_up", "prefill_price_down"))
+                       or (row["most_recent_rate_kst"] is not None and row["most_recent_rate_kst"] >= row["signal_at"])
+                       for row, earlier in zip(seal, initial["test_baseline"], strict=True))
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] or row["verdict"] != row["fixed_side"]
+                       for row in adaptive["actions"]) or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
+            return {"source": source, "status": "source_mismatch"}
+        matches = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
+        comparisons = {cohort: {method: {"baseline_brier": result["baseline_brier"], "trial_brier": result["trial_brier"],
+                       "at_cut": {cut: {"fixed": row["fixed"]["funded"], "trial": row["trial"]["funded"],
+                                        "trial_without_best_trade": row["trial"]["without_best_trade"]["funded"],
+                                        "equal_count": {key: row["equal_count"][key] for key in matches}}
+                                  for cut, row in result["at_cut"].items()}} for method, result in tested.items()}
+                       for cohort, tested in proof["independent"].items()}
+        return {**summary, "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
+                "opportunity_clocks": adaptive["opportunity_clocks"],
+                "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def post_funding_event_snapshot(directory, parent, *, confirmation=False):
     original = directory / "score_entry_binance_candle_post_funding_event.json"
     path = original.with_stem("score_entry_binance_candle_post_funding_confirmation") if confirmation else original
@@ -4136,6 +4182,7 @@ def post_funding_event_snapshot(directory, parent, *, confirmation=False):
                                                  for name, result in arms["matched"].items()}} for cut, arms in tested["at_cut"].items()}}
                            for cohort, tested in proof["independent"].items()}
             summary["confirmation"] = post_funding_event_snapshot(directory, parent, confirmation=True)
+            summary["cost_clearance"] = post_funding_cost_clearance_snapshot(directory, parent)
         return {**summary, "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
                 "opportunity_clocks": adaptive["opportunity_clocks"],
                 "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
