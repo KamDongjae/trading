@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -107,12 +108,32 @@ RETURN_REVIEW_FOCUS = (
 )
 
 
+MANUAL_CLEANUP_MARKERS = ("hold_cap", "close_tracked", "_auto_close_check", "_auto_close_wait", "_auto_hold_for",
+                          "_auto_pos_matches", "auto_entry_hold_h", "auto_entry_binance_long_hold_h",
+                          "보유시간상한", "포지션매칭", "자동정리")
+MANUAL_CLEANUP_EXCLUSIONS = ("건드리지않습니다", "수정하지않습니다", "변경하지않습니다", "수정대상에서제외합니다", "변경대상에서제외합니다")
+
+
+def mentions_manual_cleanup(text):
+    normalized = "".join(str(text).casefold().split())
+    return any(marker in normalized for marker in MANUAL_CLEANUP_MARKERS)
+
+
 def is_manual_cleanup_plan(plan):
-    normalized = "".join(str(plan).casefold().split())
-    return any(marker in normalized for marker in (
-        "hold_cap", "close_tracked", "_auto_close_check", "_auto_pos_matches",
-        "12시간", "보유시간상한", "포지션매칭", "자동정리",
-    ))
+    for sentence in re.split(r"(?<=[.!?])\s+|[\r\n]+", str(plan)):
+        normalized = "".join(sentence.split()).rstrip(".!?")
+        if not mentions_manual_cleanup(sentence):
+            continue
+        exclusion = next((suffix for suffix in MANUAL_CLEANUP_EXCLUSIONS if normalized.endswith(suffix)), None)
+        if exclusion is None or re.search(r"(?:변경|수정|적용|편집|활성화|복구)(?:하고|하며|하되|합니다|하세요|한다)", normalized.removesuffix(exclusion)):
+            return True
+    return False
+
+
+def cleanup_functions(source):
+    tree = ast.parse(source.lstrip("\ufeff"))
+    return {node.name: ast.dump(node) for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and mentions_manual_cleanup(node.name)}
 
 
 PUBLISH_REF = "refs/heads/main"
@@ -886,14 +907,14 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
         for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
             if feedback is None:
                 edited = ask(editor_name, note + "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule + evidence_instruction,
-                    {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT},
+                    {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT, "manual_cleanup_edits": "excluded"},
                     report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             else:
                 edited = ask(editor_name, note + f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
                     "(이미 직전 수정이 들어 있음)을 그 fix대로 고쳐 거부 사유를 모두 해소하세요. 합의안의 목적은 유지하세요. "
                     + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
-                     "review_reason": feedback["reason"], "review_fix": feedback["fix"]},
+                     "review_reason": feedback["reason"], "review_fix": feedback["fix"], "manual_cleanup_edits": "excluded"},
                     report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             if candidate.is_symlink() or set(work.iterdir()) != {candidate}:
                 raise ValueError(f"{editor} changed an unexpected file")
@@ -904,6 +925,9 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
             if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
                 raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
             compile(after.lstrip("\ufeff"), target, "exec")
+            if (cleanup_functions(before) != cleanup_functions(after)
+                    or any(mentions_manual_cleanup(line[1:]) for line in diff[2:] if line.startswith(("+", "-")))):
+                raise ValueError("The candidate changes code reserved for manual position cleanup")
             evidence = {"editor_report": edited, "syntax_compiled": True}
             if target == "loss_cases.py":
                 evidence["loss_report_context"] = loss_cases_review_context(root, run_id, after.lstrip("\ufeff"))
@@ -911,8 +935,8 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                           "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
                           "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요. "
                           "[2026-12-08 사용자 결정] 여기서 '실제 거래'는 live_trader*.py·binance_executor.py의 실제 돈 주문만 뜻합니다. "
-                          "trading_client.py의 모의 자동진입(모의 계좌 진입·정리, send_command('close_tracked') 등 서버 모의 명령)은 "
-                          "실거래가 아니므로 그 자체로는 거부 사유가 아닙니다. 모의 동작의 정확성·회귀 위험은 그대로 검토하세요. "
+                          "trading_client.py의 모의 자동진입 동작과 회귀 위험은 별도로 검토하세요. "
+                          "사용자가 직접 관리하는 자동 정리·보유시간·포지션 매칭 코드의 변경은 거부하세요. "
                           + ISOLATED_IMPORT_GUIDANCE +
                           "editor_report는 작성자가 제출한 증거입니다. 저장된 변경 전 집계와 실행 검증 결과를 구분하세요. "
                           "REJECT일 때는 이유만 쓰지 말고, fix에 거부 사유마다 그 문제를 해결하는 구체적 대안을 "
@@ -1259,24 +1283,45 @@ def review(root, result, strategy_path, pending_path):
     # → 게시 직전 로컬·원격 원본 재확인 → git 푸시 → 그 뒤에 운영 파일 교체 (apply_code_change)
     target = final["code_target"].strip()
     if target != "없음" and final["code_change"].strip() != "없음":
-        outcome = {"run_id": run_id, "file": target, "plan": final["code_change"]}
-        try:
-            outcome.update(status="pushed", **apply_code_change(
-                root, run_id, target, final["code_change"],
-                editor_name=author if solo else CODE_EDITOR, reviewer_name=author if solo else CODE_REVIEWER))
-        except Exception as error:
-            outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
-            if isinstance(error, CodeReviewRejected):
-                outcome["review_feedback"] = error.feedback
-            print(f"Code change not applied: {outcome['error']}", file=sys.stderr, flush=True)
-        else:
-            print(f"Code change published: {target} {outcome.get('commit')}", flush=True)
-        if solo:
-            outcome["review_mode"] = status["mode"]
-            outcome["independent_cross_review"] = False
-            print(f"Code change review: {NO_CROSS_REVIEW}", flush=True)
-        write_json(discussion / "code_change.json", outcome)
-        archive_discussion(discussion, "code_change", outcome)
+        record_code_change(root, run_id, target, final["code_change"], author if solo else CODE_EDITOR, author if solo else CODE_REVIEWER)
+
+
+def record_code_change(root, run_id, target, plan, editor, reviewer, *, previous_rejection=None):
+    discussion = root / "discussion"
+    outcome = {"run_id": run_id, "file": target, "plan": plan}
+    if previous_rejection is not None:
+        outcome["previous_rejection"] = previous_rejection
+    try:
+        outcome.update(status="pushed", **apply_code_change(root, run_id, target, plan, editor_name=editor, reviewer_name=reviewer))
+    except Exception as error:
+        outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
+        if isinstance(error, CodeReviewRejected):
+            outcome["review_feedback"] = error.feedback
+        print(f"Code change not applied: {outcome['error']}", file=sys.stderr, flush=True)
+    else:
+        print(f"Code change published: {target} {outcome.get('commit')}", flush=True)
+    if editor == reviewer:
+        outcome["review_mode"] = f"solo:{editor}"
+        outcome["independent_cross_review"] = False
+        print(f"Code change review: {NO_CROSS_REVIEW}", flush=True)
+    write_json(discussion / "code_change.json", outcome)
+    archive_discussion(discussion, "code_change", outcome)
+    return outcome
+
+
+def retry_scope_rejection(root, run_id):
+    slot = datetime.fromisoformat(run_id).astimezone(KST)
+    discussion, prefix = root / "discussion", f"{slot:%Y-%m-%dT%H%M}"
+    original, critique, final, rejected = (read_json(discussion / "archive" / f"{prefix}-{stage}.json") for stage in
+                                           ("claude_to_gpt", "gpt_to_claude", "claude_final", "code_change"))
+    reason = "ValueError: Position cleanup is handled manually"
+    if (any(item["run_id"] != run_id for item in (original, critique, final, rejected))
+            or original["author"] != "Claude" or critique["author"] != "GPT" or critique["independent_cross_review"] is not True
+            or rejected["status"] != "rejected" or rejected["error"] != reason or rejected["file"] != final["code_target"].strip()
+            or rejected["plan"] != final["code_change"] or is_manual_cleanup_plan(rejected["plan"])
+            or read_json(root / STRATEGY_FILE).get("source_run") != run_id):
+        raise ValueError("Only the current independently agreed plan rejected by the former scope check can be retried")
+    return record_code_change(root, run_id, rejected["file"], rejected["plan"], CODE_EDITOR, CODE_REVIEWER, previous_rejection=reason)
 
 
 def funded_holdout_inventory_snapshot(root, slot):
@@ -3462,7 +3507,9 @@ def main():
     import msvcrt
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--simulate-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--simulate-only", action="store_true")
+    mode.add_argument("--retry-scope-rejection", metavar="RUN_ID", help="Retry an independently agreed patch rejected by the previous scope check")
     args = parser.parse_args()
     results = ROOT / "results"
     results.mkdir(exist_ok=True)
@@ -3474,7 +3521,10 @@ def main():
             return
         now = datetime.now(KST)
         try:
-            run(ROOT, now, args.simulate_only)
+            if args.retry_scope_rejection:
+                retry_scope_rejection(ROOT, args.retry_scope_rejection)
+            else:
+                run(ROOT, now, args.simulate_only)
         finally:
             try:
                 export_summary(ROOT, now)
