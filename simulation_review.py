@@ -3619,7 +3619,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                 **({"additional_2026_holdout": expanded_training_holdout_snapshot(path, report, parent),
                     "score_agreement": expanded_selection_snapshot(path, report, parent, "expanded_score_agreement"),
                     "analog_net_gate": expanded_selection_snapshot(path, report, parent, "analog_net_gate"),
-                    "relative_positioning": expanded_selection_snapshot(path, report, parent, "relative_positioning")}
+                    "relative_positioning": expanded_selection_snapshot(path, report, parent, "relative_positioning"),
+                    "funded_outcome_offsets": expanded_selection_snapshot(path, report, parent, "funded_outcome_offsets")}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3666,6 +3667,9 @@ def expanded_selection_snapshot(training_path, training, parent, study):
         extra = training_path.with_name("score_entry_binance_candle_expanded_training_holdout.json")
         expected = {**training["sources"], "expanded_training_sha256": sha256(training_path.read_bytes()).hexdigest(),
                     "additional_holdout_sha256": sha256(extra.read_bytes()).hexdigest()}
+        if study == "funded_outcome_offsets":
+            confirmation = training_path.with_name("score_entry_binance_candle_range_positioning_confirmation.json")
+            expected["range_positioning_confirmation_sha256"] = sha256(confirmation.read_bytes()).hexdigest()
         proof = report["evidence"]
         fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         adaptive = proof["adaptive_six_hours"]
@@ -3694,9 +3698,18 @@ def expanded_selection_snapshot(training_path, training, parent, study):
                                                      "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
             return summary
 
+        lowered = proof.get("lower_score_cuts")
+        lower_summary = {}
+        if lowered:
+            lower_summary = {"earlier_candidates": lowered["eligible_from_earlier"],
+                             "held": {calendar: {method: {cut: {"funded_at_cut": cells["all"]["funded_at_cut"],
+                                                                "passed_contexts": [key for key, row in cells.items() if row["passes"]]}
+                                                         for cut, cells in cuts.items()} for method, cuts in models.items()}
+                                      for calendar, models in lowered["held"].items()}}
         return {"source": source, "status": report["status"],
                 **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit", "positioning_coverage", "primary_delay_minutes",
-                                             "pending_confirmations") if key in proof},
+                                             "pending_confirmations", "joint_brier", "joint_training_label_counts") if key in proof},
+                **({"lower_score_cuts": lower_summary} if lowered else {}),
                 **({"range_short_confirmation": range_positioning_confirmation_snapshot(training_path, report)}
                    if study == "relative_positioning" else {}),
                 "comparisons": {cohort: {name: summarize(row) for name, row in methods.items()}

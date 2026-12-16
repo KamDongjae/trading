@@ -107,14 +107,14 @@ def directions(rows):
             "sum_net_pct": float(rows.net_pct.sum())}
 
 
-def entries(rows):
-    return (rows.loc[rows.probability.ge(TARGET)]
+def entries(rows, cut=TARGET):
+    return (rows.loc[rows.probability.ge(cut)]
             .sort_values(["probability", "signal_at", "contract"], ascending=[False, True, True])
             .drop_duplicates("signal_at"))
 
 
-def matched_entries(fixed, trial, *, strata):
-    initial, revised = entries(fixed), entries(trial)
+def matched_entries(fixed, trial, *, strata, fixed_cut=TARGET, trial_cut=TARGET):
+    initial, revised = entries(fixed, fixed_cut), entries(trial, trial_cut)
     quota = pd.concat([initial.groupby(strata).size(), revised.groupby(strata).size()], axis=1).fillna(0).min(axis=1)
     def trim(rows):
         group = rows.groupby(strata, sort=False)
