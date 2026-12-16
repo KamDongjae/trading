@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, colorchooser, filedialog
 import os
 import csv
+import sys
 from datetime import datetime, timedelta, timezone
 import json
 import tempfile
@@ -78,6 +79,7 @@ RESULTS_FILE = os.path.join(SCRIPT_DIR, "server_results.csv")
 HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")  # 서버가 실제로 쓰는 파일명과 일치시킴(기존엔 이름이 달라서 청산기록이 항상 비어 보였음)
 AUTO_ENTRY_FILE = os.path.join(SCRIPT_DIR, "auto_entry.json")  # [2026-11-21 추가] 자동진입 체크박스 상태(기기별)
 AUTO_ENTRY_LOG = os.path.join(SCRIPT_DIR, "auto_entry_log.csv")  # 자동진입 기록
+AUTO_BT_GATE_LOG = 'auto_entry_bt_gate.csv'
 AUTO_ENTRY_USD = 30         # 자동진입 증거금($) 기본값 — 설정 창에서 바꿀 수 있음  [2026-11-22 수동] 200→30 (1년 백테스트 3배·48h·$30 추천값)
 AUTO_ENTRY_LEVERAGE = 3     # 자동진입 레버리지 기본값  [2026-11-22 수동] 10→3  [2026-12-05 사용자 요청] 3→5
 AUTO_ENTRY_LEVERAGE = 3     # [2026-12-07 사용자 요청] 5→3 (손실 토론: 5배 환산 시 숏 21% -30%↓·보유 중 52% -30% 도달, 롱 일괄 강제청산). 되돌리기: 5 + AUTO_ENTRY_LEV_MAX=0 또는 backups\20261207\trading_client.py
@@ -416,6 +418,97 @@ _SHORT_GATE_FIELDS = ('sg_exp4', 'sg_cut', 'sg_p_up', 'sg_p_up_reference_cap', '
 _AUTO_LOG_EXTRA = _SHORT_GATE_FIELDS + ('lev_requested', 'lev_applied')
 _AUTO_LOG_SG_FIELDS = _AUTO_LOG_FIELDS[:4] + ('status',) + _AUTO_LOG_EXTRA
 _AUTO_LOG_LOCK = threading.Lock()
+
+
+_BT_GATE_FIELDS = (
+    'kst_now', 'exchange', 'ticker', 'side', 'strategy', 'signal_ts', 'model_ver',
+    'cut', 'p_up', 'exp4', 'bt_exp4_gap', 'p_up_ok', 'exp4_ok', 'bt_gate_pass',
+    'cfg_lev', 'applied_lev', 'order_status',
+)
+_BT_GATE_LOCK = threading.Lock()
+_bt_gate_seen = set()
+_bt_gate_path = None
+
+
+def _write_bt_gate_diag(rec):
+    """주문 전송 직후의 참고용 백테스트 조건을 기록한다. 주문 판정에는 쓰지 않는다."""
+    global _bt_gate_path, _bt_gate_seen
+    try:
+        def number(raw):
+            value = _f(raw, None)
+            return value if not isinstance(raw, bool) and value is not None and isfinite(value) else None
+
+        ex, ticker, side = (str(rec[k]) for k in ('exchange', 'ticker', 'side'))
+        row = rec.get('row', rec)
+        if '_auto_diag' in row:  # 화면용 변환 전의 서버 원본 (잘못된 숫자를 0으로 보지 않음)
+            row = dict(zip(AUTO_DIAG_SNAPSHOT_FIELDS, row['_auto_diag']))
+        now = datetime.now(timezone(timedelta(hours=9)))
+        signal_ts = str(row.get('signal_ts') or row.get('score_time') or '')
+        if re.fullmatch(r'\d\d:\d\d:\d\d', signal_ts):  # 서버 score_time은 날짜가 없다.
+            day = now.date()
+            if int(signal_ts[:2]) > now.hour + 12:
+                day -= timedelta(days=1)
+            signal_ts = f'{day} {signal_ts}'
+        key = (ex, ticker, side, signal_ts)
+        model = row.get('model_ver') or row.get('prediction_model') or ''
+        raw_cut = row.get('short_cut_applied', row.get('cut'))
+        strategy = row.get('strategy') or ''
+        if not strategy and ex == 'binance' and str(model).startswith('binance_v3'):
+            strategy = 'binance_v3'
+
+        cut = p_up = exp4 = gap = p_ok = exp_ok = ''
+        passed = 'na'
+        if ex == 'binance' and side.lower() == 'short' and str(strategy).lower() in (
+                'v3', 'v3_short', 'binance_v3', 'binance_v3_short'):
+            cut, p_up, exp4 = map(number, (raw_cut, row.get('p_up'), row.get('exp4')))
+            p_ok = p_up < 0.5 if p_up is not None else 'undetermined'
+            exp_ok = passed = 'undetermined'
+            if exp4 is not None and cut is not None:
+                gap, exp_ok = exp4 - cut, exp4 < cut
+                if p_up is not None:
+                    passed = p_ok and exp_ok
+            if cut is None:
+                cut = 'missing'
+
+        path = os.path.join(SCRIPT_DIR, AUTO_BT_GATE_LOG)
+        with _BT_GATE_LOCK:
+            exists = os.path.exists(path) and os.path.getsize(path) > 0
+            if path != _bt_gate_path:
+                _bt_gate_path, _bt_gate_seen = path, set()
+                if exists:
+                    # 첫 주문 때 큰 로그 전체를 읽지 않도록 끝에서부터 2,000줄만 복원한다.
+                    with open(path, 'rb') as f:
+                        pos, remaining, chunks = f.seek(0, os.SEEK_END), 2001, []
+                        while pos and remaining > 0:
+                            size = min(pos, 65536)
+                            pos -= size
+                            f.seek(pos)
+                            chunk = f.read(size)
+                            chunks.append(chunk)
+                            remaining -= chunk.count(b'\n')
+                    tail = b''.join(reversed(chunks)).splitlines()
+                    if pos:
+                        tail = tail[1:]
+                    for fields in csv.reader(line.decode('utf-8', 'replace') for line in tail[-2000:]):
+                        if len(fields) == len(_BT_GATE_FIELDS) and fields[0] != 'kst_now' and fields[5]:
+                            _bt_gate_seen.add((fields[1], fields[2], fields[3], fields[5]))
+            if signal_ts and key in _bt_gate_seen:
+                return
+            with open(path, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                if not exists:
+                    writer.writerow(_BT_GATE_FIELDS)
+                writer.writerow((now.strftime('%Y-%m-%d %H:%M:%S'), ex, ticker, side, strategy, signal_ts,
+                                 model, cut, p_up, exp4, gap, p_ok, exp_ok, passed,
+                                 rec.get('cfg_lev'), rec.get('applied_lev'), rec.get('order_status')))
+            if signal_ts:
+                _bt_gate_seen.add(key)
+    except Exception as exc:
+        try:
+            rec['_auto_log'](rec.get('exchange'), rec.get('ticker'), rec.get('side'),
+                             'error', f'bt_gate_diag_error: {type(exc).__name__}')
+        except Exception:
+            print(f'bt_gate_diag_error: {type(exc).__name__}', file=sys.stderr)
 
 
 def _short_gate_diag(exchange, side, ind):
@@ -4447,8 +4540,10 @@ class TradingClient:
                 continue
             if strong and c.get('strong_x2', True):
                 amt = amt * AUTO_ENTRY_STRONG_MULT
+            order_status = 'fail'
             try:
                 cmd_id = send_command(f'auto_{action}', t, amt, lev, ptype, exchange=ex)
+                order_status = 'submitted'
                 self._auto_opening.add(cmd_id)
                 self._auto_pending_entries[cmd_id] = (t, ptype, amt)
                 log(t, ptype, 'submitted', f'{source} 명령 ID {cmd_id}', amt, lev, action)
@@ -4457,6 +4552,13 @@ class TradingClient:
             except Exception as e:
                 log(t, ptype, "fail", f"명령 전송 실패: {e}")
                 continue
+            finally:
+                try:
+                    _write_bt_gate_diag(dict(exchange=ex, ticker=t, side=ptype, row=row_t,
+                                             cfg_lev=lev_requested, applied_lev=lev, order_status=order_status,
+                                             _auto_log=self._auto_log))
+                except Exception as e:
+                    print(f'bt_gate_diag_error: {type(e).__name__}', file=sys.stderr)
             held[t] = ptype
             tag = f" 강한숏 ${amt:g}" if amt != usd else ""
             self._cfg(self.auto_entry_status, text=f"{t} {ptype.upper()} 진입 요청…{tag}", fg="#c9a800")
