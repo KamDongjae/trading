@@ -65,7 +65,7 @@ def availability(market, blocked, observed):
             for name, rows in (("closed_historical_hours", clocks), ("outside_all_score_family_tests", free))}
 
 
-def nominate(rated, expected):
+def nominate(rated, expected, *, include_second=True, include_tilt=False):
     offers = rated.merge(expected[["signal_at", "verdict"]], how="inner", on=["signal_at", "verdict"], validate="many_to_one")
     long = offers.verdict.eq("LONG")
     offers = offers.assign(chosen_price_probability=offers.price_up_probability.where(long, offers.price_down_probability))
@@ -78,17 +78,21 @@ def nominate(rated, expected):
     if (not fixed[identity].reset_index(drop=True).equals(base[identity].reset_index(drop=True))
             or not np.allclose(fixed[numeric], base[numeric], rtol=0., atol=1.e-10)):
         raise ValueError("The closed-candle reconstruction must reproduce every sealed original entry and score")
-    second = offers.loc[offers.side_rank.le(2) & offers.probability.ge(TARGET)]
-    alternate = second.sort_values(["signal_at", "side_rank"], ascending=[True, False]).drop_duplicates("signal_at")
-    variants = {"registered": fixed, "second_at_55": alternate}
+    variants = {"registered": fixed}
+    if include_second:
+        second = offers.loc[offers.side_rank.le(2) & offers.probability.ge(TARGET)]
+        variants["second_at_55"] = second.sort_values(["signal_at", "side_rank"], ascending=[True, False]).drop_duplicates("signal_at")
     for name, floor in (("price_first_at_55", TARGET), ("price_first_at_52_5", BASE.FLOOR)):
         variants[name] = cross.strongest_price_direction(offers, floor)
+    if include_tilt:
+        eligible = offers.loc[offers.probability.ge(TARGET)]
+        variants["price_weighted_at_55"] = (eligible.assign(rank_weight=eligible.probability * eligible.chosen_price_probability)
+            .sort_values(["signal_at", "rank_weight", "probability", "contract"], ascending=[True, False, False, True])
+            .drop_duplicates("signal_at"))
     return variants
 
 
-def prepare(model, expected, blocked, terms, hashes):
-    now = kst_now()
-    market = STUDY.PAYOFF.funded.market_history(now, start=cross.VALIDATION)
+def score_calendar(model, expected, market, **options):
     clocks = expected[[*REF.CLOCK, "cohort"]]
     raw = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[REF.CLOCK],
                                      since=cross.VALIDATION, supplemental=cross.measurements)
@@ -96,7 +100,13 @@ def prepare(model, expected, blocked, terms, hashes):
                                                                      on="signal_at", validate="many_to_one")
     with threadpool_limits(limits=2):
         rated = cross.rate_candidates(model["raw_models"], featured)
-    choices = nominate(rated, expected)
+    return nominate(rated, expected, **options)
+
+
+def prepare(model, expected, blocked, terms, hashes):
+    now = kst_now()
+    market = STUDY.PAYOFF.funded.market_history(now, start=cross.VALIDATION)
+    choices = score_calendar(model, expected, market)
     plan = {arm: cross.RECORD(frame, FIELDS) for arm, frame in choices.items()}
     document = {**terms, "status": "sealed_before_pricing", "observed_at_kst": now.isoformat(), "sources": hashes,
                 "availability": availability(market, blocked, now), "plan": plan, "seal_sha256": STUDY.proof_hash(plan),
@@ -142,13 +152,15 @@ def compare(fixed, candidate):
             "passes": bool(valid.all() and result["passes"] and directions >= 0)}
 
 
-def assess(choices, receipts):
-    paid = {name: ARCHIVE.rank.nomination.settle_choices(rows, receipts).set_index("signal_at", drop=False)
+def price_choices(choices, receipts):
+    return {name: ARCHIVE.rank.nomination.settle_choices(rows, receipts).set_index("signal_at", drop=False)
             for name, rows in choices.items()}
+
+
+def learn(paid, states):
     fixed = paid["registered"]
     prior = fixed.loc[fixed.signal_at.lt(REF.START)]
-    held = fixed.loc[fixed.signal_at.ge(REF.START)]
-    regimes = {(state, side): prior.loc[prior.market_regime.eq(state) & prior.verdict.eq(side)] for state in STATES for side in cross.SIDES}
+    regimes = {(state, side): prior.loc[prior.market_regime.eq(state) & prior.verdict.eq(side)] for state in states for side in cross.SIDES}
     earlier, selected = {}, {}
     for key, rows in regimes.items():
         ctx = "/".join(key)
@@ -156,15 +168,31 @@ def assess(choices, receipts):
         earlier[ctx] = checked
         passing = {name: result["net_delta_pct_points"] for name, result in checked.items() if result["passes"]}
         selected[key] = max(passing, key=passing.get, default="registered")
+    return prior, earlier, selected
+
+
+def assess(choices, receipts, *, states=STATES, compare_calendars=False):
+    paid = price_choices(choices, receipts)
+    prior, earlier, selected = learn(paid, states)
+    held = paid["registered"].loc[lambda rows: rows.signal_at.ge(REF.START)]
     routed = pd.concat([paid[selected[key]].loc[group.index] for key, group in held.groupby(["market_regime", "verdict"])])
     scopes = {"all": held, **dict(tuple(held.groupby("cohort"))),
               **{f"{state}/{side}": rows for (state, side), rows in held.groupby(["market_regime", "verdict"])}}
     proof = {scope: {name: compare(rows, frame.loc[rows.index]) for name, frame in {**paid, "prior_selected": routed}.items()}
              for scope, rows in scopes.items()}
-    return {"earlier_boundaries": {"n": len(prior), "holdout_n": len(held),
+    result = {"earlier_boundaries": {"n": len(prior), "holdout_n": len(held),
                 "latest_2025_receipt_kst": (prior.complete_at.max() + STUDY.AUDIT.SETTLEMENT_LAG).isoformat()},
             "earlier_2025": earlier, "rule_by_regime_and_side": {"/".join(key): name for key, name in selected.items()},
             "independent_2026": proof}
+    if compare_calendars:
+        methods = {**paid, "prior_selected": routed}
+        by_context = {"/".join(key): {
+            calendar: {name: compare(rows, frame.loc[rows.index]) for name, frame in methods.items()}
+            for calendar, rows in part.groupby("cohort")} for key, part in held.groupby(["market_regime", "verdict"])}
+        result["independent_by_calendar_and_context"] = by_context
+        result["contexts_passing_each_of_multiple_calendars"] = {mode: [key for key, calendars in by_context.items()
+            if len(calendars) >= 2 and all(row[mode]["passes"] for row in calendars.values())] for mode in methods}
+    return result
 
 
 def main():
