@@ -675,7 +675,7 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                     joint_result = {"status": "unavailable", "detail": str(error)}
                 else:
                     if joint_plan.get("admission_recalibration") is not None:
-                        from score_entry_binance_candle_return_settlement_audit import refresh_pairs
+                        from score_entry_binance_candle_return_settlement_audit import raw_direction_settlement_audit, refresh_pairs
 
                         try:
                             joint_result["paired_settlement_audit"] = refresh_pairs(
@@ -683,6 +683,14 @@ def refresh(signal, catalog, frames, exchange_clock, *, now=kst_now, quote=fetch
                                 observed, now(), quote=quote, clock=exchange_clock)
                         except ERRORS as error:
                             joint_result["paired_settlement_audit"] = {"status": "unavailable", "detail": str(error)}
+                        raw_observer = joint_result.get("raw_price_direction_observer", {})
+                        if joint_plan.get("raw_price_direction") is not None and raw_observer.get("status") in ("observing", "awaiting_first_publication"):
+                            try:
+                                raw_observer["independent_settlement_audit"] = raw_direction_settlement_audit(
+                                    db, joint_plan["raw_price_direction"], joint_plan["return_scale"],
+                                    joint_plan["admission_recalibration"], observed, now())
+                            except ERRORS as error:
+                                raw_observer["independent_settlement_audit"] = {"status": "unavailable", "detail": str(error)}
             universe_result["joint_direction_shadow"] = {**joint_result, "scan": joint_scan}
         universe_result = {**universe_result, "scan": universe_scan}
         try:

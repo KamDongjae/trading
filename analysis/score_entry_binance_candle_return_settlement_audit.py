@@ -193,11 +193,11 @@ def disjoint_signals(paired, hold):
     return reserved
 
 
-def realized_price_directions(proofs, arm):
+def realized_price_directions(proofs, arm, floor=TARGET):
     counts = Counter()
     for proof in proofs:
         choice = proof[arm]
-        if choice["probability"] < TARGET:
+        if choice["probability"] < floor:
             continue
         contract = proof.get("contracts", {}).get(choice["contract"])
         if contract is None:
@@ -298,6 +298,72 @@ def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, cl
         latest = verified[max(verified)]
         summary["latest"] = {key: latest[key] for key in
                              ("signal_at_kst", "complete_at_kst", "observed_at_kst", "market_regime", "fixed", "trial")}
+    return summary
+
+
+def raw_direction_settlement_audit(db, raw, fixed, recalibrated, observed, checked):
+    meta = raw["metadata"]
+    if (meta["baseline_revision"] != fixed["revision"] or meta["joint_revision"] != fixed["joint_revision"]
+            or any(meta[key] != fixed[key] for key in COSTS)):
+        raise ValueError("The raw direction audit needs the same fixed model and original execution costs")
+    rows = db.execute("""SELECT raw.*,audit.evidence
+                         FROM paper_raw_price_direction_forecast raw
+                         LEFT JOIN paper_joint_score_pair_audit audit ON audit.fixed_revision=? AND audit.trial_revision=?
+                           AND audit.signal_at=raw.signal_at AND audit.observed_at<=?
+                         WHERE raw.revision=? AND raw.joint_revision=? AND raw.sealed_at<=?
+                         ORDER BY raw.fill_at,raw.signal_at""",
+                      (fixed["revision"], recalibrated["revision"], checked.isoformat(), meta["revision"],
+                       meta["joint_revision"], observed.isoformat())).fetchall()
+    hold = pd.Timedelta(minutes=meta["hold_minutes"])
+    reserved = disjoint_signals(rows, hold)
+    due, verified = set(), {}
+    for row in rows:
+        signal, sealed, fill = (pd.Timestamp(row[key]) for key in ("signal_at", "sealed_at", "fill_at"))
+        if not pd.Timestamp(meta["registered_at_kst"]) < signal <= sealed < fill or fill - signal != pd.Timedelta(minutes=meta["entry_delay_minutes"]):
+            raise ValueError("The raw forecast must preserve the original signal and pre-entry clock")
+        if fill + hold > observed:
+            continue
+        due.add(row["signal_at"])
+        if row["evidence"] is None:
+            continue
+        proof = json.loads(row["evidence"])
+        choice = json.loads(row["forecast"])
+        benchmark = proof["fixed"]
+        if (proof["status"] != "verified" or proof["signal_at_kst"] != row["signal_at"]
+                or pd.Timestamp(proof["fill_at_kst"]) != fill or pd.Timestamp(proof["complete_at_kst"]) != fill + hold
+                or pd.Timestamp(proof["fixed_sealed_at_kst"]) > sealed or benchmark["contract"] != row["contract"]
+                or benchmark["direction"] != choice["fixed_side"]
+                or not isclose(benchmark["probability"], choice["fixed_score"], rel_tol=0., abs_tol=1.e-12)):
+            raise ValueError("Independent prices must refer to the identical frozen raw nomination and benchmark")
+        direction = "LONG" if choice["price_up_probability"] >= choice["price_down_probability"] else "SHORT"
+        if direction != choice["verdict"] or not isclose(choice["probability"], choice[f"calibrated_{direction.lower()}"],
+                                                          rel_tol=0., abs_tol=1.e-12):
+            raise ValueError("The raw funded score and price strength must follow the same direction")
+        price = proof["contracts"][row["contract"]]
+        net = price[direction.lower()]["net_pct"]
+        verified[row["signal_at"]] = {"signal_at_kst": row["signal_at"], "sealed_at_kst": row["sealed_at"],
+            "complete_at_kst": proof["complete_at_kst"], "market_regime": proof["market_regime"],
+            "contracts": proof["contracts"], "fixed": benchmark,
+            "raw": {"contract": row["contract"], "direction": direction, "probability": choice["probability"], "net_pct": net},
+            "raw_admitted_at_55": choice["probability"] >= TARGET, "adaptive_admitted": choice.get("adaptive_entry", {}).get("eligible", False),
+            "entry_open": price["entry_open"], "exit_close": price["exit_close"],
+            "actual_price_change_pct": 100. * (price["exit_close"] / price["entry_open"] - 1.),
+            "funding_receipt_sha256": price["funding_receipt_sha256"]}
+
+    sample = [verified[signal] for signal in reserved if signal in verified]
+
+    def outcomes(proofs):
+        return {arm: {"price_direction_on_all_verified": realized_price_directions(proofs, arm, floor=0.),
+                      "funded_at_55": observed_target(pd.Series([proof[arm]["net_pct"] for proof in proofs
+                                                                if proof[arm]["probability"] >= TARGET], dtype=float))}
+                for arm in ("raw", "fixed")}
+
+    summary = {"status": "verified_samples" if verified else "awaiting_independent_receipt", "published_clocks": len(rows),
+               "awaiting_four_hours": len(rows) - len(due), "independently_verified_clocks": len(verified),
+               "disjoint_reserved_clocks": len(reserved), "disjoint_verified_clocks": len(sample),
+               "due_without_independent_receipt": len(due) - len(verified), "disjoint_four_hour_outcomes": outcomes(sample)}
+    if verified:
+        summary["latest_verified"] = {key: value for key, value in verified[max(verified)].items() if key != "contracts"}
     return summary
 
 

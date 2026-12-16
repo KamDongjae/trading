@@ -37,10 +37,13 @@ def predict(known, offered):
     return output
 
 
-def review(arms, side, state, cut):
+def review(arms, side, state, cut, *, guard=None):
     native, specialist = (arms[name] if state == "all" else arms[name].loc[arms[name].market_regime.eq(state)]
                           for name in ("native", "specialist"))
-    entered = specialist.loc[specialist.verdict.eq(side) & specialist.probability.ge(cut)]
+    admitted = specialist.verdict.eq(side) & specialist.probability.ge(cut)
+    if guard is not None:
+        admitted &= specialist[guard]
+    entered = specialist.loc[admitted]
     same_side_scores = specialist.assign(verdict=side, net_pct=specialist[f"{side.lower()}_net_pct"],
                                          probability=specialist[f"calibrated_{side.lower()}"], native=True)
     result = RAW.FOUR.compare(native, entered, same_side_scores)

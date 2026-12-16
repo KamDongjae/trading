@@ -105,6 +105,7 @@ RETURN_REVIEW_FOCUS = (
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
+    "raw_price_direction_observer.independent_settlement_audit에서는 실제 진입·종료 분봉과 펀딩을 대조한 증거를 확인하세요. "
     "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
     "새 가격 방향 모델의 장세별 진입 컷은 raw_price_direction_observer.adaptive_thresholds에서 확인하고, 컷을 고른 뒤 발생한 독립 정산으로 판정하세요. "
     "raw_direction_independent_calendar에서는 기존 가격 모델의 검증 시점과 겹치지 않는 표본과 로컬 연구 기록 전체와 겹치지 않는 표본을 구분하세요. "
@@ -2623,6 +2624,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_price_and_win": funded_study_snapshot(root, report, "joint_price_and_win"),
                 "joint_price_and_win_replay": joint_price_and_win_replay_snapshot(root, report),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
+                "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
