@@ -1,5 +1,6 @@
 """Regression coverage for accumulated paper evidence in scheduled reviews."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,9 +16,12 @@ class ReviewContextTest(unittest.TestCase):
         thresholds = {"admissions": {"down": {"admitted": 0}}}
         old_study = {"source": "results/older_price_model.json", "status": "historical_validation",
                      "historical_rows": "x" * 2_000_000}
+        confirmation = {"source": "results/score_entry_binance_candle_contract_direction_replay.json",
+                        "status": "historical_validation", "range_transfer_short_at_55": {"pooled_direction": {"n": 3, "wins": 0}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
-                 "calibrated_liquid_universe": {"direction_research_evidence": {"cross_section_direction": {"older": old_study}}}}
+                 "calibrated_liquid_universe": {"direction_research_evidence": {
+                     "cross_section_direction": {"older": old_study, "contract_direction_replay": confirmation}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -29,9 +33,28 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(forward["adaptive_thresholds"], thresholds)
         self.assertEqual(reduced["full_results_file"], paper["full_results_file"])
         self.assertEqual(cross["study_index"]["older"], {"source": old_study["source"], "status": old_study["status"]})
+        self.assertEqual(cross["contract_direction_replay"], confirmation)
+        short_model = short["result"]["binance_funded_four_hour_paper"]["calibrated_liquid_universe"]
+        short_cross = short_model["direction_research_evidence"]["cross_section_direction"]
+        self.assertEqual(short_cross["contract_direction_replay"], confirmation)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
+
+    def test_contract_direction_snapshot_rejects_changed_evidence_and_missing_report(self):
+        parent = {"revision": "registered", "expanded_revision": "expanded", "fee_per_side": .0004, "slippage_per_side": .007,
+                  "entry_delay_minutes": 5, "hold_minutes": 240, "score_floor": .55}
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            name = "score_entry_binance_candle_contract_direction_replay.json"
+            report = directory / name
+            self.assertEqual(review.contract_direction_replay_snapshot(directory, parent)["status"], "not_available")
+            plan, original = [], {"range_transfer": {}, "held_clocks": 972}
+            evidence = {**original, "held_clocks": 971}
+            digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            review.write_json(report, {**parent, "status": "historical_validation", "plan": plan, "seal_sha256": digest(plan),
+                                       "evidence": evidence, "evidence_sha256": digest(original)})
+            self.assertEqual(review.contract_direction_replay_snapshot(directory, parent)["status"], "source_mismatch")
 
     def test_context_limit_retries_without_masking_other_runtime_errors(self):
         full = {"result": {"run_id": "2026-12-17T06:00+09:00"}, "samples": [1, 2]}
