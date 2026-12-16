@@ -137,4 +137,11 @@ def main():
         "scope": "Fit on preselected exact 2025 nominees and freeze direction and cost adjustments before 2026. "
                  "The learned variants use the same 2026 contracts, realized funding, fees and slippage and the same conditional cost heads. "
                  "Compare fixed and learned reliability of signed price probabilities, overall and by market regime. "
-                 "At
+                 "At 55 score points compare equal counts by month, regime and predicted side. Separately force the original entries "
+                 "and change only the direction where forecasts differ. The 2025 fit covers raw scores from 52.5 points."})
+    print({name: (row["actual_direction_hits"], row["nominees"], row["admitted_at_55"]["n"], row["admitted_at_55"]["wins"])
+           for name, row in outcomes["all"].items()}, flush=True)
+
+
+if __name__ == "__main__":
+    main()

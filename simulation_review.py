@@ -5214,4 +5214,8 @@ def main():
             try:
                 export_summary(ROOT, now)
             except (OSError, ValueError, KeyError, TypeError) as error:
-                print(f"Summary export failed: {error}", file=sys.stderr, flush=Tru
+                print(f"Summary export failed: {error}", file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    main()
