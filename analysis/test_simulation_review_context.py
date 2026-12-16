@@ -1,6 +1,8 @@
 """Regression coverage for accumulated paper evidence in scheduled reviews."""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -52,6 +54,22 @@ class ReviewContextTest(unittest.TestCase):
         self.assertFalse(review.is_manual_cleanup_plan(exclusions))
         self.assertTrue(review.is_manual_cleanup_plan(exclusions.replace("자동 정리", "자동 정리 삭제")))
         self.assertTrue(review.is_manual_cleanup_plan(exclusions + "\n포지션 매칭 코드를 수정합니다."))
+
+    def test_prepared_patch_still_requires_the_independent_diff_review(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "results").mkdir()
+            target = root / "trading_client.py"
+            target.write_text("metric = 1\n", encoding="utf-8")
+            prepared = ("metric = 2\n", {"summary": "Update diagnostic", "verification": "Compiled"})
+            verdict = {"decision": "APPROVE", "reason": "Diagnostic only", "fix": "없음"}
+            with patch.object(review, "ask", return_value=verdict) as ask, patch.object(review, "publish_files", return_value="commit"):
+                result = review.apply_code_change(root, "run", target.name, "진단 지표 수정", prepared_patch=prepared)
+            self.assertEqual(ask.call_count, 1)
+            self.assertEqual(ask.call_args.args[0], review.CODE_REVIEWER)
+            self.assertIn("+metric = 2", ask.call_args.args[2]["diff"])
+            self.assertTrue(result["independent_cross_review"])
+            self.assertEqual(target.read_text(encoding="utf-8"), prepared[0])
 
 
 if __name__ == "__main__":

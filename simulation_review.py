@@ -1118,7 +1118,8 @@ def auto_log_migration_evidence(candidate):
     return evidence
 
 
-def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER, *, initial_feedback=None):
+def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER, *, initial_feedback=None,
+                      prepared_patch=None):
     if is_manual_cleanup_plan(plan):
         raise ValueError("Position cleanup is handled manually")
     if target not in CODE_TARGETS:
@@ -1146,7 +1147,10 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
         evidence_instruction = (" verification에는 실제로 실행한 검증 명령과 결과를 적으세요. "
                                 "실행할 수 없는 검증은 그 이유를 적고, 계좌 식별 정보나 개별 포지션은 인용하지 마세요.")
         for attempt in range(1, CODE_REVIEW_ROUNDS + 1):
-            if feedback is None:
+            if attempt == 1 and prepared_patch is not None:
+                content, edited = prepared_patch
+                candidate.write_text(content, encoding="utf-8")
+            elif feedback is None:
                 edited = ask(editor_name, note + "합의된 개선안 한 건을 작업 폴더의 지정 파일에만 반영하세요. " + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT, "manual_cleanup_edits": "excluded"},
                     report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
@@ -1550,14 +1554,15 @@ def review(root, result, strategy_path, pending_path):
         record_code_change(root, run_id, target, final["code_change"], author if solo else CODE_EDITOR, author if solo else CODE_REVIEWER)
 
 
-def record_code_change(root, run_id, target, plan, editor, reviewer, *, previous_rejection=None, initial_feedback=None):
+def record_code_change(root, run_id, target, plan, editor, reviewer, *, previous_rejection=None, initial_feedback=None,
+                       prepared_patch=None):
     discussion = root / "discussion"
     outcome = {"run_id": run_id, "file": target, "plan": plan}
     if previous_rejection is not None:
         outcome["previous_rejection"] = previous_rejection
     try:
         outcome.update(status="pushed", **apply_code_change(root, run_id, target, plan, editor_name=editor, reviewer_name=reviewer,
-                                                           initial_feedback=initial_feedback))
+                                                           initial_feedback=initial_feedback, prepared_patch=prepared_patch))
     except Exception as error:
         outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
         if isinstance(error, CodeReviewRejected):
