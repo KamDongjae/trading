@@ -33,7 +33,8 @@ def prefill_book(book):
     move = p_up + available.price_down_probability
     if not (p_up.ge(0.) & move.gt(0.) & move.le(1. + 1e-10)).all():
         raise ValueError("The original directional probabilities must form a single price distribution")
-    observation = cross.RECORD(measured.assign(prefill_complete_at=measured.signal_at + pd.Timedelta(minutes=MINUTES)),
+    closed_at = measured.signal_at.add(pd.Timedelta(minutes=MINUTES)).map(pd.Timestamp.isoformat)
+    observation = cross.RECORD(measured.assign(prefill_complete_at=closed_at),
                                [*REF.KEYS, "prefill_complete_at", *PREFILL])
     coverage = {cohort: {"offered": len(rows), "four_closed_minutes_verified": int(rows.index.isin(available.index).sum())}
                 for cohort, rows in book.groupby("cohort")}
@@ -160,6 +161,24 @@ def summarize(panel):
     return {"same_contract_4h": paired, "trade_policy": admissions, "forecast_contract_windows": len(panel)}
 
 
+def paired_with_hourly(predictions):
+    results = {}
+    for timing in ("fixed_2025", "monthly_other_calendars"):
+        fixed = predictions[f"{timing}/hourly"]
+        for method in METHODS[1:]:
+            key = f"{timing}/{method}"
+            trial = predictions[key]
+            if not trial[REF.KEYS].equals(fixed[REF.KEYS]):
+                raise ValueError("Isolate the prefill inputs on the same exact price windows")
+            comparison = trial.assign(incumbent_side=fixed.verdict, incumbent_net=fixed.net_pct, incumbent_price_hit=fixed.direction_hit)
+            scopes = results[key] = {}
+            for cohort, rows in comparison.groupby("cohort"):
+                scopes[cohort] = {"overall": position_summary(rows)}
+                for state in REGIMES:
+                    scopes[cohort][state] = position_summary(rows.loc[rows.market_regime.eq(state)])
+    return results
+
+
 def main():
     book, settings, hashes = context.archivable_inputs()
     tape, observations, coverage, errors = prefill_book(book)
@@ -171,7 +190,8 @@ def main():
     forecasts = {name: cross.RECORD(rows, fields) for name, rows in predictions.items()}
     proof = {"forecasts": forecasts, "observations": observations, "fit_audit": audit}
     write_json(OUT, {**settings, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(), "sources": hashes,
-                     "minute_coverage": coverage, "quote_archive_errors": errors, "results": results, "proof": proof,
+                     "minute_coverage": coverage, "quote_archive_errors": errors, "results": results,
+                     "same_contract_with_and_without_prefill": paired_with_hourly(predictions), "proof": proof,
                      "proof_sha256": STUDY.proof_hash(proof),
                      "scope": "Use the same preselected instruments, four-hour fill windows, fees and paid funding. Learn the realized price sign "
                               "first and cost clearance separately for both sides. Add only four fully closed minutes known at least one minute "

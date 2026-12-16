@@ -575,6 +575,9 @@ def direction_research_evidence(calibrated):
         transfer = cross.get("contract_transfer", {})
         if transfer.get("status") == "historical_validation":
             section["contract_transfer"] = transfer
+        prefill = cross.get("prefill_direction", {})
+        if prefill.get("status") == "historical_validation":
+            section["prefill_direction"] = prefill
         result["cross_section_direction"] = section
     return result
 
@@ -701,6 +704,9 @@ def compact_paper_decision(paper):
     transfer = cross.get("contract_transfer", {})
     if transfer:
         cross_summary["contract_transfer"] = transfer
+    prefill = cross.get("prefill_direction", {})
+    if prefill:
+        cross_summary["prefill_direction"] = prefill
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2928,6 +2934,50 @@ def contract_transfer_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
+def prefill_direction_snapshot(root, parent, analog):
+    path = root / "results/score_entry_binance_candle_prefill_direction_replay.json"
+    source = path.relative_to(root).as_posix()
+    if analog.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        earlier = read_json(root / analog["source"])
+        proof = report["proof"]
+        if (report["status"] != "historical_validation" or report["sources"] != earlier["sources"]
+                or any(report[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["proof_sha256"]
+                or any(not row["latest_monthly_paid_kst"] < row["issue_month_kst"] for row in proof["fit_audit"])):
+            return {"source": source, "status": "source_mismatch"}
+        observations = {(row["signal_at"], row["contract"]): datetime.fromisoformat(row["prefill_complete_at"])
+                        for row in proof["observations"]}
+        for rows in proof["forecasts"].values():
+            for row in rows:
+                signal = datetime.fromisoformat(row["signal_at"])
+                fill = datetime.fromisoformat(row["timestamp"])
+                last_close = observations[(row["signal_at"], row["contract"])]
+                up, down = row["prefill_price_up"], row["prefill_price_down"]
+                side = "LONG" if up >= down else "SHORT"
+                if (last_close != signal + timedelta(minutes=4) or fill - last_close != timedelta(minutes=1)
+                        or row["verdict"] != side or abs(row["signed_strength"] - (up - down)) > 1e-10
+                        or row["probability"] > max(up, down) + 1e-10):
+                    return {"source": source, "status": "source_mismatch"}
+        fields = ("same_instrument_signals", "changed_direction", "more_correct_directions", "net_delta_pct_points", "losses_avoided")
+        methods = {}
+        for method, cohorts in report["results"].items():
+            methods[method] = {}
+            for cohort, row in cohorts.items():
+                methods[method][cohort] = {side: {"paired": {key: row["same_contract_4h"][side]["all"][key] for key in fields},
+                    "funded_at_55": scopes["all"]["at_55"]["funded"],
+                    "passed_regimes": [state for state, detail in scopes.items() if state != "all" and detail["passes"]]}
+                    for side, scopes in row["trade_policy"].items()}
+        isolated = {method: {cohort: {key: row["overall"][key] for key in fields} for cohort, row in scopes.items()}
+                    for method, scopes in report["same_contract_with_and_without_prefill"].items()}
+        return {"source": source, "status": report["status"], "minute_coverage": report["minute_coverage"], "methods": methods,
+                "with_vs_without_prefill_on_same_contracts": isolated}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2962,6 +3012,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
+                "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
