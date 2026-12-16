@@ -38,6 +38,7 @@ PRICES = [*feed.QUOTES, feed.FLOW_COLUMN]
 THREAD = local()
 MAX_SETTLEMENTS_PER_POLL = 12
 MAX_SETTLEMENT_WAIT = pd.Timedelta(minutes=7)
+UNTRADED_ENDPOINT = "untraded_endpoint: "
 FIELDS = ["contract", "ticker", "verdict", "probability", "price_up_probability", "price_down_probability"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cross_section_clock (
@@ -58,6 +59,10 @@ CREATE TABLE IF NOT EXISTS cross_section_settlement_retry (
     PRIMARY KEY(revision, signal_at, contract)
 );
 """ + entry_policy.SCHEMA
+
+
+class UntradedEndpoint(ValueError):
+    """A complete closed price path had no trade in a required fill minute."""
 
 
 def liquid_members(catalog, symbols, signal):
@@ -229,8 +234,12 @@ def receipt(row, choice, checked, quote, payments):
     contract, direction = choice["contract"], choice["verdict"]
     bars = quote(contract, start, 240, checked)
     entry, exit_price = float(bars.open.iat[0]), float(bars.close.iat[-1])
-    if not np.isfinite([entry, exit_price]).all() or min(entry, exit_price) <= 0. or not bars.volume.iloc[[0, -1]].gt(0.).all():
+    endpoint_volume = bars.volume.iloc[[0, -1]].to_numpy()
+    if not np.isfinite([entry, exit_price, *endpoint_volume]).all() or min(entry, exit_price) <= 0. or (endpoint_volume < 0.).any():
         raise ValueError("The exact entry and exit minutes require traded prices")
+    if (endpoint_volume == 0.).any():
+        absent = [name for name, value in zip(("entry", "exit"), endpoint_volume, strict=True) if value == 0.]
+        raise UntradedEndpoint(f"{UNTRADED_ENDPOINT}{' and '.join(absent)} minute had zero volume")
     items, events = payments(contract, signal - MAX_PRIOR_AGE, checked)
     def settled(side):
         _, before = entry_returns(pd.Series([side]), entry, exit_price)
@@ -254,23 +263,25 @@ def receipt(row, choice, checked, quote, payments):
 def settle(db, revision, checked, quote, payments):
     matured = db.execute("SELECT * FROM cross_section_clock WHERE revision=? AND complete_at<=? ORDER BY signal_at",
                          (revision, (checked - READY_LAG).isoformat())).fetchall()
-    retried = {tuple(row[:2]): row[2] for row in db.execute(
-        "SELECT signal_at,contract,last_attempt_at FROM cross_section_settlement_retry WHERE revision=?", (revision,))}
+    retried = {tuple(row[:2]): (row[2], row[3]) for row in db.execute(
+        "SELECT signal_at,contract,last_attempt_at,error FROM cross_section_settlement_retry WHERE revision=?", (revision,))}
     pending = []
     for row in matured:
         known = {record[0] for record in db.execute("SELECT contract FROM cross_section_receipt WHERE revision=? AND signal_at=?",
                                                    (revision, row["signal_at"]))}
         for choice in json.loads(row["forecasts"]):
-            if choice["contract"] not in known:
+            previous = retried.get((row["signal_at"], choice["contract"]), ("", ""))
+            if choice["contract"] not in known and not previous[1].startswith(UNTRADED_ENDPOINT):
                 pending.append((row, choice))
-    pending.sort(key=lambda item: (retried.get((item[0]["signal_at"], item[1]["contract"]), ""), item[0]["signal_at"], item[1]["contract"]))
+    pending.sort(key=lambda item: (retried.get((item[0]["signal_at"], item[1]["contract"]), ("", ""))[0], item[0]["signal_at"], item[1]["contract"]))
     errors = []
     for row, choice in pending[:MAX_SETTLEMENTS_PER_POLL]:
         key = (revision, row["signal_at"], choice["contract"])
         try:
             proof = receipt(row, choice, checked, quote, payments)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
-            errors.append({"contract": choice["contract"], "signal_at": row["signal_at"], "error": str(error)})
+            if not isinstance(error, UntradedEndpoint):
+                errors.append({"contract": choice["contract"], "signal_at": row["signal_at"], "error": str(error)})
             with db:
                 db.execute("INSERT INTO cross_section_settlement_retry VALUES (?,?,?,?,?) "
                            "ON CONFLICT(revision,signal_at,contract) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,error=excluded.error",
@@ -423,9 +434,9 @@ def specialist_comparison(db, meta, parent_book, trial_book, observed):
     return evidence, adaptive
 
 
-def price_direction_verification(clocks, snapshots, exact, due):
+def price_direction_verification(clocks, snapshots, exact, due, untraded=()):
     """Check every paper nomination against independently settled prices."""
-    labels = ("correct", "opposite", "flat", "awaiting_four_hours", "missing_receipt")
+    labels = ("correct", "opposite", "flat", "awaiting_four_hours", "missing_receipt", "untraded_endpoint")
     totals = Counter(dict.fromkeys(labels, 0))
     by_regime = {}
     recent_opposite = deque(maxlen=5)
@@ -437,7 +448,7 @@ def price_direction_verification(clocks, snapshots, exact, due):
             if signal not in due:
                 result = "awaiting_four_hours"
             elif actual is None:
-                result = "missing_receipt"
+                result = "untraded_endpoint" if (signal, row["contract"]) in untraded else "missing_receipt"
             else:
                 change = actual["price_change_pct"]
                 correct = (side == "LONG" and change > 0.) or (side == "SHORT" and change < 0.)
@@ -495,7 +506,10 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
     aligned = sum(row["verdict"] == ("LONG" if row["price_up_probability"] >= row["price_down_probability"] else "SHORT")
                   for row in nominations)
     due = {row["signal_at"] for row in clocks if pd.Timestamp(row["complete_at"]) + READY_LAG <= observed}
-    verification = price_direction_verification(clocks, snapshots, exact, due)
+    untraded = {(at, contract) for at, contract, error in db.execute(
+        "SELECT signal_at,contract,error FROM cross_section_settlement_retry WHERE revision=?", (meta["revision"],))
+        if error.startswith(UNTRADED_ENDPOINT)}
+    verification = price_direction_verification(clocks, snapshots, exact, due, untraded)
     sides = {}
     for field in ("probability", "funded_score"):
         directions, entries = [], []
@@ -529,8 +543,9 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
     result = {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
-            "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due),
-                                    "clocks_due": len(due), "due_nominations_without_exact_receipts": verification["outcomes"]["missing_receipt"]},
+            "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due), "clocks_due": len(due),
+                                    "due_nominations_without_exact_receipts": verification["outcomes"]["missing_receipt"] + verification["outcomes"]["untraded_endpoint"],
+                                    "due_nominations_without_traded_endpoints": verification["outcomes"]["untraded_endpoint"]},
             "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned,
                 "basis": "The signal side compared with the larger of the pre-fill up and down probabilities."},
             "price_direction_verification": verification,
