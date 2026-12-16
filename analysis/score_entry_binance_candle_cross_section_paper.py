@@ -1,5 +1,6 @@
 """Journal pre-fill broad Binance forecasts and verify their exact four-hour paper outcomes."""
 
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
@@ -384,13 +385,48 @@ def specialist_comparison(db, meta, parent_book, trial_book, observed):
     return evidence, adaptive
 
 
+def price_direction_verification(clocks, snapshots, exact, due):
+    """Check every paper nomination against independently settled prices."""
+    labels = ("correct", "opposite", "flat", "awaiting_four_hours", "missing_receipt")
+    totals = Counter(dict.fromkeys(labels, 0))
+    by_regime = {}
+    recent_opposite = deque(maxlen=5)
+    for item in clocks:
+        signal = item["signal_at"]
+        for row in snapshots[signal]:
+            side = row["verdict"]
+            actual = exact.get((signal, row["contract"]))
+            if signal not in due:
+                result = "awaiting_four_hours"
+            elif actual is None:
+                result = "missing_receipt"
+            else:
+                change = actual["price_change_pct"]
+                correct = (side == "LONG" and change > 0.) or (side == "SHORT" and change < 0.)
+                result = "flat" if change == 0. else "correct" if correct else "opposite"
+                if result == "opposite":
+                    recent_opposite.append({"signal_at": signal, "contract": row["contract"], "verdict": side,
+                        "market_regime": item["market_regime"], "price_up_probability": row["price_up_probability"],
+                        "price_down_probability": row["price_down_probability"], "raw_score": row["probability"],
+                        "funded_score": row["funded_score"], "price_change_pct": change,
+                        "all_in_net_pct": actual["all_in_net_pct"]})
+            totals[result] += 1
+            group = by_regime.setdefault(item["market_regime"], {}).setdefault(side, Counter())
+            group[result] += 1
+    return {"scope": "Every sealed nomination, including below-entry candidates and overlapping four-hour windows.",
+            "settled": totals["correct"] + totals["opposite"] + totals["flat"], "outcomes": dict(totals),
+            "by_regime_and_side": {state: {side: {label: counts[label] for label in labels} for side, counts in groups.items()}
+                                   for state, groups in by_regime.items()},
+            "latest_opposite": list(recent_opposite)}
+
+
 def audit(db, meta, observed, *, report_adaptive=True, book=None):
     clocks, snapshots, exact = read_book(db, meta["revision"], observed) if book is None else book
     nominations = [offer for offers in snapshots.values() for offer in offers]
     aligned = sum(row["verdict"] == ("LONG" if row["price_up_probability"] >= row["price_down_probability"] else "SHORT")
                   for row in nominations)
     due = {row["signal_at"] for row in clocks if pd.Timestamp(row["complete_at"]) + READY_LAG <= observed}
-    unsettled = sum((signal, offer["contract"]) not in exact for signal in due for offer in snapshots[signal])
+    verification = price_direction_verification(clocks, snapshots, exact, due)
     sides = {}
     for field in ("probability", "funded_score"):
         directions, entries = [], []
@@ -423,8 +459,9 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
             "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due),
-                                    "clocks_due": len(due), "due_nominations_without_exact_receipts": unsettled},
+                                    "clocks_due": len(due), "due_nominations_without_exact_receipts": verification["outcomes"]["missing_receipt"]},
             "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned},
+            "price_direction_verification": verification,
             "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
     if report_adaptive:
         result["adaptive_thresholds"] = adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed)

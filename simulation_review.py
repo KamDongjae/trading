@@ -1677,7 +1677,7 @@ def regime_specialist_forward_snapshot(root, report):
         snapshot = {**{key: trial[key] for key in (*keys, "status", "side", "published_clocks", "independent_contract_receipts",
                                                "settlement_coverage", "sealed_score_direction_alignment", "latest_forecasts")},
                 "funded_score_by_regime": trial["by_score"]["funded_score"]["by_regime"],
-                **({"adaptive_thresholds": trial["adaptive_thresholds"]} if "adaptive_thresholds" in trial else {})}
+                **{key: trial[key] for key in ("adaptive_thresholds", "price_direction_verification") if key in trial}}
         paired = trial.get("paired_comparison")
         if paired is not None:
             snapshot["paired_comparison"] = {**{key: paired[key] for key in (
@@ -1725,7 +1725,7 @@ def cross_section_forward_snapshot(root, slot):
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
-                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage") if key in report},
+                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification") if key in report},
                 **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
