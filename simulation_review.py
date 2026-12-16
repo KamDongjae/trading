@@ -3658,7 +3658,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                     "relative_positioning": expanded_selection_snapshot(path, report, parent, "relative_positioning"),
                     "funded_outcome_offsets": expanded_selection_snapshot(path, report, parent, "funded_outcome_offsets"),
                     "joint_candidate_depth": joint_candidate_depth_snapshot(path, parent),
-                    "funded_regime_shock": expanded_selection_snapshot(path, report, parent, "funded_regime_shock")}
+                    "funded_regime_shock": expanded_selection_snapshot(path, report, parent, "funded_regime_shock"),
+                    "funded_rebound": expanded_selection_snapshot(path, report, parent, "funded_rebound")}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3705,10 +3706,10 @@ def expanded_selection_snapshot(training_path, training, parent, study):
         extra = training_path.with_name("score_entry_binance_candle_expanded_training_holdout.json")
         expected = {**training["sources"], "expanded_training_sha256": sha256(training_path.read_bytes()).hexdigest(),
                     "additional_holdout_sha256": sha256(extra.read_bytes()).hexdigest()}
-        if study in {"funded_outcome_offsets", "funded_regime_shock"}:
+        if study in {"funded_outcome_offsets", "funded_regime_shock", "funded_rebound"}:
             confirmation = training_path.with_name("score_entry_binance_candle_range_positioning_confirmation.json")
             expected["range_positioning_confirmation_sha256"] = sha256(confirmation.read_bytes()).hexdigest()
-        if study == "funded_regime_shock":
+        if study in {"funded_regime_shock", "funded_rebound"}:
             joint = training_path.with_name("score_entry_binance_candle_funded_outcome_offsets_replay.json")
             expected["registered_outcome_sha256"] = sha256(joint.read_bytes()).hexdigest()
             registration = read_json(training_path.with_name("score_entry_binance_candle_cross_section_funded_outcome_paper_registration.json"))
@@ -3730,15 +3731,18 @@ def expanded_selection_snapshot(training_path, training, parent, study):
                 or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
             return {"source": source, "status": "source_mismatch"}
 
-        if study == "funded_regime_shock":
-            if proof["training_contracts"] != registration["training_contracts"]:
+        if study in {"funded_regime_shock", "funded_rebound"}:
+            if ((study == "funded_regime_shock" and proof["training_contracts"] != registration["training_contracts"])
+                    or not 0 < proof["training_contracts"] <= registration["training_contracts"]):
                 return {"source": source, "status": "source_mismatch"}
-            comparisons = {calendar: {method: {"all_directions": tested["all_directions"],
+            direction_fields = ("all_directions", "fixed_directions", "trial_directions", "affected")
+            comparisons = {calendar: {method: {**{key: tested[key] for key in direction_fields if key in tested},
                            "at_cut": {cut: {**{key: groups["all"][key] for key in ("fixed", "trial", "added_price_hits", "net_delta_pct_points")},
                                             "passed_contexts": [key for key, row in groups.items() if row["passes"]]}
                                       for cut, groups in tested["equal_count_and_cost"].items()}}
                            for method, tested in models.items()} for calendar, models in proof["independent"].items()}
             return {"source": source, "status": report["status"], "training_contracts": proof["training_contracts"],
+                    **{key: proof[key] for key in ("frozen_rebound_adjustments", "coverage") if key in proof},
                     "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
                     "opportunity_clocks": adaptive["opportunity_clocks"],
                     "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
