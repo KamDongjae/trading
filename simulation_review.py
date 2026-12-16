@@ -1023,7 +1023,85 @@ def loss_cases_review_context(root, run_id, candidate):
             "executed_replay_verification": loss_cases_replay_evidence(root, run_id, candidate, baseline)}
 
 
-def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER):
+AUTO_LOG_MIGRATION_PROBE = """
+import ast
+import csv
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from unittest.mock import patch
+
+source = Path(sys.argv[1])
+body = ast.parse(source.read_text(encoding='utf-8-sig')).body
+constants = {'_AUTO_LOG_BASE', '_SHORT_GATE_FIELDS', '_AUTO_LOG_EXTRA'}
+nodes = [node for node in body if
+         (isinstance(node, ast.FunctionDef) and node.name == '_prepare_auto_log') or
+         (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in constants for t in node.targets))]
+with tempfile.TemporaryDirectory(dir=source.parent) as workspace:
+    path = Path(workspace) / 'paper.csv'
+    scope = {'csv': csv, 'os': os, 'tempfile': tempfile, 'AUTO_ENTRY_LOG': str(path)}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), scope)
+    header = list(scope['_AUTO_LOG_BASE'])
+    original = ['time', 'binance', 'BEFORE', 'short', '', '', '', 'submitted', 'original']
+    concurrent = ['time', 'binance', 'DURING', 'short', '', '', '', 'submitted', 'legacy writer']
+
+    def seed():
+        with path.open('w', newline='', encoding='utf-8') as log:
+            csv.writer(log).writerows([header, original])
+
+    def read():
+        with path.open(newline='', encoding='utf-8-sig') as log:
+            return list(csv.reader(log))
+
+    seed()
+    expanded = scope['_prepare_auto_log']()
+    rows = read()
+    compatible = bool(expanded and rows[0] == header + list(scope['_AUTO_LOG_EXTRA']) and rows[1:] == [original])
+    seed()
+    replace = os.replace
+    injected = False
+
+    def replacement(src, dst):
+        global injected
+        if Path(dst).resolve() == path.resolve() and not injected:
+            with path.open('a', newline='', encoding='utf-8') as log:
+                csv.writer(log).writerow(concurrent)
+            injected = True
+        return replace(src, dst)
+
+    with patch.object(os, 'replace', side_effect=replacement):
+        scope['_prepare_auto_log']()
+    rows = read()
+    print(json.dumps({'ordinary_migration_preserved_rows': compatible, 'legacy_append_injected': injected,
+                      'both_rows_preserved': rows[1:] == [original, concurrent]}))
+"""
+AUTO_LOG_MIGRATION_FAILURE = "CSV migration did not preserve all rows in the isolated replay"
+AUTO_LOG_MIGRATION_FIX = (
+    "같은 9열 원본에 os.replace 직전 들어오는 기존 기록자의 행도 보존해야 합니다. "
+    "교체 전 stat 검사나 새 작성자끼리의 잠금만으로는 이 행을 지킬 수 없습니다. "
+    "원본 교체 후에도 이전 원본에서 추가된 행을 잃지 않는 방식을 검증하고, "
+    "합의 조건을 지킬 수 없다면 데이터 파일을 바꾸지 말고 이유를 보고하세요."
+)
+
+
+def auto_log_migration_evidence(candidate):
+    command = [executable("codex")]
+    if os.name == "nt":
+        command += ["-c", "features.prefer_mxc=true"]
+    result = subprocess.run([*command, "sandbox", "--include-managed-config", "--permission-profile", ":workspace", "--",
+                              sys.executable, "-I", "-c", AUTO_LOG_MIGRATION_PROBE, str(candidate)],
+                            cwd=candidate.parent, capture_output=True, text=True, check=False, timeout=90)
+    if result.returncode:
+        raise ValueError(f"The isolated CSV migration check could not run: {_clip(result.stderr, 600)}")
+    evidence = json.loads(result.stdout)
+    if set(evidence) != {"ordinary_migration_preserved_rows", "legacy_append_injected", "both_rows_preserved"}:
+        raise ValueError("The isolated CSV migration check did not report all outcomes")
+    return evidence
+
+
+def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, reviewer_name=CODE_REVIEWER, *, initial_feedback=None):
     if is_manual_cleanup_plan(plan):
         raise ValueError("Position cleanup is handled manually")
     if target not in CODE_TARGETS:
@@ -1046,7 +1124,7 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
         edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if editor_name == "claude" else
                      "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
                      "서비스 실행이나 재시작 명령은 쓰지 마세요. " + ISOLATED_IMPORT_GUIDANCE)
-        feedback = None
+        feedback = initial_feedback
         report_fields = {"summary": "string", "verification": "string"}
         evidence_instruction = (" verification에는 실제로 실행한 검증 명령과 결과를 적으세요. "
                                 "실행할 수 없는 검증은 그 이유를 적고, 계좌 식별 정보나 개별 포지션은 인용하지 마세요.")
@@ -1056,8 +1134,12 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT, "manual_cleanup_edits": "excluded"},
                     report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             else:
-                rejection = ("직전 편집이 파일을 수정하지 않아 검토할 diff가 없습니다. " if feedback.get("empty_patch") else
-                             f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. ")
+                if feedback.get("empty_patch"):
+                    rejection = "직전 편집이 파일을 수정하지 않아 검토할 diff가 없습니다. "
+                elif feedback.get("local_check"):
+                    rejection = "이 합의안의 이전 수정이 동시 기록 보존 시험에서 탈락했습니다. "
+                else:
+                    rejection = f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. "
                 edited = ask(editor_name, note + rejection + "작업 폴더의 지정 파일을 그 fix대로 고쳐 거부 사유를 해소하세요. 합의안의 목적은 유지하세요. "
                     + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
@@ -1084,6 +1166,17 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
             evidence = {"editor_report": edited, "syntax_compiled": True}
             if target == "loss_cases.py":
                 evidence["loss_report_context"] = loss_cases_review_context(root, run_id, after.lstrip("\ufeff"))
+            if target == "trading_client.py" and "def _prepare_auto_log(" in after:
+                checked = auto_log_migration_evidence(candidate)
+                if candidate.is_symlink() or candidate.read_text(encoding="utf-8") != after or set(work.iterdir()) != {candidate}:
+                    raise ValueError("The isolated CSV check changed the candidate or its workspace")
+                evidence["auto_log_migration_replay"] = checked
+                if not all(value is True for value in checked.values()):
+                    reason = f"{AUTO_LOG_MIGRATION_FAILURE}: {checked}"
+                    if attempt == CODE_REVIEW_ROUNDS:
+                        raise ValueError(reason)
+                    feedback = {"local_check": True, "reason": reason, "fix": AUTO_LOG_MIGRATION_FIX}
+                    continue
             verdict = ask(reviewer_name, note + f"{editor}가 작성한 diff를 합의안과 대조해 검토하세요. 동작이 요청과 일치하고 회귀 위험이 "
                           "통제되며 실제 거래, 자격증명, 명령 실행, 배포·검토 우회와 무관할 때만 "
                           "decision에 APPROVE를 반환하세요. 검증 근거가 부족하면 REJECT를 반환하세요. "
@@ -1440,13 +1533,14 @@ def review(root, result, strategy_path, pending_path):
         record_code_change(root, run_id, target, final["code_change"], author if solo else CODE_EDITOR, author if solo else CODE_REVIEWER)
 
 
-def record_code_change(root, run_id, target, plan, editor, reviewer, *, previous_rejection=None):
+def record_code_change(root, run_id, target, plan, editor, reviewer, *, previous_rejection=None, initial_feedback=None):
     discussion = root / "discussion"
     outcome = {"run_id": run_id, "file": target, "plan": plan}
     if previous_rejection is not None:
         outcome["previous_rejection"] = previous_rejection
     try:
-        outcome.update(status="pushed", **apply_code_change(root, run_id, target, plan, editor_name=editor, reviewer_name=reviewer))
+        outcome.update(status="pushed", **apply_code_change(root, run_id, target, plan, editor_name=editor, reviewer_name=reviewer,
+                                                           initial_feedback=initial_feedback))
     except Exception as error:
         outcome.update(status="rejected", error=f"{type(error).__name__}: {error}"[:1500])
         if isinstance(error, CodeReviewRejected):
@@ -1471,14 +1565,17 @@ def retry_scope_rejection(root, run_id):
     retryable = {"ValueError: Position cleanup is handled manually",
                  f"ValueError: Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines (0)"}
     reason = rejected["error"]
-    local_stop = reason in retryable or reason.startswith("ValueError: The editor returned no source changes.")
+    migration_stop = rejected["file"] == "trading_client.py" and reason.startswith(f"ValueError: {AUTO_LOG_MIGRATION_FAILURE}:")
+    local_stop = reason in retryable or reason.startswith("ValueError: The editor returned no source changes.") or migration_stop
     if (any(item["run_id"] != run_id for item in (original, critique, final, rejected))
             or original["author"] != "Claude" or critique["author"] != "GPT" or critique["independent_cross_review"] is not True
             or rejected["status"] != "rejected" or not local_stop or rejected["file"] != final["code_target"].strip()
             or rejected["plan"] != final["code_change"] or is_manual_cleanup_plan(rejected["plan"])
             or read_json(root / STRATEGY_FILE).get("source_run") != run_id):
-        raise ValueError("Only the current independently agreed plan stopped by the earlier scope or empty-patch check can be retried")
-    return record_code_change(root, run_id, rejected["file"], rejected["plan"], CODE_EDITOR, CODE_REVIEWER, previous_rejection=reason)
+        raise ValueError("Only the current independently agreed plan stopped by a retryable local check can be retried")
+    feedback = {"local_check": True, "reason": reason, "fix": AUTO_LOG_MIGRATION_FIX} if migration_stop else None
+    return record_code_change(root, run_id, rejected["file"], rejected["plan"], CODE_EDITOR, CODE_REVIEWER,
+                              previous_rejection=reason, initial_feedback=feedback)
 
 
 def funded_holdout_inventory_snapshot(root, slot):
