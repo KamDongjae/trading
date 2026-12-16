@@ -642,7 +642,7 @@ def direction_research_evidence(calibrated):
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                    "factorized_probability_blend", "expanded_exact_training"):
+                    "factorized_probability_blend", "expanded_exact_training", "post_funding_event"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -810,7 +810,7 @@ def compact_paper_decision(paper):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                                     "factorized_probability_blend", "expanded_exact_training")))
+                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4073,6 +4073,53 @@ def btc_factor_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
+def post_funding_event_snapshot(directory, parent):
+    path = directory / "score_entry_binance_candle_post_funding_event.json"
+    source = f"results/{path.name}"
+    try:
+        report = read_json(path)
+        plan = report["plan"]
+        prior = directory / "score_entry_binance_candle_joint_candidate_depth_replay.json"
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["sources"]["candidate_depth_sha256"] != sha256(prior.read_bytes()).hexdigest()
+                or any(report[key] != parent[key] for key in fields)
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]
+                or any(not plan["latest_training_exit_kst"] < row["signal_at"] or row["paid_at"] >= row["signal_at"]
+                       or (row["signed_strength"] >= 0.) != (row["verdict"] == "LONG") for row in plan["candidates"])):
+            return {"source": source, "status": "source_mismatch"}
+        summary = {"source": source, "status": report["status"], "training_proxy_clocks": plan["training_proxy_clocks"],
+                   "reserved_clocks": len(plan["candidates"])}
+        if report["status"] != "historical_validation":
+            return summary
+        proof, coverage = report["evidence"], report["funding_coverage"]
+        adaptive = proof["adaptive_six_hours"]
+        if (coverage["missing_exact"] or coverage["required_contract_clocks"] != summary["reserved_clocks"]
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])
+                or any(row["latest_prior_settlement_kst"] is not None and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                       for row in adaptive["transitions"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
+            return {"source": source, "status": "source_mismatch"}
+        matches = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
+
+        def score_summary(model):
+            return {**{key: model[key] for key in ("price_hits", "funded", "without_best_trade") if key in model},
+                    "months_that_remove_55_and_profit": [month for month, result in model.get("omit_each_month", {}).items()
+                                                        if not result["funded"]["meets_55_and_positive_net_in_this_sample"]]}
+
+        comparisons = {cohort: {"by_arm": tested["by_arm"], "by_regime": tested["by_regime"],
+                                "at_cut": {cut: {"model": score_summary(arms["model"]),
+                                                 "by_regime_and_side": {key: score_summary(row) for key, row in arms.get("by_regime_and_side", {}).items()},
+                                                 "matched": {name: {key: result[key] for key in matches}
+                                                 for name, result in arms["matched"].items()}} for cut, arms in tested["at_cut"].items()}}
+                       for cohort, tested in proof["independent"].items()}
+        return {**summary, "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
+                "opportunity_clocks": adaptive["opportunity_clocks"],
+                "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -4125,6 +4172,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_input_drift": break_even_followup_snapshot(root, report, break_even, "regime_input_drift"),
                 "factorized_probability_blend": break_even_followup_snapshot(root, report, break_even, "factorized_probability_blend"),
                 "expanded_exact_training": break_even_followup_snapshot(root, report, break_even, "expanded_exact_training"),
+                "post_funding_event": post_funding_event_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
