@@ -136,6 +136,7 @@ RETURN_REVIEW_FOCUS = (
     "funded_calibration에서는 가격 방향과 비용을 넘길 확률을 2025년 정산으로 각각 보정합니다. 2026년 원래 컷 성과와 같은 거래 수 비교를 구분하세요. "
     "monthly_funded에서는 매월 초까지 끝난 정산만으로 점수를 보정합니다. 과거 월에 확정한 컷의 실제 진입 수와 단순 55점 성과를 구분하세요. "
     "extreme_2026은 기존 교차 검증과 겹치지 않는 급등·급락 4시간 구간입니다. 55점 미만의 후보 전체 결과는 진단에만 사용하세요. "
+    "loss_risk에서는 비용 차감 후 6% 이상 손실 위험을 진입 전 자료로 예측합니다. 같은 거래 수 비교와 55점 컷을 유지한 결과를 구분하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -442,6 +443,18 @@ def direction_research_evidence(calibrated):
             section["extreme_2026"] = {**{key: extreme[key] for key in ("source", "coverage", "funding_coverage")},
                 "by_method_side_and_regime": {method: {side: {state: extreme_result(floors) for state, floors in states.items()}
                    for side, states in sides.items()} for method, sides in extreme["by_method_side_and_regime"].items()}}
+        risk = cross.get("loss_risk", {})
+        if risk.get("status") == "historical_validation":
+            def loss_risk_result(row):
+                return {"funded": paid(row["selected"]["funded"]), "large_net_losses": row["selected"]["large_net_losses"],
+                        **{key: row[key] for key in ("net_delta_pct_points", "losses_avoided", "large_losses_avoided", "passes", "vs_calibrated_score")
+                           if key in row}}
+            section["loss_risk"] = {"source": risk["source"], "large_loss_net_pct": risk["large_loss_net_pct"],
+                "prior_rule_contexts": sorted(risk["candidate_rules"]), "independent": {cohort: {side: {state: {
+                    "at_original_trade_count": {method: loss_risk_result(row) for method, row in item["original_55_monthly_trade_count"].items()},
+                    "risk_veto_at_55": {cut: loss_risk_result(row) for cut, row in item["risk_veto_with_55_floor"].items()}}
+                    for state, item in states.items() if item["available"]} for side, states in sides.items()}
+                    for cohort, sides in risk["independent"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -2442,6 +2455,26 @@ def cross_section_extreme_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_loss_risk_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_cross_section_loss_risk.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        archives = {"funded_calibration_sha256": "score_entry_binance_candle_cross_section_funded_calibration.json",
+                    "cross_section_2025_exact_sha256": "score_entry_binance_candle_cross_section_2025_exact.json",
+                    "extreme_2026_sha256": "score_entry_binance_candle_cross_section_extreme_2026.json"}
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        score_digest = sha256(json.dumps(report["sealed_scores_2026"], sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if report["sources"] != expected or any(report[key] != parent[key] for key in fields) or score_digest != report["scores_sha256"]:
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "large_loss_net_pct", "independent", "candidate_rules")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2462,6 +2495,7 @@ def cross_section_direction_snapshot(root, paper):
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
                 "extreme_2026": cross_section_extreme_snapshot(root, report, digest),
+                "loss_risk": cross_section_loss_risk_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

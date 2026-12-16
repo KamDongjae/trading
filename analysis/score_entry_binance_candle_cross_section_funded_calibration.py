@@ -67,21 +67,26 @@ def price_earlier(earlier, hashes, settings):
     return books, report
 
 
-def combined_books(earlier, later, quotes, leaders, year_2025, report):
+def combined_books(earlier, later, quotes, leaders, year_2025, report, *, additional_later=None, extra_receipts=(),
+                   supplemental=None, extra_fields=()):
     before = pd.concat(year_2025.values(), ignore_index=True)
     after = pd.concat([REF.PARSE(pd.DataFrame(choices["wide"])) for choices in later["plan"].values()], ignore_index=True)
     after = after.loc[after.probability.ge(FLOOR) & after.cohort.eq(REF.SEPARATE)]
+    if additional_later is not None:
+        after = pd.concat([after, additional_later.loc[additional_later.probability.ge(FLOOR)]], ignore_index=True)
     paid_2025 = cross.depth.leaders.receipt_rows([*earlier["new_exact_receipts"], *report["new_exact_receipts"]])
-    paid_2026 = cross.depth.leaders.receipt_rows([row for item in (quotes, leaders, later) for row in item["new_exact_receipts"]])
+    paid_2026 = cross.depth.leaders.receipt_rows([*(row for item in (quotes, leaders, later) for row in item["new_exact_receipts"]), *extra_receipts])
     # Load only the exact nominated historical contracts, and only fully closed candles available at their original signal time.
     identities = pd.concat([before, after], ignore_index=True)[[*REF.CLOCK, "contract", "ticker"]].drop_duplicates(REF.KEYS)
-    features = STUDY.FRESH.score_features(identities, identities.iloc[:0][REF.CLOCK], since=cross.VALIDATION)
-    inputs = features.set_index(REF.KEYS)[list(TECHNICAL)]
+    features = STUDY.FRESH.score_features(identities, identities.iloc[:0][REF.CLOCK], since=cross.VALIDATION, supplemental=supplemental)
+    fields = [*TECHNICAL, *extra_fields]
+    inputs = features.set_index(REF.KEYS)[fields]
     books = []
     for plan, receipts in ((before, paid_2025), (after, paid_2026)):
         rows = plan.merge(receipts, on=REF.KEYS, validate="one_to_one", how="left").join(inputs, on=REF.KEYS, validate="one_to_one")
-        if not rows[[*TECHNICAL, "price_sign", "long_net_pct", "short_net_pct"]].notna().all(axis=None):
-            raise ValueError("Every candidate must have exact quote/funding evidence and a closed feature vector")
+        missing = rows[[*fields, "price_sign", "long_net_pct", "short_net_pct"]].isna().sum()
+        if missing.any():
+            raise ValueError(f"Missing exact receipts or closed candidate features: {missing[missing.gt(0)].to_dict()}")
         long = rows.verdict.eq("LONG")
         native = rows.price_up_probability.where(long, rows.price_down_probability)
         net = rows.long_net_pct.where(long, rows.short_net_pct)
