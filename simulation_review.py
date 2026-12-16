@@ -4153,11 +4153,17 @@ def post_funding_alternatives_snapshot(directory, parent):
                        or row["verdict"] != row["fixed_side"] or row["cut"] != plan["admission_cut"] for row in adaptive["actions"])
                 or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
             return {"source": source, "status": "source_mismatch"}
-        comparisons = {cohort: {method: {**{key: tested[key] for key in ("switched", "fixed_price_hits", "trial_price_hits", "on_switched_clocks",
-                                                                         "net_losses_at_least_8_pct", "leave_contract_out_still_55_and_profit")},
-                        "same_clock": {key: tested["matched"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}}
-                        for method, tested in variants.items()} for cohort, variants in proof["independent"].items()}
-        return {**summary, "comparisons": comparisons, "adaptive_six_hours": {"paid": adaptive["positions"]["paid"],
+        def summarize(variants):
+            fields = ("switched", "fixed_price_hits", "trial_price_hits", "on_switched_clocks", "net_losses_at_least_8_pct",
+                      "largest_contract", "top_five_contract_share_pct", "leave_contract_out_still_55_and_profit")
+            return {method: {**{key: tested[key] for key in fields if key in tested},
+                    "same_clock": {key: tested["matched"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}}
+                    for method, tested in variants.items()}
+
+        return {**summary, "comparisons": {cohort: summarize(variants) for cohort, variants in proof["independent"].items()},
+                "all_clocks": summarize(proof.get("all_clocks", {})),
+                "by_regime_side": {context: summarize(variants) for context, variants in proof.get("by_regime_side", {}).items()},
+                "adaptive_six_hours": {"paid": adaptive["positions"]["paid"],
                 "opportunity_clocks": adaptive["opportunity_clocks"],
                 "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):

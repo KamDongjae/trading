@@ -140,7 +140,9 @@ def compare(control, trial):
     matched = SEVERITY.robust_comparison(control, trial)
     return {"matched": matched, "fixed_price_hits": int(control.direction_hit.sum()), "trial_price_hits": int(trial.direction_hit.sum()),
             "switched": int(changed.sum()), "on_switched_clocks": SEVERITY.outcome(control.loc[changed], trial.loc[changed]),
-            "largest_contract": risk.iloc[0].to_dict() if len(risk) else {}, "net_losses_at_least_8_pct": int(trial.net_pct.le(DEEP_LOSS).sum()),
+            "largest_contract": {"contract": risk.index[0], "n": int(risk.iloc[0]["size"]), "sum_net_pct": float(risk.iloc[0]["sum"])} if len(risk) else {},
+            "top_five_contract_share_pct": float(100. * risk["size"].head(5).sum() / len(trial)) if len(trial) else None,
+            "net_losses_at_least_8_pct": int(trial.net_pct.le(DEEP_LOSS).sum()),
             "leave_contract_out_still_55_and_profit": len(omitted) >= MIN_CONFIRMATION_MONTHS and all(item["meets_55_and_positive_net_in_this_sample"] for item in omitted.values())}
 
 
@@ -162,7 +164,10 @@ def run():
     frames = {name: SEVERITY.admission_frames(offered[FIXED], offered[name]) for name in METHODS}
     # Compare the fixed 45-point hypothesis without trying a new score cut on the same outcomes.
     adaptive = ARCHIVE.observe(frames, "post_funding_alternatives", cross_calendar=False, cuts=(CUT,))
-    evidence = {"independent": summaries, "adaptive_six_hours": adaptive, "incomplete_clocks": len(incomplete)}
+    evidence = {"independent": summaries, "all_clocks": {name: compare(control, rows) for name, rows in paid.items()},
+                "by_regime_side": {f"{state}/{side}": {name: compare(control.loc[index], rows.loc[index]) for name, rows in paid.items()}
+                                   for (state, side), index in control.groupby(["market_regime", "verdict"]).groups.items()},
+                "adaptive_six_hours": adaptive, "incomplete_clocks": len(incomplete)}
     write_json(OUT, {**report, "status": "incomplete_pricing" if incomplete or coverage["missing_exact"] else "historical_validation",
                     "funding_coverage": coverage, "new_exact_receipts": [*report.get("new_exact_receipts", []), *new],
                     "evidence": evidence, "evidence_sha256": STUDY.proof_hash(evidence),
