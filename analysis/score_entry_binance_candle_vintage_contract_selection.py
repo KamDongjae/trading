@@ -141,9 +141,12 @@ def compare(fixed, candidate):
     priced = fixed.net_pct.notna() & candidate.net_pct.notna()
     previous, trial = fixed.loc[priced], candidate.loc[priced]
     result = vintage.matched(previous, trial)
-    changed = trial.contract.ne(previous.contract)
-    proof = {"offered_clocks": len(candidate), "exact_clocks": len(trial), "different_contracts": int(changed.sum()),
-             "same_contract_clocks": int((~changed).sum()),
+    new_contract = trial.contract.ne(previous.contract)
+    new_side = trial.verdict.ne(previous.verdict)
+    changed = new_contract | new_side
+    proof = {"offered_clocks": len(candidate), "exact_clocks": len(trial), "different_contracts": int(new_contract.sum()),
+             "same_contract_clocks": int((~new_contract).sum()), "different_directions": int(new_side.sum()),
+             "different_actions": int(changed.sum()),
              "net_delta_on_changed_clocks_pct_points": float((trial.net_pct - previous.net_pct).loc[changed].sum()),
              "actual_direction_hit_change": int(trial.direction_hit.sum() - previous.direction_hit.sum())}
     return {**result, **proof, "passes": bool(priced.all() and changed.any() and result["passes"])}
