@@ -2133,14 +2133,22 @@ def independent_price_direction_snapshot(root, paper):
                 or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
             return {"source": source, "status": "source_mismatch"}
         reserved = Counter(row["cohort"] for row in report["plan"]["clocks"])
+        admissions = {cohort: {arm: Counter({"LONG": 0, "SHORT": 0}) for arm in ("trial", "fixed")} for cohort in reserved}
+        for row in report["plan"]["forecasts"]:
+            for arm, score, side in (("trial", "probability", "verdict"), ("fixed", "fixed_score", "fixed_side")):
+                if row[score] >= report["score_floor"]:
+                    admissions[row["cohort"]][arm][row[side]] += 1
         settled = {}
         for cohort, states in report.get("by_calendar", {}).items():
             settled[cohort] = {state: {**{key: row[key] for key in ("scored_clocks", "priced_clocks", "trial_admitted", "fixed_admitted",
                                                                    "missing_trial_admissions", "missing_fixed_admissions")},
-                                       **{arm: {key: row[arm][key] for key in ("funded_at_55", "actual_price_accuracy_pct")}
+                                       "same_count_and_cost_at_55": {key: row["same_count_and_cost_at_55"][key] for key in (
+                                           "positions_per_arm", "net_delta_pct_points", "losses_avoided", "omit_each_month")},
+                                       **{arm: {key: row[arm][key] for key in ("funded_at_55", "actual_price_accuracy_pct", "loss_reason_at_55")}
                                           for arm in ("trial", "fixed")}}
                                for state, row in states.items()}
-        return {"source": source, "status": report["status"], "reserved_by_cohort": dict(reserved), "funded_by_cohort": settled}
+        return {"source": source, "status": report["status"], "reserved_by_cohort": dict(reserved),
+                "admitted_sides_by_cohort": admissions, "funded_by_cohort": settled}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
