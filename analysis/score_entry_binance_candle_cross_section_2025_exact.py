@@ -38,10 +38,9 @@ def reproduce(plan, choices, control):
             raise ValueError("Reproduce the previously sealed 2026 candidate ranks using the same 2024 fit")
 
 
-def prepare(book, previous, observed):
+def original_fit(book, previous, states):
     _, baseline, registered = REF.registered_models()
     reserved, original = REF.verified_plan(book, registered, baseline)
-    states = STUDY.PAYOFF.funded.market_history(observed, start=cross.START)
     panel, _ = cross.dense.closed_features(original.iloc[[-1]], label_from=cross.START, label_before=cross.VALIDATION,
                                            supplemental=cross.measurements, include_price_ratio=True)
     early = cross.design(panel, states)
@@ -49,7 +48,12 @@ def prepare(book, previous, observed):
     if len(early) != parent["rows_2024"] or early.complete_at.max().isoformat() != parent["latest_fit_exit_kst"]:
         raise ValueError("Use the original 2024 candidate training population and cutoff")
     print("Training the original 2024 cross-section on", len(early), "contract windows", flush=True)
-    fitted = cross.fit(early)
+    return reserved, cross.fit(early), {"rows_2024": len(early), "latest_fit_exit_kst": early.complete_at.max().isoformat()}
+
+
+def prepare(book, previous, observed):
+    states = STUDY.PAYOFF.funded.market_history(observed, start=cross.START)
+    reserved, fitted, fit_note = original_fit(book, previous, states)
     annual = calendar(states)
     check = reserved.drop_duplicates(["block_start", "market_regime"])
     joint = pd.concat([annual, check], ignore_index=True)
@@ -61,8 +65,7 @@ def prepare(book, previous, observed):
     reproduce(check, offers, previous)
     plans = {side: RECORD(rows.loc[rows.cohort.eq(ANNUAL)].sort_values("signal_at"), cross.FIELDS) for side, rows in offers.items()}
     return {"plan": plans, "seal_sha256": STUDY.proof_hash(plans), "reserved_clocks": RECORD(annual, [*REF.CLOCK, "cohort"]),
-            "training": {"rows_2024": len(early), "latest_fit_exit_kst": early.complete_at.max().isoformat(),
-                         "checked_later_2026_clocks": len(check), "available_2025_clock_count": len(annual),
+            "training": {**fit_note, "checked_later_2026_clocks": len(check), "available_2025_clock_count": len(annual),
                          "screened_2025_contract_clocks": int(tape.cohort.eq(ANNUAL).sum())}}
 
 

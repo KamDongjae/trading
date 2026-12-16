@@ -40,6 +40,7 @@ ISOLATED_IMPORT_GUIDANCE = (
 # 한쪽만 응답하면 그쪽이 작성·검토를 별도 세션으로 나눠 단독 진행(기준·3배 상한·1000줄 제한 그대로),
 # 독립 교차 검토가 없었다는 사실을 로그·결과 파일에 기록. 양쪽이 다시 응답하면 다음 회차부터 자동 복귀.
 AGENT_PROBE_TIMEOUT = 300
+PROPOSAL_REVIEW_TIMEOUT = 600
 FINAL_REVIEW_TIMEOUT = 300
 FINAL_REVIEW_RETRY_TIMEOUT = 180
 AGENT_STATUS_FILE = "agent_status.json"
@@ -134,6 +135,7 @@ RETURN_REVIEW_FOCUS = (
     "같은 모델의 exact_2025는 분봉 체결가와 펀딩으로 다시 검증한 결과입니다. 2025년 실제 정산으로 정한 컷은 2026년 성과와 월별 민감도를 함께 확인하세요. "
     "funded_calibration에서는 가격 방향과 비용을 넘길 확률을 2025년 정산으로 각각 보정합니다. 2026년 원래 컷 성과와 같은 거래 수 비교를 구분하세요. "
     "monthly_funded에서는 매월 초까지 끝난 정산만으로 점수를 보정합니다. 과거 월에 확정한 컷의 실제 진입 수와 단순 55점 성과를 구분하세요. "
+    "extreme_2026은 기존 교차 검증과 겹치지 않는 급등·급락 4시간 구간입니다. 55점 미만의 후보 전체 결과는 진단에만 사용하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -432,6 +434,14 @@ def direction_research_evidence(calibrated):
                 "by_side_and_regime": {side: {state: monthly_result(row) for state, row in states.items()}
                                        for side, states in lab["by_side_and_regime"].items()}}
                 for method, lab in monthly["independent"].items()}}
+        extreme = cross.get("extreme_2026", {})
+        if extreme.get("status") == "settled":
+            def extreme_result(floors):
+                return {"at_55": paid(floors["0.550"]["funded"]), "nominated": paid(floors["0.000"]["funded"]),
+                        "price_direction_hits_at_55": floors["0.550"]["direction_hits"], "passes": floors["0.550"]["passes"]}
+            section["extreme_2026"] = {**{key: extreme[key] for key in ("source", "coverage", "funding_coverage")},
+                "by_method_side_and_regime": {method: {side: {state: extreme_result(floors) for state, floors in states.items()}
+                   for side, states in sides.items()} for method, sides in extreme["by_method_side_and_regime"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -485,7 +495,7 @@ def review_result_evidence(result):
         },
         "rank_depth_observation": {key: rank_depth[key] for key in ("status", "observed_at_kst", "overall") if key in rank_depth},
         "direction_research_evidence": direction_research_evidence(calibrated),
-        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime", "policy_admissions_by_calendar",
+        "research_index": {name: {key: record[key] for key in ("source", "status", "passes_both_calendars_by_regime",
                                                                "contract_shortlist", "raw_4h_loss_breakdown", "prior_gate_diagnostics")
                                   if key in record}
                            for name, record in calibrated.items() if isinstance(record, dict) and "source" in record},
@@ -538,6 +548,40 @@ def return_review_basis(result):
             "observer_revision": observer["revision"], "observer_status": observer.get("status"),
             "adaptive_block_kst": joint.get("adaptive_thresholds", {}).get("block_kst"),
             **{field: overall[field] for field in fields if field in overall}}
+
+
+def proposal_review_evidence(payload, *, short=False):
+    result = payload["result"]
+    account = payload["auto_entry_losses"]
+    compact = final_review_evidence({**payload, "claude": {}, "gpt": {}})["result"]
+    compact.update({key: result[key] for key in ("engine", "p_up_max", "take_profit_pct", "split") if key in result})
+    loss = result.get("loss_cases") or {}
+    evidence = compact["loss_cases"]
+    evidence.update({key: loss[key] for key in ("feature_medians", "feature_buckets", "filter_candidates", "filter_note",
+                                                "by_month", "by_hour_kst", "repeat_tickers") if key in loss})
+    detail_limit = 2 if short else 6
+
+    def samples(data, keys):
+        return {key: data[key][:detail_limit] if isinstance(data[key], list) else data[key] for key in keys if key in data}
+
+    evidence.update(samples(loss, ("worst_cases", "touch_recovered_worst")))
+    if "model_5x" in evidence:
+        model = loss["model_5x"]
+        evidence["model_5x"].update(samples(model, ("classification_changes", "matched_account_examples", "account_model_mismatches",
+                                                 "account_model_mismatch_key_misses")))
+    if "account_refresh" in loss:
+        evidence["account_refresh"] = loss["account_refresh"]
+    trimmed_account = {key: value[:detail_limit] if isinstance(value, list) else value for key, value in account.items()}
+    return {"result": compact, "auto_entry_losses": trimmed_account}
+
+
+def propose_review(author, instruction, payload, fields):
+    try:
+        return ask(author, instruction, proposal_review_evidence(payload), fields, timeout=PROPOSAL_REVIEW_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"Proposal timed out for {payload['result']['run_id']}; retrying the saved backtest with fewer examples", flush=True)
+        return ask(author, instruction + " 손실 분석과 제안은 수치 근거 중심으로 간결하게 적으세요.",
+                   proposal_review_evidence(payload, short=True), fields, timeout=PROPOSAL_REVIEW_TIMEOUT)
 
 
 def finalize_review(author, instruction, payload, fields):
@@ -959,7 +1003,7 @@ def review(root, result, strategy_path, pending_path):
         prior_breaches = read_json(breach_path) if breach_path.exists() else []
         loss_evidence, breaches = collect_auto_entry_losses(root, datetime.now(KST), prior_breaches)
         write_json(breach_path, breaches)
-        proposal = ask(author,
+        proposal = propose_review(author,
                        note + RETURN_REVIEW_FOCUS + "활성 기준은 첫 후보입니다. 분할 손익, 거래 수, 청산율, 낙폭을 비교해 "
                        "개선안을 제시하세요. 과거 성과의 한계와 데이터 종료일도 고려하세요. "
                        "metrics의 pnl, h1, h2, worst는 달러 손익(총합, 전반기, 후반기, 최악월), "
@@ -2377,6 +2421,27 @@ def cross_section_monthly_funded_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_extreme_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_cross_section_extreme_2026.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        archives = {"funded_calibration_sha256": "score_entry_binance_candle_cross_section_funded_calibration.json",
+                    "cross_section_2025_exact_sha256": "score_entry_binance_candle_cross_section_2025_exact.json"}
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        evidence = {key: report[key] for key in ("clocks", "plan")}
+        if (report["sources"] != expected or any(report[key] != parent[key] for key in fields)
+                or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "coverage", "funding_coverage", "by_method_side_and_regime")
+                                      if key in report}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2396,6 +2461,7 @@ def cross_section_direction_snapshot(root, paper):
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
+                "extreme_2026": cross_section_extreme_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
