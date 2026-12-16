@@ -193,7 +193,7 @@ def verify(scored):
     return results
 
 
-def adaptive_replay(incumbent, trial):
+def adaptive_replay(incumbent, trial, *, use_earlier_same_calendar=False):
     if not incumbent[REF.KEYS].equals(trial[REF.KEYS]):
         raise ValueError("Replay each adaptive decision against its original paid market window")
     leaders = rank.nomination.leaders(trial).copy()
@@ -210,7 +210,7 @@ def adaptive_replay(incumbent, trial):
     output, decisions = {}, []
     for cohort, offers in leaders.groupby("cohort", sort=True):
         held = offers.sort_values("signal_at")
-        earlier = leaders.loc[leaders.cohort.ne(cohort)]
+        earlier = leaders if use_earlier_same_calendar else leaders.loc[leaders.cohort.ne(cohort)]
         selected, final = [], {}
         for (side, regime), windows in held.groupby(["verdict", "market_regime"], sort=True):
             status = {}
@@ -219,11 +219,13 @@ def adaptive_replay(incumbent, trial):
             cadence = pd.Timedelta(hours=policy.REVIEW_HOURS)
             updated = history.available_at.dt.floor(cadence) + cadence
             stale = (history.signal_at + policy.LOOKBACK).dt.floor(cadence) + cadence
-            reviews = set(signal_blocks).union(updated, stale)
+            history_events = set(updated).union(stale)
+            reviews = set(signal_blocks).union(history_events)
             for review_at in sorted(block for block in reviews if REF.START <= block <= windows.review_at.max()):
                 known = history.loc[history.available_at.lt(review_at)].sort_values("signal_at")
                 previous = status
-                status = policy.next_state(cross.RECORD(known, fields), status, review_at)
+                if not status or review_at in history_events or status["status"] == "confirmation_failed":
+                    status = policy.next_state(cross.RECORD(known, fields), status, review_at)
                 proposed = signal_blocks.get(review_at)
                 if proposed is None:
                     continue
@@ -239,9 +241,11 @@ def adaptive_replay(incumbent, trial):
                     "status": status["status"], "cut": status["cut"], "prior_status_at_exact_review_time": previous.get("status"),
                     "considered_signals": len(proposed), "admitted": approvals})
             final[f"{side}/{regime}"] = status["status"]
-        accepted = held.loc[selected]
+        accepted = (held.loc[selected].sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
+                    .drop_duplicates("signal_at"))
         output[cohort] = {"opportunities": len(held), "position_results": BASE.performance(accepted), "last_review_by_side_and_regime": final}
-    return {"cadence_hours": policy.REVIEW_HOURS, "cut_choices": list(policy.CUTS), "calendars": output, "decisions": decisions}
+    return {"cadence_hours": policy.REVIEW_HOURS, "cut_choices": list(policy.CUTS), "calendars": output, "decisions": decisions,
+            "use_earlier_same_calendar": use_earlier_same_calendar}
 
 
 def main():

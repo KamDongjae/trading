@@ -92,16 +92,16 @@ def fit_proxy(training, held, reserved):
     return {"training": training_proof, "proxy_forecasts": cross.RECORD(current, [*REF.KEYS, *METHODS, "prior_trend", "trend_rejected"])}
 
 
-def forecasts(book, reserved, parent, hashes):
-    if CACHE.is_file():
-        old = json.loads(CACHE.read_bytes())
+def forecasts(book, reserved, parent, hashes, *, cache=CACHE):
+    if cache.is_file():
+        old = json.loads(cache.read_bytes())
         if old["sources"] == hashes and STUDY.proof_hash(old["proof"]) == old["proof_sha256"]:
             return old["proof"]
     train, held = nominee.panels(book, reserved, parent, supplemental=measurements, extras=FEATURES, market_fields=MARKET_FIELDS)
     print("Learning continuation and reversal on", len(train), "earlier closed contract windows", flush=True)
     with threadpool_limits(limits=2):
         proof = fit_proxy(train, held, reserved)
-    write_json(CACHE, {"sources": hashes, "proof": proof, "proof_sha256": STUDY.proof_hash(proof)})
+    write_json(cache, {"sources": hashes, "proof": proof, "proof_sha256": STUDY.proof_hash(proof)})
     return proof
 
 

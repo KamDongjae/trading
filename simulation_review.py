@@ -593,6 +593,9 @@ def direction_research_evidence(calibrated):
         followthrough = cross.get("trend_followthrough", {})
         if followthrough.get("status") == "historical_validation":
             section["trend_followthrough"] = followthrough
+        followthrough_extension = cross.get("followthrough_extension", {})
+        if followthrough_extension.get("status") in {"settled", "incomplete_pricing"}:
+            section["followthrough_extension"] = followthrough_extension
         result["cross_section_direction"] = section
     return result
 
@@ -746,6 +749,8 @@ def compact_paper_decision(paper):
         cross_summary["nominee_direction"] = nominee_direction
     if followthrough := cross.get("trend_followthrough"):
         cross_summary["trend_followthrough"] = followthrough
+    if followthrough_extension := cross.get("followthrough_extension"):
+        cross_summary["followthrough_extension"] = followthrough_extension
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2976,11 +2981,66 @@ def nominee_direction_snapshot(root, parent, ranking, study="nominee_direction")
                     "score_strength_agreement": stats["score_strength_agreement"]}
                     for state, stats in row["paired_price_direction"].items() if stats["same_instrument_signals"]},
                     "at_55": {side: {"fixed_funded": states["all"]["fixed_at_55"]["funded"], "trial_funded": states["all"]["trial_at_55"]["funded"],
+                                     "same_count": {key: states["all"]["matched_at_55"][key]
+                                                    for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")},
                                      "passed_regimes": [state for state, item in states.items() if state != "all" and item["passes"]]}
                               for side, states in row["trade_policy_at_55"].items()}}
         return {"source": source, "status": report["status"], "training": proof["training"], "calibration": calibration,
                 "independent": policies, "adaptive_replay": {key: adaptive[key] for key in ("cadence_hours", "cut_choices", "calendars")},
                 **({"failed_extreme_audit": proof["failed_extreme_audit"]} if "failed_extreme_audit" in proof else {})}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def followthrough_extension_snapshot(root, parent, earlier):
+    path = root / "results" / "score_entry_binance_candle_followthrough_extension.json"
+    source = path.relative_to(root).as_posix()
+    if earlier.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        source_bytes = (root / earlier["source"]).read_bytes()
+        report = read_json(path)
+        status = report["status"]
+        if status not in {"settled", "incomplete_pricing"}:
+            return {"source": source, "status": status}
+        frozen = report["frozen"]
+        prior = json.loads(source_bytes)
+        expected = {**prior["sources"], "trend_followthrough_sha256": sha256(source_bytes).hexdigest()}
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        coverage = report["funding_coverage"]
+        if (report["sources"] != expected or any(report[key] != parent[key] for key in settings)
+                or (status == "settled") != (coverage["missing_exact"] == 0)
+                or sha256(json.dumps(frozen, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        result = {"source": source, "status": status, "extension_clock_count": report["extension_clock_count"],
+                  "funding_coverage": {key: coverage[key] for key in ("required_contract_clocks", "new_exact", "reused_exact", "missing_exact")}}
+        if status == "incomplete_pricing":
+            return result
+        evidence = report["independent"]
+        if sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["independent_sha256"]:
+            return {"source": source, "status": "source_mismatch"}
+        policies = ("adaptive_replay", "adaptive_rolling_earlier_settlements")
+        if any(item["latest_known_settlement_kst"] is not None and item["latest_known_settlement_kst"] >= item["review_at_kst"]
+               for policy in policies for item in evidence.get(policy, {}).get("decisions", ())):
+            return {"source": source, "status": "source_mismatch"}
+        method = "trend_and_failed_breakout"
+        outcomes = {}
+        for cohort, row in evidence["by_method"][method].items():
+            stats = row["paired_price_direction"]["all"]
+            sensitivity = evidence["robustness"][method][cohort]
+            outcomes[cohort] = {"same_contracts": stats["same_instrument_signals"], "aligned_scores": stats["score_strength_agreement"],
+                "original_price_hits": stats["reference"]["gross_direction_hits"], "revised_price_hits": stats["trial"]["gross_direction_hits"],
+                "net_delta_pct_points": stats["net_delta_pct_points"], "without_best_switch_pct_points": sensitivity["without_best_switch_pct_points"],
+                "month_omissions_preserve_gains": all(entry["net_delta_pct_points"] > 0 and entry["price_hits_added"] > 0
+                                                       for entry in sensitivity["omit_each_month"].values()),
+                "at_55": {side: {"baseline": group["all"]["fixed_at_55"]["funded"], "revised": group["all"]["trial_at_55"]["funded"],
+                                "passed_regimes": [state for state, detail in group.items() if state != "all" and detail["passes"]]}
+                          for side, group in row["trade_policy_at_55"].items()}}
+        if raw_short := evidence.get("registered_raw_short"):
+            result["registered_raw_short"] = {**{key: raw_short[key] for key in ("revision", "mode", "side", "regime", "cut")},
+                "by_calendar": {cohort: {key: row[key] for key in ("funded", "direction_hits", "passes")}
+                                for cohort, row in raw_short["by_calendar"].items()}}
+        return {**result, "independent": outcomes, **{key: evidence[key]["calendars"] for key in policies if key in evidence}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -3211,6 +3271,7 @@ def cross_section_direction_snapshot(root, paper):
         digest = sha256(material).hexdigest()
         analog = context_analog_snapshot(root, report, digest)
         rank = pair_rank_snapshot(root, report, digest)
+        followthrough = nominee_direction_snapshot(root, report, rank, "trend_followthrough")
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
@@ -3228,7 +3289,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
-                "trend_followthrough": nominee_direction_snapshot(root, report, rank, "trend_followthrough"),
+                "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension_snapshot(root, report, followthrough),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
