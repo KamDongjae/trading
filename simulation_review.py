@@ -3,6 +3,7 @@
 import argparse
 import ast
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 from hashlib import sha256
 import json
@@ -196,19 +197,24 @@ NO_CROSS_REVIEW = "독립 교차 검토 없음(단독 운영: 작성과 검토�
 
 def probe_agents(discussion, run_id):
     """[2026-12-09 사용자 요청] 양쪽 참여 가능 여부 확인. 미응답(5분)·CLI 오류면 불참으로 본다."""
-    status = {}
-    for name in ("claude", "codex"):
+    def probe(name):
         started = datetime.now(KST)
+        effort = {"reasoning_effort": "low"} if name == "codex" else {}
         try:
-            ask(name, "참여 확인용 질문입니다. ok 필드에 'ok'라고만 답하세요.", {}, {"ok": "string"},
-                timeout=AGENT_PROBE_TIMEOUT)
+            answer = ask(name, "참여 확인용 질문입니다. ok 필드에 'ok'라고만 답하세요.", {}, {"ok": "string"},
+                         timeout=AGENT_PROBE_TIMEOUT, **effort)
+            if answer["ok"].strip().casefold() != "ok":
+                raise ValueError("Unexpected health probe response")
         except subprocess.TimeoutExpired:
-            status[name] = {"available": False, "error": f"{AGENT_PROBE_TIMEOUT}초 미응답"}
+            result = {"available": False, "error": f"{AGENT_PROBE_TIMEOUT}초 미응답"}
         except Exception as error:
-            status[name] = {"available": False, "error": f"{type(error).__name__}: {error}"[:500]}
+            result = {"available": False, "error": f"{type(error).__name__}: {error}"[:500]}
         else:
-            status[name] = {"available": True}
-        status[name]["seconds"] = round((datetime.now(KST) - started).total_seconds(), 1)
+            result = {"available": True}
+        return name, {**result, "seconds": round((datetime.now(KST) - started).total_seconds(), 1)}
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        status = dict(workers.map(probe, ("claude", "codex")))
     up = [name for name in ("claude", "codex") if status[name]["available"]]
     mode = "collab" if len(up) == 2 else (f"solo:{up[0]}" if up else "none")
     record = {"run_id": run_id, "checked_at": datetime.now(KST).isoformat(timespec="seconds"),
