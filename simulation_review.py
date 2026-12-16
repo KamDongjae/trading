@@ -537,6 +537,45 @@ def review_result_evidence(result):
     return {**result, "binance_funded_four_hour_paper": summary}
 
 
+def compact_paper_decision(paper):
+    def pick(row, keys):
+        return {key: row[key] for key in keys if key in row}
+
+    result = pick(paper, ("source", "status", "observed_at_kst", "same_review_slot", "full_results_file", "hold_hours", "win_floor",
+                          "fee_per_side", "slippage_per_side", "all_official_observations", "cross_section_forward_paper", "independent_holdout_inventory"))
+    model = paper.get("calibrated_liquid_universe", {})
+    joint = model.get("joint_direction_shadow", {})
+    raw = joint.get("raw_price_direction_observer", {})
+    direction = model.get("direction_research_evidence", {})
+    cross = direction.get("cross_section_direction", {})
+    cross_summary = pick(cross, ("source", "training", "earlier_rules", "funding_coverage", "exact_2025", "extreme_2026"))
+    cross_summary["independent"] = {cohort: {side: {state: pick(row, ("nomination_clocks", "highest_score")) | {
+        "at_55": pick(row["at_55"], ("funded", "native_funded", "new_price_direction_hits", "old_price_direction_hits", "passes"))}
+        for state, row in states.items()} for side, states in sides.items()} for cohort, sides in cross.get("independent", {}).items()}
+    calibration = cross.get("funded_calibration", {})
+    cross_summary["funded_calibration"] = pick(calibration, ("source", "rules", "independent_forecast_error")) | {
+        "independent_at_55": {method: {side: {state: pick(row, ("funded", "gross_direction_hits", "passes"))
+                        for state, row in states.items()} for side, states in sides.items()}
+                        for method, sides in calibration.get("independent_at_55", {}).items()}}
+    monthly = cross.get("monthly_funded", {})
+    cross_summary["monthly_funded"] = pick(monthly, ("source",)) | {"independent": {name: {
+        "admitted_by_prior_rules": method["admitted_by_prior_rules"], "by_side_and_regime": {side: {state: pick(row, (
+           "funded_at_55", "adaptive_only", "covered_clocks", "months_that_remove_improvement")) for state, row in states.items()}
+           for side, states in method["by_side_and_regime"].items()}} for name, method in monthly.get("independent", {}).items()}}
+    risk = cross.get("loss_risk", {})
+    cross_summary["loss_risk"] = pick(risk, ("source", "large_loss_net_pct", "prior_rule_contexts")) | {
+        "all_regimes_same_count": {cohort: {side: sides["all"]["at_original_trade_count"] for side, sides in methods.items()}
+                                   for cohort, methods in risk.get("independent", {}).items()}}
+    result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
+        "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
+            "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
+        "direction_research_evidence": {**pick(direction, ("candidate_depth",)), "cross_section_direction": cross_summary,
+            "native_direction": pick(direction.get("native_direction", {}), ("source", "actual_earlier_price_profiles"))},
+        "research_index": {name: pick(row, ("source", "status", "passes_both_calendars_by_regime"))
+                           for name, row in model.get("research_index", {}).items()}}
+    return result
+
+
 def final_review_evidence(payload, *, short=False):
     result = payload["result"]
     proposal = payload["claude"]
@@ -556,6 +595,8 @@ def final_review_evidence(payload, *, short=False):
                                                     "realized_loss_count", "unrealized_loss_count") if key in account}
     basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
                                           "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
+    if "binance_funded_four_hour_paper" in basis:
+        basis["binance_funded_four_hour_paper"] = compact_paper_decision(basis["binance_funded_four_hour_paper"])
     basis["loss_cases"] = loss_summary
     original = {key: proposal[key] for key in ("proposal", "loss_analysis", "cut", "entry_rule", "rule_trial") if key in proposal}
     original["auto_entry_losses"] = account_summary
