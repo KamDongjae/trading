@@ -649,7 +649,7 @@ def direction_research_evidence(calibrated):
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                    "vintage_contract_selection", "refitted_candidate_pool"):
+                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -825,7 +825,7 @@ def compact_paper_decision(paper):
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
                                      "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                                      "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                                     "vintage_contract_selection", "refitted_candidate_pool")))
+                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -5129,6 +5129,44 @@ def refitted_candidate_pool_snapshot(directory, parent, earlier):
         return {"source": source, "status": "not_available"}
 
 
+def replacement_loss_risk_snapshot(directory, parent, expanded):
+    name = "score_entry_binance_candle_replacement_loss_risk.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        prefix = "score_entry_binance_candle_"
+        files = {key: directory / f"{prefix}{key}.json" for key in (
+            "refitted_candidate_pool", "cross_section_funded_calibration", "cross_section_2025_exact")}
+        encoded = {key: path.read_bytes() for key, path in files.items()}
+        base = json.loads(encoded["refitted_candidate_pool"])
+        refs = {**base["sources"], **{files[key].name: sha256(blob).hexdigest() for key, blob in encoded.items()}}
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                  "hold_minutes", "score_floor")
+        proof = report["evidence"]
+        controls = expanded["broader_paid_win_upper_bound"]["all"]["fully_verified_clocks"]
+        digest = sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        checks = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "deep_losses_avoided", "passes")
+        if (report["status"] != "historical_validation" or expanded["status"] != "historical_validation"
+                or refs != report["sources"] or any(report[key] != parent[key] for key in fields)
+                or digest != report["evidence_sha256"] or proof["latest_fit_receipt_kst"] >= "2026-01-01T00:00:00"
+                or proof["scored_candidate_actions"] > proof["offered_candidate_actions"]
+                or any(row["fixed_budget"]["trial"]["n"] != controls for row in proof["results"]["all"].values())):
+            return {"source": source, "status": "source_mismatch"}
+        result = {}
+        for scope, candidates in proof["results"].items():
+            result[scope] = {mode: {"covered_original_clocks": row["covered_original_clocks"],
+                "fixed_budget": {key: row["fixed_budget"][key] for key in (*checks, "different_actions", "actual_direction_hit_change")},
+                "selective_55": {key: row["selective_55"][key] for key in checks},
+                "fixed_fraction_diagnostic": {fraction: {key: item[key] for key in checks}
+                    for fraction, item in row["fixed_fraction_diagnostic"].items()}} for mode, row in candidates.items()}
+        return {"source": source, "status": report["status"], "earlier_fit_positions": proof["earlier_fit_positions"],
+                "scored_candidate_actions": proof["scored_candidate_actions"],
+                "candidate_win_estimate_max": proof["candidate_win_estimate_max"], "results": result,
+                "readback_of_previous_large_replacement_losses": proof["readback_of_previous_large_replacement_losses"]}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5240,6 +5278,7 @@ def cross_section_direction_snapshot(root, paper):
         capacity = capacity_cut_replay_snapshot(directory, report, vintage_cost)
         capacity_confirmation = capacity_confirmation_snapshot(directory, report, capacity)
         vintage_contracts = vintage_contract_selection_snapshot(directory, report, capacity_confirmation)
+        refitted_pool = refitted_candidate_pool_snapshot(directory, report, vintage_contracts)
         severity = severity_direction_snapshot(root, report, admission)
         break_even = direction_overlay_snapshot(root, report, severity, "funded_break_even_curve")
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
@@ -5298,7 +5337,8 @@ def cross_section_direction_snapshot(root, paper):
                 "admission_order_fit": admission_order_fit_snapshot(directory, report, vintage_cost),
                 "capacity_confirmation": capacity_confirmation,
                 "vintage_contract_selection": vintage_contracts,
-                "refitted_candidate_pool": refitted_candidate_pool_snapshot(directory, report, vintage_contracts),
+                "refitted_candidate_pool": refitted_pool,
+                "replacement_loss_risk": replacement_loss_risk_snapshot(directory, report, refitted_pool),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
