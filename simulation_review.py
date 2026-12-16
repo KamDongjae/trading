@@ -633,7 +633,7 @@ def direction_research_evidence(calibrated):
         early_minutes = cross.get("two_minute_direction", {})
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
-        for key in ("funding_repricing", "closed_minute_path"):
+        for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -800,7 +800,7 @@ def compact_paper_decision(paper):
     if admission_walk := cross.get("admission_walk"):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("severity_direction", "range_short_transfer", "two_minute_direction",
-                                     "funding_repricing", "closed_minute_path")))
+                                     "funding_repricing", "closed_minute_path", "funded_break_even_curve")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3442,23 +3442,30 @@ def direction_overlay_snapshot(root, parent, severity, study, *, metadata=None):
         report = read_json(path)
         evidence = report["evidence"]
         expanded = evidence.get("expanded_prior_year", {})
+        frozen = evidence.get("frozen_2025_validation", {})
+        checks = [*evidence["training"], *expanded.get("training", []), *frozen.get("training", [])]
+        if frozen:
+            checks.append(frozen)
         settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         if (report["status"] != "historical_validation"
                 or report["sources"] != {**sources, "move_size_replay_sha256": sha256(previous).hexdigest()}
                 or any(report[key] != parent[key] for key in settings)
                 or any(report[key] != value for key, value in metadata.items())
                 or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
-                or any(fit["latest_prior_settlement_kst"] >= fit["frozen_at_kst"]
-                       for fit in (*evidence["training"], *expanded.get("training", [])))):
+                or any(fit["latest_prior_settlement_kst"] >= fit["frozen_at_kst"] for fit in checks)):
             return {"source": source, "status": "source_mismatch"}
         replays = dict(evidence["adaptive_six_hours"])
-        if expanded:
+        supplemental = expanded or frozen.get("proof")
+        if supplemental:
             fit_sources = {"exact_2025_sha256": "score_entry_binance_candle_cross_section_2025_exact.json",
                            "range_short_sha256": "score_entry_binance_candle_range_short_transfer.json"}
-            if any(expanded["sources"][key] != sha256(path.with_name(name).read_bytes()).hexdigest()
+            if any(supplemental["sources"][key] != sha256(path.with_name(name).read_bytes()).hexdigest()
                    for key, name in fit_sources.items()):
                 return {"source": source, "status": "source_mismatch"}
+        if expanded:
             replays["expanded_2026"] = expanded["adaptive_2026"]
+        if frozen:
+            replays["frozen_2026"] = frozen["adaptive_six_hours"]
         adaptive = {}
         for cohort, tested in replays.items():
             if (len(tested["actions"]) != tested["positions"]["paid"]["n"]
@@ -3472,6 +3479,7 @@ def direction_overlay_snapshot(root, parent, severity, study, *, metadata=None):
             matched = result["at_55_equal_month_regime_side_count"]
             overall = matched["all"]
             return {"direction_same_contract": result["direction_same_contract"],
+                **{key: result[key] for key in ("funded_probability_brier", "at_55_before_matching_loss_breakdown") if key in result},
                 "at_55_equal_counts": {key: overall[key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
                 "months_that_remove_improvement": [month for month, row in overall["omit_each_month"].items()
                                                    if row["net_delta_pct_points"] <= 0. or row["losses_avoided"] <= 0],
@@ -3485,6 +3493,19 @@ def direction_overlay_snapshot(root, parent, severity, study, *, metadata=None):
                 **{key: summarize(expanded[key])
                    for key in ("walk_2025", "original_prior_frozen_2026", "frozen_2026", "expanded_vs_original_prior")},
                 "adaptive_2026": adaptive.pop("expanded_2026")}
+        if frozen:
+            transitions = []
+            for event in frozen["adaptive_six_hours"]["transitions"]:
+                rule = event["rule"]
+                if rule is None:
+                    continue
+                transitions.append({**{key: event[key] for key in ("regime", "side", "status", "review_at_kst")},
+                    **{key: rule[key] for key in ("model", "cut", "trained_at_kst")},
+                    "training_paid": rule["training"]["funded"], "confirmation_paid": rule.get("forward", {}).get("funded"),
+                    "failed_checks": rule.get("confirmation_checks", {}).get("failed_checks", [])})
+            result["frozen_2025_validation"] = {"fit_count": frozen["fit_count"], "frozen_at_kst": frozen["frozen_at_kst"],
+                "methods": {name: summarize(row) for name, row in frozen["comparisons"].items()},
+                "adaptive_six_hours": {**adaptive.pop("frozen_2026"), "rule_transitions": transitions}}
         return result
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
@@ -3744,6 +3765,7 @@ def cross_section_direction_snapshot(root, paper):
                 "funding_repricing": direction_overlay_snapshot(root, report, severity, "funding_repricing"),
                 "closed_minute_path": direction_overlay_snapshot(root, report, severity, "closed_path",
                                                                  metadata={"input_minutes": 60, "bin_minutes": 5}),
+                "funded_break_even_curve": direction_overlay_snapshot(root, report, severity, "funded_break_even_curve"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
