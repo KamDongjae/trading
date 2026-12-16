@@ -642,7 +642,7 @@ def direction_research_evidence(calibrated):
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                    "factorized_probability_blend", "expanded_exact_training", "post_funding_event"):
+                    "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -810,7 +810,7 @@ def compact_paper_decision(paper):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event")))
+                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4258,6 +4258,37 @@ def post_funding_event_snapshot(directory, parent, *, confirmation=False):
         return {"source": source, "status": "not_available"}
 
 
+def vintage_rank_transfer_snapshot(directory, parent):
+    name = "score_entry_binance_candle_vintage_rank_transfer.json"
+    source = f"results/{name}"
+    refs = ("verification/binance_2022_signed_direction_replay_2026-12-16.json", "verification/binance_december_2023_four_hour_replay.json",
+            "score_entry_binance_candle_funded_regime_payoff_2024.json", "score_entry_binance_candle_funded_directional_calibration.json",
+            "score_entry_binance_candle_funded_extreme_direction_pair_training.json")
+    try:
+        report = read_json(directory / name)
+        proof = report["evidence"]
+        fields = ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation" or any(report[key] != parent[key] for key in fields)
+                or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in refs}
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(not row["latest_earlier_settlement_kst"] < row["fit_before_kst"] == f"{year}-01-01T00:00:00"
+                       for year, row in proof["annual_walk"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        annual = {year: {"training_labels": row["training_labels"], "test_labels": row["test_labels"],
+                         "score_ranks_available": row["score_ranks_available"],
+                         "frozen_rules": {method: {cell: rule for cell, rule in rules.items() if rule is not None}
+                                          for method, rules in row["frozen_rules"].items()},
+                         "outcomes": {method: {"portfolio": tested["portfolio"],
+                                                "same_count": {key: tested["same_count"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")},
+                                                "qualified_contexts": [cell for cell, result in tested["by_context"].items() if result["qualifies"]]}
+                                      for method, tested in row["outcomes"].items()}}
+                  for year, row in proof["annual_walk"].items()}
+        return {"source": source, "status": report["status"], "coverage": proof["coverage"], "annual_walk": annual,
+                "contexts_qualifying_in_both_2025_and_2026": proof["contexts_qualifying_in_both_2025_and_2026"]}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -4311,6 +4342,7 @@ def cross_section_direction_snapshot(root, paper):
                 "factorized_probability_blend": break_even_followup_snapshot(root, report, break_even, "factorized_probability_blend"),
                 "expanded_exact_training": break_even_followup_snapshot(root, report, break_even, "expanded_exact_training"),
                 "post_funding_event": post_funding_event_snapshot(directory, report),
+                "vintage_rank_transfer": vintage_rank_transfer_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
