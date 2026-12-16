@@ -645,7 +645,8 @@ def direction_research_evidence(calibrated):
                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
                     "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction", "local_price_paths",
                     "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
-                    "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage"):
+                    "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage",
+                    "absolute_cut_walk"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -817,7 +818,7 @@ def compact_paper_decision(paper):
                                      "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction", "local_price_paths",
                                      "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
                                      "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds",
-                                     "cross_section_long_coverage")))
+                                     "cross_section_long_coverage", "absolute_cut_walk")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4553,6 +4554,56 @@ def cross_section_long_coverage_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def absolute_cut_walk_snapshot(directory, parent):
+    name = "score_entry_binance_candle_absolute_cut_walk.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        proof = report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                 "hold_minutes", "score_floor")
+        names = tuple(f"score_entry_binance_candle_{key}.json" for key in DIRECTION_TRAINING_REFERENCES)
+        expected_sources = {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in names}
+        if (report["status"] != "historical_validation" or report["cadence_hours"] != 6 or any(report[key] != parent[key] for key in terms)
+                or report["sources"] != expected_sources
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        replay = {}
+        for scope, modes in proof["replays"].items():
+            excluded = None if scope == "chronological" else scope
+            replay[scope] = {}
+            for mode, result in modes.items():
+                actions, transitions = result["actions"], result["transitions"]
+                calendar_mismatch = excluded is not None and any(row["cohort"] != excluded for row in actions)
+                if (result["excluded_feedback_calendar"] != excluded or calendar_mismatch
+                        or len(actions) != result["scopes"]["all"]["adaptive"]["paid"]["n"]
+                        or any(row["sealed_review_at"] >= row["signal_at"] or not row["selected_at"]
+                               or row["selected_at"] > row["sealed_review_at"] or row["probability"] < row["active_cut"]
+                               or row["active_cut"] not in report["candidate_cuts"] for row in actions)
+                        or (mode == "await_independent_confirmation" and any(not row["confirmed_at"]
+                            or not row["selected_at"] < row["confirmed_at"] <= row["sealed_review_at"] for row in actions))
+                        or any(row["latest_available_receipt_kst"] and row["latest_available_receipt_kst"] >= row["review_at_kst"]
+                               for history in transitions.values() for row in history)):
+                    return {"source": source, "status": "source_mismatch"}
+                states = {label: sorted({event["status"] for event in events}) for label, events in transitions.items()}
+                measures = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
+                replay[scope][mode] = {"rule_states_seen": states, "rule_confirmations": {
+                    label: [{key: event[key] for key in ("review_at_kst", "status", "cut", "confirmation")}
+                            for event in events if "confirmation" in event]
+                    for label, events in transitions.items() if any("confirmation" in event for event in events)}, "scopes": {
+                    regime: {"fixed_55": row["fixed_55"], "adaptive": row["adaptive"],
+                             "same_count_by_month_regime_side": {key: row["same_count_by_month_regime_side"][key] for key in measures}}
+                    for regime, row in result["scopes"].items()}}
+        parity = [row for cuts in proof["rank_matched_same_raw_cutoff"].values() for row in cuts.values() if row["positions_per_arm"]]
+        return {"source": source, "status": report["status"], "scope": report["scope"], "candidate_cuts": report["candidate_cuts"],
+                "prior_candidates": proof["prior_2025_candidates"], "independent_candidates": proof["independent_2026_candidates"],
+                "rank_matched_nonempty_comparisons": len(parity),
+                "rank_matched_exact_ties": sum(row["losses_avoided"] == 0 and abs(row["net_delta_pct_points"]) < 1.e-10 for row in parity),
+                "replays": replay}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -4704,6 +4755,7 @@ def cross_section_direction_snapshot(root, paper):
                 "peer_tail_direction": direction_context_snapshot(directory, report, "peer_tail_direction"),
                 "cross_section_fresh_holds": cross_section_fresh_holds_snapshot(directory, report),
                 "cross_section_long_coverage": cross_section_long_coverage_snapshot(directory, report),
+                "absolute_cut_walk": absolute_cut_walk_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
