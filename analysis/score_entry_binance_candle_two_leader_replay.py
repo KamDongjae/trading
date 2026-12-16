@@ -82,9 +82,13 @@ def candidates(plan, family):
     return current.loc[current.nominated], RAW.FOUR.top(current, ["probability"])
 
 
+def receipt_rows(records):
+    rows = pd.DataFrame(records, columns=PAID)
+    return rows.assign(signal_at=pd.to_datetime(rows.signal_at, format="ISO8601"))
+
+
 def exact_receipts(plan, book, observed, fee, slip):
-    existing = pd.DataFrame(book["new_exact_receipts"], columns=PAID)
-    existing["signal_at"] = pd.to_datetime(existing.signal_at, format="ISO8601")
+    existing = receipt_rows(book["new_exact_receipts"])
     watched = plan[[f"{family}_probability" for family in FAMILIES]].max(axis=1).ge(TARGET) | plan.cohort.eq(REF.STRICT)
     requested = plan.loc[plan.signal_at.isin(plan.loc[watched, "signal_at"])]
     missing = ~pd.MultiIndex.from_frame(requested[REF.KEYS]).isin(pd.MultiIndex.from_frame(existing[REF.KEYS]))
@@ -140,6 +144,7 @@ def compare(control, challenge, cut):
 def missed_opportunities(offered, original):
     outcomes = {key: 0 for key in ("opposite_on_same_contract", "same_side_on_other_contract", "opposite_on_other_contract",
                                    "neither_contract_profitable", "unpriced_pair")}
+    overlapping = {key: 0 for key in ("opposite_on_same_contract", "same_side_on_other_contract", "opposite_on_other_contract")}
     eligible = original.loc[original.probability.ge(TARGET)]
     losses = eligible.loc[eligible.long_net_pct.where(eligible.verdict.eq("LONG"), eligible.short_net_pct).le(0.)]
     choices = dict(iter(offered.groupby("signal_at")))
@@ -148,23 +153,28 @@ def missed_opportunities(offered, original):
         direction = row.verdict.lower()
         opposite = "short" if direction == "long" else "long"
         alternate = contracts.loc[contracts.contract.ne(row.contract)]
-        if getattr(row, f"{opposite}_net_pct") > 0.:
+        same_contract_opposite = getattr(row, f"{opposite}_net_pct") > 0.
+        other_contract_same_side = alternate[f"{direction}_net_pct"].gt(0.).any()
+        other_contract_opposite = alternate[f"{opposite}_net_pct"].gt(0.).any()
+        overlapping["opposite_on_same_contract"] += int(same_contract_opposite)
+        overlapping["same_side_on_other_contract"] += int(other_contract_same_side)
+        overlapping["opposite_on_other_contract"] += int(other_contract_opposite)
+        if same_contract_opposite:
             bucket = "opposite_on_same_contract"
         elif contracts[["long_net_pct", "short_net_pct"]].isna().any(axis=None):
             bucket = "unpriced_pair"
-        elif alternate[f"{direction}_net_pct"].gt(0.).any():
+        elif other_contract_same_side:
             bucket = "same_side_on_other_contract"
-        elif alternate[f"{opposite}_net_pct"].gt(0.).any():
+        elif other_contract_opposite:
             bucket = "opposite_on_other_contract"
         else:
             bucket = "neither_contract_profitable"
         outcomes[bucket] += 1
-    return {"registered_trades": len(eligible), "settled_losses": len(losses), **outcomes}
+    return {"registered_trades": len(eligible), "settled_losses": len(losses),
+            "exclusive_opportunities_direction_first": outcomes, "opportunities_allowing_overlap": overlapping}
 
 
-def settle(report, plan, book):
-    priced, coverage, exact = exact_receipts(plan, book, pd.Timestamp(report["observed_at_kst"]),
-                                             report["fee_per_side"], report["slippage_per_side"])
+def summarize(priced, earlier_rule):
     results = {}
     for calendar, rows in priced.groupby("cohort"):
         results[calendar] = {}
@@ -176,12 +186,11 @@ def settle(report, plan, book):
                      "price_rerank_at_55": compare(original, other, TARGET),
                      "hourly_rerank_at_55": compare(hourly_control, hourly_other, TARGET),
                      "hourly_rerank_vs_registered_at_55": compare(original, hourly_other, TARGET)}
-            if state in report["earlier_rule"]:
-                stats["earlier_price_rule"] = compare(original, other, report["earlier_rule"][state]["floor"])
+            if state in earlier_rule:
+                stats["earlier_price_rule"] = compare(original, other, earlier_rule[state]["floor"])
             results[calendar][state] = stats
         print(calendar, {key: row["funded"] if "funded" in row else row for key, row in results[calendar]["all"].items()}, flush=True)
-    status = "settled" if not coverage["missing_contracts"] else "incomplete_pricing"
-    write_json(OUT, {**report, "status": status, "funding_coverage": coverage, "new_exact_receipts": exact, "by_calendar": results})
+    return results
 
 
 def main():
@@ -197,8 +206,15 @@ def main():
     if report["earlier_rule"] != earlier["rules_from_2025"]:
         raise ValueError("The independent test must retain the rule selected before these settlements")
     plan = verified_plan(report, original, sources)
-    if report["status"] != "settled":
-        settle(report, plan, book)
+    if report["status"] == "settled":
+        carried = receipt_rows([*book["new_exact_receipts"], *report["new_exact_receipts"]])
+        priced = plan.merge(carried, on=REF.KEYS, how="left", validate="one_to_one")
+    else:
+        priced, coverage, exact = exact_receipts(plan, book, pd.Timestamp(report["observed_at_kst"]),
+                                                 report["fee_per_side"], report["slippage_per_side"])
+        report = {**report, "status": "settled" if not coverage["missing_contracts"] else "incomplete_pricing",
+                  "funding_coverage": coverage, "new_exact_receipts": exact}
+    write_json(OUT, {**report, "by_calendar": summarize(priced, report["earlier_rule"])})
 
 
 if __name__ == "__main__":

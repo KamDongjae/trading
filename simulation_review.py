@@ -116,6 +116,7 @@ RETURN_REVIEW_FOCUS = (
     "hourly_price_prior에서는 가격 방향 학습에 쓴 2024년 시간봉과 2025년 비용 보정, 2026년 정산 결과를 구분하세요. "
     "hourly_prior_nomination_calibration은 과거 가격 방향 보정에 두 후보 종목을 쓴 비교입니다. "
     "two_leader_replay에서는 실제 가격으로 확인한 대체 종목의 수익 기회와 진입 전 점수로 다시 고른 결과를 구분하세요. "
+    "opportunities_allowing_overlap은 한 손실에 여러 대안이 흑자였을 때 각각 포함합니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
