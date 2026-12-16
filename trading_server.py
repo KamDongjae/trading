@@ -6883,6 +6883,10 @@ def check_loss_adds():
         initial = pos.get('initial_margin', 0)
         if pos.get('loss_added') or not math.isfinite(initial) or initial <= 0 or pos['amount'] <= 0:
             continue
+        # [2026-12-17] 바이낸스 자동 숏은 검증된 백테스트(3배·48h·+48% 익절, 중간 손절·물타기 없음)와 같게 물타기 제외
+        if (pos.get('exchange') == 'binance' and pos.get('position_type') == 'short'
+                and pos.get('entry_source') == 'auto'):
+            continue
         if balance < initial * (1 + pos['leverage'] * FEE_RATE):
             continue
         mark = _pos_current_price(ticker, pos)

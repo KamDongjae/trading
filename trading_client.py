@@ -4785,7 +4785,8 @@ class TradingClient:
                     if best >= AUTO_TRAIL_ACT_PCT and gain <= best - AUTO_TRAIL_GIVE_PCT:
                         exit_hit = True
                         info['close_reason'] = f"수익유지(최대 {best:.1f}% → {gain:.1f}%)"
-            stop = float(info.get('stop', 0) or 0)
+            # [2026-12-17] 바이낸스 자동 숏은 가격 손절 없음(열려 있는 포지션 포함) — 1년 백테스트 327건: 20% 손절 시 +$837 → +$442
+            stop = 0 if info.get('ex') == 'binance' and info.get('side') == 'short' else float(info.get('stop', 0) or 0)
             if not exit_hit and stop > 0 and p and p.get('entry_price', 0) > 0 and p.get('current_price', 0) > 0:
                 ep, cp = p['entry_price'], p['current_price']
                 gain = ((ep - cp) / ep if p.get('position_type') == 'short' else (cp - ep) / ep) * 100

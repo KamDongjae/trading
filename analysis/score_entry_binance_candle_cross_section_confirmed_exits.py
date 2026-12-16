@@ -61,12 +61,13 @@ def simulate(bars, minutes, side, atr, *, confirmed=None, hard_stop=None, **reci
     return fixed
 
 
-def seed_funding(rows, paths, observed):
+def seed_funding(rows, paths, observed, *, cache=CACHE):
     files = ("binance_direction_pair_stop_funding.json", "binance_universe_protective_exit_funding.json",
              "binance_prefill_exit_funding.json", "binance_funded_expanded_entry_exit_events.json")
-    seeded = json.loads(CACHE.read_bytes()) if CACHE.is_file() else {}
-    for name in files:
-        path = CACHE.with_name(name)
+    seeded = json.loads(cache.read_bytes()) if cache.is_file() else {}
+    for path in (CACHE, *(CACHE.with_name(name) for name in files)):
+        if path == cache:
+            continue
         if path.is_file():
             for key, value in json.loads(path.read_bytes()).items():
                 seeded.setdefault(key, value)
@@ -98,7 +99,7 @@ def seed_funding(rows, paths, observed):
                 continue
             if np.isclose(exact["all_in_net_pct"], row.net_pct, atol=1.e-9, rtol=0.):
                 seeded[key] = events
-    write_json(CACHE, seeded)
+    write_json(cache, seeded)
 
 
 def compare(book, candidate, baseline):
