@@ -32,6 +32,7 @@ SCORES = ("fixed_side", "fixed_score", "verdict", "probability", "price_up_proba
 KEYS = ["signal_at", "contract"]
 FIELDS = [*CLOCK, "cohort", "contract", "ticker", "original_side", *SCORES]
 PARSE = STUDY.CALIBRATION.history.intervals
+CATALOG = paper.ROOT / "history_binance/_symbols.json"
 
 
 def registered_models():
@@ -148,6 +149,9 @@ def verified_plan(report, price, baseline):
             or not np.allclose(rated[["price_up_probability", "price_down_probability", "price_flat_probability"]].sum(axis=1), 1., atol=1.e-10, rtol=0.)
             or not rated.verdict.eq(np.where(rated.price_up_probability.ge(rated.price_down_probability), "LONG", "SHORT")).all()):
         raise ValueError("The price direction must agree with the sealed strength on every replayed clock")
+    exchange_symbols = {entry["coin"]: symbol for symbol, entry in json.loads(CATALOG.read_bytes()).items()}
+    if not rated.ticker.map(exchange_symbols).eq(rated.contract).all():
+        raise ValueError("The minute quote lookup must resolve every ticker to its sealed USD-M contract")
     return clocks, rated
 
 
@@ -188,9 +192,9 @@ def main():
     opts = parser.parse_args()
     expanded, baseline, price = registered_models()
     report = json.loads(OUT.read_bytes()) if OUT.is_file() else seal(expanded, baseline, price)
-    if opts.seal_only:
+    if opts.seal_only or report["status"] == "settled":
         verified_plan(report, price, baseline)
-    elif report["status"] != "settled":
+    else:
         settle(report, price, baseline)
 
 
