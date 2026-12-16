@@ -20,11 +20,14 @@ class ReviewContextTest(unittest.TestCase):
                         "status": "historical_validation", "range_transfer_short_at_55": {"pooled_direction": {"n": 3, "wins": 0}}}
         up_short = {"source": "results/score_entry_binance_candle_up_short_variance_extension.json", "status": "historical_validation",
                     "guarded": {"n": 2, "wins": 0}, "confirmation_passed": False}
+        local_veto = {"source": "results/score_entry_binance_candle_local_veto_pending_confirmation.json",
+                      "status": "historical_validation", "combined": {"range": {"passes": False}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
                      "cross_section_direction": {"older": old_study, "contract_direction_replay": confirmation,
-                                                 "up_short_variance_extension": up_short}}}}
+                                                 "up_short_variance_extension": up_short,
+                                                 "local_veto_pending_confirmation": local_veto}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -38,10 +41,12 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(cross["study_index"]["older"], {"source": old_study["source"], "status": old_study["status"]})
         self.assertEqual(cross["contract_direction_replay"], confirmation)
         self.assertEqual(cross["up_short_variance_extension"], up_short)
+        self.assertEqual(cross["local_veto_pending_confirmation"], local_veto)
         short_model = short["result"]["binance_funded_four_hour_paper"]["calibrated_liquid_universe"]
         short_cross = short_model["direction_research_evidence"]["cross_section_direction"]
         self.assertEqual(short_cross["contract_direction_replay"], confirmation)
         self.assertEqual(short_cross["up_short_variance_extension"], up_short)
+        self.assertEqual(short_cross["local_veto_pending_confirmation"], local_veto)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
