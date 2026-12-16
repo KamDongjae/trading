@@ -313,7 +313,7 @@ def exchange_clock():
 
 
 def refresh():
-    with ThreadPoolExecutor(max_workers=1) as observers:
+    with ThreadPoolExecutor(max_workers=2) as observers:
         return refresh_hour(observers)
 
 
@@ -323,6 +323,15 @@ def calibrated_paper_review(signal, catalog, frames, exchange_symbols=None):
     try:
         return calibrated.refresh(signal, catalog, frames, exchange_clock, exchange_symbols=exchange_symbols)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
+        return {"status": "unavailable", "detail": str(error)}
+
+
+def cross_section_paper_review(source):
+    try:
+        import score_entry_binance_candle_cross_section_paper as cross_section
+
+        return cross_section.refresh(source, exchange_clock)
+    except (EOFError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, requests.RequestException, sqlite3.Error) as error:
         return {"status": "unavailable", "detail": str(error)}
 
 
@@ -376,6 +385,7 @@ def refresh_hour(observers):
         except (KeyError, OSError, RuntimeError, ValueError, requests.RequestException) as error:
             info = {"status": "source_unavailable", "failure": str(error)}
         calibrated_review = observers.submit(calibrated_paper_review, *calibrated_source)
+        cross_section_review = observers.submit(cross_section_paper_review, calibrated_source)
         latest = db.execute("""SELECT * FROM movement_signal WHERE revision=? AND published_at IS NULL AND fill_at>?
                             ORDER BY signal_at DESC LIMIT 1""", (plan["metadata"]["revision"], kst_now().isoformat())).fetchone()
         if latest is not None:
@@ -438,6 +448,9 @@ def refresh_hour(observers):
     calibrated = calibrated_review.result()
     report["calibrated_liquid_universe_paper"] = {key: calibrated[key] for key in (
         "status", "detail", "scan", "published_before_fill", "settled_with_funding") if key in calibrated}
+    cross_section = cross_section_review.result()
+    report["cross_section_paper"] = {key: cross_section[key] for key in (
+        "status", "detail", "scan", "observed_at_kst", "published_clocks", "independent_contract_receipts") if key in cross_section}
     write_json(REPORT, report)
     if cached is not None:
         try:

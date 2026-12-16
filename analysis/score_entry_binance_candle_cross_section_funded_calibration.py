@@ -126,15 +126,25 @@ def regularized_adjustment(rows, label, anchor, with_volatility):
     return fitted.x
 
 
-def forecast(known, offered, method):
+def fit_adjustments(known, method):
     use_volatility = method == METHODS[1]
     correct = known.loc[known.direction_hit]
     sign_fit = regularized_adjustment(known, known.direction_hit, "original_direction", use_volatility)
     cost_fit = regularized_adjustment(correct, correct.net_pct.gt(0.), "original_hurdle", use_volatility)
+    return sign_fit, cost_fit
+
+
+def apply_adjustments(fitted, offered, method):
+    sign_fit, cost_fit = fitted
+    use_volatility = method == METHODS[1]
     features = design(offered, use_volatility)
     direction = expit(logit(offered.original_direction.clip(1.e-4, 1. - 1.e-4)) + features @ sign_fit)
     hurdle = expit(logit(offered.original_hurdle.clip(1.e-4, 1. - 1.e-4)) + features @ cost_fit)
     return offered.assign(probability=direction * hurdle, direction_probability=direction, clears_cost_given_direction=hurdle)
+
+
+def forecast(known, offered, method):
+    return apply_adjustments(fit_adjustments(known, method), offered, method)
 
 
 def performance(rows):

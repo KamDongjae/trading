@@ -28,13 +28,21 @@ MODES = {"earlier_scores": (), "current_breadth": LEVEL_FIELDS, "with_regime_age
          "with_projected_transition": (*LEVEL_FIELDS, *PHASE_FIELDS, *FORECAST_FIELDS)}
 
 
-def market_history(observed, *, start=START, history=None):
+def market_history(observed, *, start=START, history=None, frames=None):
     root = history if history is not None else breadth.rotation.ARCHIVE.ROOT / "history_binance"
     parts = []
     for ticker in breadth.UNIVERSE:
-        rows = breadth.hourly(ticker, root)
+        if frames is None:
+            rows = breadth.hourly(ticker, root)
+        else:
+            bars = frames.get(ticker)
+            if bars is None or bars.empty:
+                continue
+            rows = breadth.hourly_features(bars.loc[bars.index + HOUR <= observed])
         rows = rows.loc[(rows.index >= start - HOUR) & (rows.index + HOUR <= observed)]
         parts.append(rows.assign(price_matches=rows.close.notna() & rows.atr_pct.notna()).rename_axis("ts").reset_index())
+    if not parts:
+        raise ValueError("No closed Binance breadth candles are available")
     tape = pd.concat(parts, ignore_index=True)
     market = breadth.rotation.ARCHIVE.market_states(tape)
     available = tape.loc[tape.price_matches].groupby("ts").size()
