@@ -534,6 +534,38 @@ def direction_research_evidence(calibrated):
                 "independent": {cohort: {state: {name: paid(row[name]["funded"]) for name in (
                     "fixed_55", "wider_55", "earlier_unsupported_55")} for state, row in states.items()}
                     for cohort, states in data["independent"].items()}}
+        nomination = cross.get("regime_nomination", {})
+        funded_nomination = nomination.get("funded_comparison", {})
+        if funded_nomination:
+            def nomination_result(row):
+                same = row["same_clock_vs_pooled"]
+                budget = row.get("same_count_at_55", {})
+                return {"offered": row["offered"],
+                        "at_55": {arm: {"funded": paid(row[arm]["funded"]), "passes": row[arm]["passes"]}
+                                  for arm in ("trial_at_55", "restricted_at_55")},
+                        "same_count_at_55": {**{key: budget[key] for key in ("status", "positions_per_arm", "unmatched_trial", "unmatched_fixed",
+                            "net_delta_pct_points", "losses_avoided") if key in budget}, **{arm: paid(budget[arm]["funded"])
+                                  for arm in ("fixed", "trial") if arm in budget}},
+                        "same_clock": {**{key: same[key] for key in ("admitted", "same_clock_pairs", "new_nominees", "baseline_below_raw_floor",
+                                                                      "net_delta_pct_points", "losses_avoided")},
+                            **{arm: {"funded": paid(same[arm]["funded"]), "price_hits": same[arm]["gross_direction_hits"]}
+                               for arm in ("fixed", "trial")},
+                            "months_that_remove_improvement": [month for month, result in same["omit_each_month"].items()
+                                if result["net_delta_pct_points"] <= 0. or result["losses_avoided"] <= 0]}}
+
+            coverage = nomination["funding_coverage"]
+            selection = funded_nomination.get("selective_switch", {})
+            section["regime_nomination"] = {"source": nomination["source"], "funding_coverage": {key: coverage[key] for key in (
+                "required_contract_clocks", "new_exact", "reused_exact", "missing_exact")},
+                "calibration_2025": funded_nomination["calibration_2025"], "independent": {cohort: {
+                    method: {side: {state: nomination_result(row) for state, row in states.items() if row["offered"]}
+                             for side, states in sides.items()} for method, sides in methods.items()}
+                    for cohort, methods in funded_nomination["independent_by_cohort"].items()}}
+            if selection:
+                section["regime_nomination"]["selective_switch"] = {"earlier_pairs": selection["earlier_distinct_contract_pairs"],
+                    "switch_count": len(selection["switches"]), "independent_all_regimes": {cohort: {
+                        side: nomination_result(states["all"]) for side, states in sides.items()}
+                        for cohort, sides in selection["independent_by_cohort"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -645,6 +677,12 @@ def compact_paper_decision(paper):
     if lower:
         cross_summary["lower_score"] = pick(lower, ("source", "funding_coverage", "lower_2025_funded", "lower_2026_funded")) | {
             "all_regimes": {cohort: states["all"] for cohort, states in lower["independent"].items()}}
+    nomination = cross.get("regime_nomination", {})
+    if nomination:
+        cross_summary["regime_nomination"] = pick(nomination, ("source", "funding_coverage", "calibration_2025", "selective_switch")) | {
+            "independent": {cohort: {method: {side: {state: row for state, row in states.items()
+                if state == "all" or row["at_55"]["trial_at_55"]["passes"]} for side, states in sides.items()}
+                for method, sides in methods.items()} for cohort, methods in nomination["independent"].items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2677,7 +2715,7 @@ def cross_section_extreme_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
-def cross_section_scored_snapshot(root, parent, parent_digest, study, score_field, fields, *, digest_field="scores_sha256"):
+def cross_section_scored_snapshot(root, parent, parent_digest, study, score_field, fields, *, digest_field="scores_sha256", revisions=None):
     directory = root / "results"
     path = directory / f"score_entry_binance_candle_cross_section_{study}.json"
     source = path.relative_to(root).as_posix()
@@ -2687,7 +2725,7 @@ def cross_section_scored_snapshot(root, parent, parent_digest, study, score_fiel
                     "cross_section_2025_exact_sha256": "score_entry_binance_candle_cross_section_2025_exact.json",
                     "extreme_2026_sha256": "score_entry_binance_candle_cross_section_extreme_2026.json"}
         expected = {**parent["sources"], "cross_section_sha256": parent_digest,
-                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}, **(revisions or {})}
         settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         score_digest = sha256(json.dumps(report[score_field], sort_keys=True, allow_nan=False).encode()).hexdigest()
         if report["sources"] != expected or any(report[key] != parent[key] for key in settings) or score_digest != report[digest_field]:
@@ -2695,6 +2733,27 @@ def cross_section_scored_snapshot(root, parent, parent_digest, study, score_fiel
         return {"source": source, **{key: report[key] for key in ("status", *fields)}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
+
+
+def regime_nomination_snapshot(root, parent, parent_digest):
+    stem = "score_entry_binance_candle_cross_section"
+    try:
+        pooled = read_json(root / "results" / f"{stem}_paper_registration.json")
+        specialist = read_json(root / "results" / f"{stem}_regime_models_paper_registration.json")
+        if specialist["parent_revision"] != pooled["revision"]:
+            raise ValueError("Regime nominations must use the specialist's registered pooled parent")
+        report = cross_section_scored_snapshot(root, parent, parent_digest, "regime_nomination", "plan",
+                                               ("funding_coverage", "funded_comparison"), digest_field="seal_sha256",
+                                               revisions={"incumbent_paper_revision": pooled["revision"], "regime_paper_revision": specialist["revision"]})
+        funded = report.get("funded_comparison")
+        if funded and sha256(json.dumps(funded["independent_scores"], sort_keys=True, allow_nan=False).encode()).hexdigest() != funded["scores_sha256"]:
+            return {"source": report["source"], "status": "source_mismatch"}
+        switching = funded.get("selective_switch") if funded else None
+        if switching and sha256(json.dumps(switching["switches"], sort_keys=True, allow_nan=False).encode()).hexdigest() != switching["switches_sha256"]:
+            return {"source": report["source"], "status": "source_mismatch"}
+        return report
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": f"results/{stem}_regime_nomination.json", "status": "not_available"}
 
 
 def cross_section_direction_snapshot(root, paper):
@@ -2727,6 +2786,7 @@ def cross_section_direction_snapshot(root, paper):
                                                                 ("prior_rules_at_55", "independent")),
                 "lower_score": cross_section_scored_snapshot(root, report, digest, "lower_score", "plan",
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
+                "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
