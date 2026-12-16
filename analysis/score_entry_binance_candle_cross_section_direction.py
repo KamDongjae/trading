@@ -78,6 +78,14 @@ def offer(fitted, rows):
     return {side: quality.loc[quality.verdict.eq(side)].drop_duplicates("signal_at") for side in SIDES}
 
 
+def strongest_price_direction(rows, floor):
+    eligible = rows.loc[rows.probability.ge(floor)]
+    strength = eligible.price_up_probability.where(eligible.verdict.eq("LONG"), eligible.price_down_probability)
+    return (eligible.assign(chosen_price_probability=strength)
+            .sort_values(["signal_at", "chosen_price_probability", "probability", "contract"],
+                         ascending=[True, False, False, True]).drop_duplicates(["signal_at", "verdict"]))
+
+
 def stable_paid(rows, net):
     paid = observed_target(rows[net].dropna())
     months = sorted(rows.block_start.unique())

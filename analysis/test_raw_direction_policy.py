@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pandas as pd
 
 import score_entry_binance_candle_break_even_paper as break_even
+import score_entry_binance_candle_cross_section_paper as cross_paper
 import score_entry_binance_candle_raw_direction_policy as policy
 import simulation_review as review
 
@@ -49,6 +50,45 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         observed = result["TESTUSDT"]["trial"]
         self.assertEqual(observed["score"], .60)
         self.assertFalse(observed["adaptive_entry"]["eligible"])
+
+    def test_extreme_price_observation_seals_a_same_side_contract_without_admission(self):
+        self.db.executescript(cross_paper.SCHEMA)
+        signal = pd.Timestamp("2026-06-01T09:00:00")
+        sealed = signal + pd.Timedelta(minutes=2)
+        plan = {"metadata": {"revision": "parent", "registered_at_kst": "2026-05-01T09:00:00"}, "raw_models": {}}
+        raw = pd.DataFrame([
+            ("A", "LONG", .61, .70, .29), ("B", "LONG", .56, .80, .19), ("C", "LONG", .58, .88, .11),
+            ("D", "SHORT", .59, .23, .76), ("E", "SHORT", .55, .09, .90),
+        ], columns=["contract", "verdict", "probability", "price_up_probability", "price_down_probability"])
+        raw = raw.assign(signal_at=signal, market_regime="crash", ticker=raw.contract)
+
+        def serialized(_, frame):
+            return frame[cross_paper.FIELDS].assign(funded_score=None).to_dict("records")
+
+        primary = serialized(plan, raw.iloc[[0, 3]])
+        secondary = serialized(plan, raw.iloc[[2, 4]])
+        with (patch.object(cross_paper, "rank_universe", return_value=(raw, primary, secondary, {"status": "ranked"})),
+              patch.object(cross_paper.cross, "rate_candidates", return_value=raw),
+              patch.object(cross_paper, "score_nominations", side_effect=serialized)):
+            scan = cross_paper.publish(self.db, plan, (signal, {}, {}, []), lambda: sealed, lambda: sealed)
+        self.assertEqual(scan[cross_paper.EXTREME_PRICE_KEY], "sealed_before_fill", scan)
+        original = cross_paper.read_book(self.db, "parent", sealed)
+        revision = cross_paper.rank_observer_revision("parent", cross_paper.EXTREME_PRICE_RECIPE)
+        additional = cross_paper.read_book(self.db, revision, sealed)
+        leaders, challengers = original[1][signal.isoformat()], additional[1][signal.isoformat()]
+        self.assertEqual([row["contract"] for row in leaders], ["A", "D"])
+        self.assertEqual([row["contract"] for row in challengers], ["C"])
+        self.assertEqual(challengers[0]["adaptive_entry"], {"status": "observational_only", "eligible": False})
+        paired = cross_paper.contract_rank_audit("parent", original, additional, sealed, recipe=cross_paper.EXTREME_PRICE_RECIPE)
+        self.assertEqual(paired["invalid_pairs"], 0)
+        self.assertEqual(paired["by_regime_and_side"]["crash"]["LONG"]["awaiting_four_hours"], 1)
+        observed = signal + pd.Timedelta(hours=4, minutes=10)
+        original[2][(signal.isoformat(), "A")] = {"price_change_pct": -1., "all_in_net_pct": -2.}
+        additional[2][(signal.isoformat(), "C")] = {"price_change_pct": 4., "all_in_net_pct": 2.}
+        paid = cross_paper.contract_rank_audit("parent", original, additional, observed, recipe=cross_paper.EXTREME_PRICE_RECIPE)
+        result = paid["by_regime_and_side"]["crash"]["LONG"]["all_exact"]
+        self.assertEqual(result["top_rank"]["funded"]["wins"], 0)
+        self.assertEqual(result["price_first"]["funded"]["wins"], 1)
 
     def test_cutoff_requires_separate_future_settlements_and_is_sealed_before_use(self):
         training = observations(("2026-01", "2026-02", "2026-03"), True)
