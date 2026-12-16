@@ -229,21 +229,18 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
     rules = {}
     for side in cross.SIDES:
         inputs = {state: [] for state in entry_policy.REGIMES}
-        next_fill = {state: pd.Timestamp.min for state in inputs}
         for item in clocks:
             state = item["market_regime"]
             if state not in inputs:
                 continue
-            start, end = (pd.Timestamp(item[key]) for key in ("fill_at", "complete_at"))
             choice = next((offer for offer in snapshots[item["signal_at"]] if offer["verdict"] == side), None)
-            if choice is None or start < next_fill[state]:
+            if choice is None:
                 continue
-            next_fill[state] = end
             actual = exact.get((item["signal_at"], choice["contract"]))
             funded = actual["all_in_net_pct"] if actual is not None else None
             change = actual["price_change_pct"] if actual is not None else None
             score = choice["funded_score"]
-            inputs[state].append({"signal_at": item["signal_at"], "complete_at": end.isoformat(),
+            inputs[state].append({"signal_at": item["signal_at"], "fill_at": item["fill_at"], "complete_at": item["complete_at"],
                                   "probability": score if score is not None else 0., "score_valid": score is not None,
                                   "fixed_score": choice["probability"], "price_sign": int(np.sign(change)) if change is not None else None,
                                   "trial_net": funded, "fixed_net": funded, "verdict": side, "fixed_side": side})
@@ -265,7 +262,9 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
         admitted["all"].append(net)
         admitted[item["market_regime"]].append(net)
         available_at = pd.Timestamp(item["complete_at"])
-    return {"rules_by_side": rules, "admissions": {state: {"admitted": len(group),
+    return {"rules_by_side": rules, "comparison_scope": "Apply each arm's score cutoff before reserving non-overlapping four-hour "
+            "positions within each side and regime. Match monthly counts among those positions.",
+            "admissions": {state: {"admitted": len(group),
              "funded": observed_target(pd.Series([item for item in group if item is not None], dtype=float))}
              for state, group in admitted.items()}}
 

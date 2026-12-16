@@ -65,6 +65,30 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertEqual(compared["missing_matched_funding_clocks_by_month"], {"2026-04": 1})
         self.assertEqual(compared["positions_per_arm"], 8)
 
+    def test_below_cut_clock_leaves_room_for_the_next_trade(self):
+        def row(hour, trial_score, fixed_score, actual):
+            signal = pd.Timestamp(f"2026-06-01T{hour:02d}:00:00")
+            fill = signal + pd.Timedelta(minutes=5)
+            return {"signal_at": signal.isoformat(), "fill_at": fill.isoformat(), "complete_at": (fill + pd.Timedelta(hours=4)).isoformat(),
+                    "probability": trial_score, "fixed_score": fixed_score, "trial_net": actual, "fixed_net": -2.,
+                    "price_sign": 1, "verdict": "LONG", "fixed_side": "LONG"}
+
+        rows = [row(9, .52, .57, -2.), row(10, .56, .51, 3.), row(11, .63, .58, 9.)]
+        report = policy.proof(rows, .55)
+        matched = report["matched_trade_count_and_cost"]
+        self.assertEqual(report["admitted_clocks"], 1)
+        self.assertEqual(matched["trial"]["sum_net_pct"], 3.)
+        self.assertEqual(matched["fixed"]["sum_net_pct"], -2.)
+        self.assertEqual(matched["positions_per_arm"], 1)
+        higher_cut = policy.proof(rows, .60)
+        self.assertEqual(higher_cut["funded"]["sum_net_pct"], 9.)
+
+        rows[1]["trial_net"] = None
+        missing = policy.proof(rows, .55)
+        self.assertEqual(missing["admitted_clocks"], 1)
+        self.assertEqual(missing["verified_clocks"], 0)
+        self.assertEqual(missing["matched_trade_count_and_cost"]["missing_matched_funding_clocks_by_month"], {"2026-06": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

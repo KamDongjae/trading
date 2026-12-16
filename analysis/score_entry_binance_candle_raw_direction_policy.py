@@ -23,17 +23,28 @@ CREATE TABLE IF NOT EXISTS paper_raw_price_direction_policy_review (
 """
 
 
+def disjoint_entries(rows):
+    if not rows or "fill_at" not in rows[0]:
+        return rows  # Older observation tapes already supply their reserved clocks.
+    entries, available_at = [], pd.Timestamp.min
+    for row in sorted(rows, key=lambda item: item["signal_at"]):
+        start, end = (pd.Timestamp(row[key]) for key in ("fill_at", "complete_at"))
+        if start >= available_at:
+            entries.append(row)
+            available_at = end
+    return entries
+
+
 def matched_trade_outcomes(rows, trial_cut=TARGET):
     months = {}
-    for row in rows:
-        months.setdefault(row["signal_at"][:7], []).append(row)
+    for arm, score, floor in (("trial", "probability", trial_cut), ("fixed", "fixed_score", TARGET)):
+        for row in disjoint_entries([row for row in rows if row[score] >= floor]):
+            months.setdefault(row["signal_at"][:7], {"trial": [], "fixed": []})[arm].append(row)
     arms = {"trial": [], "fixed": []}
     reserved, by_month, pending = {}, {}, {}
-    for month, group in sorted(months.items()):
-        ranked = {}
-        for arm, score, floor in (("trial", "probability", trial_cut), ("fixed", "fixed_score", TARGET)):
-            ranked[arm] = sorted((row for row in group if row[score] >= floor),
-                                 key=lambda row: (-row[score], row["signal_at"]))
+    for month, positions in sorted(months.items()):
+        ranked = {arm: sorted(positions[arm], key=lambda row: (-row[score], row["signal_at"]))
+                  for arm, score in (("trial", "probability"), ("fixed", "fixed_score"))}
         count = min(map(len, ranked.values()))
         if not count:
             continue
@@ -66,7 +77,7 @@ def matched_trade_outcomes(rows, trial_cut=TARGET):
 
 
 def proof(rows, cut):
-    admitted = [row for row in rows if row["probability"] >= cut]
+    admitted = disjoint_entries([row for row in rows if row["probability"] >= cut])
     verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None]
     net = pd.Series([row["trial_net"] for row in verified], dtype=float)
     months = {row["signal_at"][:7] for row in verified}
@@ -79,7 +90,8 @@ def proof(rows, cut):
     price_gain = sum(int((row["price_sign"] > 0) == (row["verdict"] == "LONG"))
                      - int((row["price_sign"] > 0) == (row["fixed_side"] == "LONG"))
                      for row in verified if row["price_sign"] != 0)
-    realized_scores = pd.DataFrame([row for row in rows if row["trial_net"] is not None and row.get("score_valid", True)],
+    score_cohort = disjoint_entries([row for row in rows if row.get("score_valid", True)])
+    realized_scores = pd.DataFrame([row for row in score_cohort if row["trial_net"] is not None],
                                    columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
     passes = (enough and paid["meets_55_and_positive_net_in_this_sample"] and trimmed["meets_55_and_positive_net_in_this_sample"]
@@ -105,8 +117,9 @@ def next_state(rows, previous, checked):
     candidates = [(min(item["net_delta_pct_points"] for item in evidence["matched_trade_count_and_cost"]["omit_each_month"].values()),
                    evidence["verified_clocks"], -cut, evidence) for cut, evidence in training if evidence["passes"]]
     if not candidates:
+        scorable = disjoint_entries([row for row in recent if row.get("score_valid", True)])
         return {"status": "awaiting_training", "cut": None,
-                "settled_training_clocks": sum(row["trial_net"] is not None and row["price_sign"] is not None for row in recent)}
+                "settled_training_clocks": sum(row["trial_net"] is not None and row["price_sign"] is not None for row in scorable)}
     _, _, negative_cut, evidence = max(candidates, key=lambda candidate: candidate[:3])
     return {"status": "awaiting_confirmation", "cut": -negative_cut, "selected_at_kst": checked.isoformat(), "training": evidence}
 
