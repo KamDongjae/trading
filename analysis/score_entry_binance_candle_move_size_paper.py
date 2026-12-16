@@ -90,23 +90,29 @@ def register(parent, *, path=PLAN, receipt=RECEIPT):
 
 
 def context_key(meta, side):
-    return f"move_size/{meta['revision']}/{side}"
+    return f"{meta.get('policy_namespace', 'move_size')}/{meta['revision']}/{side}"
+
+
+def nominee_inputs(rated, forecasts, state, raw_floor):
+    quoted = pd.DataFrame([offer for offer in forecasts if offer["probability"] >= raw_floor])
+    if quoted.empty:
+        return quoted
+    technical = ["r4", "relative4", "sd24", "log_turnover", "market_regime"]
+    rows = quoted.join(rated.set_index("contract", verify_integrity=True)[technical], on="contract", validate="one_to_one")
+    if not rows.market_regime.eq(state).all() or not np.isfinite(rows[technical[:-1]]).all(axis=None):
+        raise ValueError("Each fixed nominee needs its complete closed-hour input")
+    native = rows.price_up_probability.where(rows.verdict.eq("LONG"), rows.price_down_probability)
+    return study.attach_prior(rows.assign(original_hurdle=rows.probability.div(native)))
 
 
 def rate(db, plan, rated, forecasts, signal, state):
     meta = plan["metadata"]
     if not pd.Timestamp(meta["registered_at_kst"]) < signal or state not in policy.REGIMES:
         return {}
-    quoted = pd.DataFrame([offer for offer in forecasts if offer["probability"] >= RAW_FLOOR])
-    if quoted.empty:
+    book = nominee_inputs(rated, forecasts, state, RAW_FLOOR)
+    if book.empty:
         return {}
-    technical = ["r4", "relative4", "sd24", "log_turnover", "market_regime"]
-    rows = quoted.join(rated.set_index("contract", verify_integrity=True)[technical], on="contract", validate="one_to_one")
-    if not rows.market_regime.eq(state).all() or not np.isfinite(rows[technical[:-1]]).all(axis=None):
-        raise ValueError("Each fixed nominee needs its complete closed-hour input")
-    native = rows.price_up_probability.where(rows.verdict.eq("LONG"), rows.price_down_probability)
-    book = study.attach_prior(rows.assign(original_hurdle=rows.probability.div(native)))
-    paired = {contract: {"revision": meta["revision"]} for contract in rows.contract}
+    paired = {contract: {"revision": meta["revision"]} for contract in book.contract}
     for arm, (offered, fitted) in zip(ARMS, study.forecast_inputs(book, plan["fitted"]), strict=True):
         prediction = study.paid.predict(offered, fitted, "hourly")
         for row in offered.assign(**prediction).itertuples():
@@ -125,7 +131,7 @@ def aligned(choice):
             and choice["verdict"] == ("LONG" if up >= down else "SHORT"))
 
 
-def records(book, meta, observed, ready_lag):
+def records(book, meta, observed, ready_lag, *, forecast_key=KEY, raw_floor=RAW_FLOOR):
     clocks, snapshots, exact = book
     picked, expected, invalid = [], 0, 0
     for clock in clocks:
@@ -138,10 +144,10 @@ def records(book, meta, observed, ready_lag):
                  and start - pd.Timestamp(signal) == pd.Timedelta(minutes=meta["entry_delay_minutes"])
                  and stop - start == pd.Timedelta(minutes=meta["hold_minutes"]))
         for quote in snapshots[signal]:
-            if quote["probability"] < RAW_FLOOR:
+            if quote["probability"] < raw_floor:
                 continue
             expected += 1
-            pair = quote.get(KEY)
+            pair = quote.get(forecast_key)
             if pair is None or pair["revision"] != meta["revision"]:
                 continue
             if not timed or not all(aligned(pair[arm]) for arm in ARMS):
@@ -196,8 +202,8 @@ def entry_results(entries, observed, ready_lag, score, net):
             "due_without_receipt": len(due) - paid["n"], "funded": paid}
 
 
-def audit(db, meta, book, observed, ready_lag):
-    rows, expected, invalid = records(book, meta, observed, ready_lag)
+def audit(db, meta, book, observed, ready_lag, *, forecast_key=KEY, raw_floor=RAW_FLOOR):
+    rows, expected, invalid = records(book, meta, observed, ready_lag, forecast_key=forecast_key, raw_floor=raw_floor)
     comparisons = {state: [row for row in rows if row["market_regime"] == state] for state in policy.REGIMES}
     funded, rules = {}, {}
     for side in SIDES:

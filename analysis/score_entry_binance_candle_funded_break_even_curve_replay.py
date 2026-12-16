@@ -76,25 +76,30 @@ def survival(known, offered, boundary, side, *, local):
     return np.where(cut <= 0., 1., pooled)
 
 
-def forecast(known, offered, *, terms):
-    fitted, _ = severity.fit_forecasts(known)
-    adjusted = offered.assign(original_up_nonflat=severity.conditional_up(offered, fitted))
-    model = (np.zeros_like(fitted["pooled"]), fitted["costs"])
-    fixed = severity.paid.score(adjusted, model, "hourly")
-    arms = {paired.CONTROL: fixed}
+def cost_curve_scores(known, offered, fixed, terms, *, methods=CURVES):
     fee, slip = terms["fee_per_side"], terms["slippage_per_side"]
     no_carry = pd.Series(0., index=offered.index)
     carry_rates = offered.sum_median_prior_rate.where(offered.schedule_status.eq("forecast"), 0.)
     if not np.isfinite(carry_rates).all():
         raise ValueError("Projected carry must depend on strictly earlier funded rates")
-    for name in CURVES:
+    scores = {}
+    for name in methods:
         rates = no_carry if name == CURVES[0] else carry_rates
         passing = {side: survival(known, offered, price_threshold(rates, side, fee, slip), side, local=name == CURVES[2])
                    for side in SIDES}
         coverage = np.where(fixed.verdict.eq("LONG"), passing["LONG"], passing["SHORT"])
         probability = fixed.prefill_price_up.where(fixed.verdict.eq("LONG"), fixed.prefill_price_down) * coverage
-        arms[name] = fixed.assign(probability=probability)
-    return arms
+        scores[name] = probability
+    return scores
+
+
+def forecast(known, offered, *, terms):
+    fitted, _ = severity.fit_forecasts(known)
+    adjusted = offered.assign(original_up_nonflat=severity.conditional_up(offered, fitted))
+    model = (np.zeros_like(fitted["pooled"]), fitted["costs"])
+    fixed = severity.paid.score(adjusted, model, "hourly")
+    scores = cost_curve_scores(known, offered, fixed, terms)
+    return {paired.CONTROL: fixed, **{name: fixed.assign(probability=value) for name, value in scores.items()}}
 
 
 def assess(rows, scores):

@@ -155,7 +155,7 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
     return rated, forecasts, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
 
 
-def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None):
+def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, break_even_plan=None):
     signal, catalog, warm, symbols = source
     revision = plan["metadata"]["revision"]
     if signal is None or symbols is None or not pd.Timestamp(plan["metadata"]["registered_at_kst"]) < signal <= now() < signal + DELAY:
@@ -180,6 +180,18 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None):
             scan["move_size_trial_candidates"] = len(comparison)
         except (KeyError, TypeError, ValueError) as error:
             scan["move_size_trial_error"] = str(error)
+    if break_even_plan is not None:
+        import score_entry_binance_candle_break_even_paper as break_even
+
+        try:
+            fetch = fetch_events if now() < signal + DELAY - pd.Timedelta(minutes=1) else None
+            comparison = break_even.rate(db, break_even_plan, rated, forecasts, signal, state, fetch=fetch)
+            for choice in forecasts:
+                if choice["contract"] in comparison:
+                    choice[break_even.KEY] = comparison[choice["contract"]]
+            scan["break_even_trial_candidates"] = len(comparison)
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            scan["break_even_trial_error"] = str(error)
     if specialist is not None and pd.Timestamp(specialist["metadata"]["registered_at_kst"]) < signal:
         try:
             shorts = regime_models.paper_shorts(specialist, plan, rated, forecasts)
@@ -223,7 +235,7 @@ def receipt(row, choice, checked, quote, payments):
 
     funding = settled(direction)
     alternate = {}
-    if "move_size_trial" in choice:
+    if "move_size_trial" in choice or "break_even_trial" in choice:
         opposite = "LONG" if direction == "SHORT" else "SHORT"
         alternate = {"net_by_side": {direction: funding["all_in_net_pct"], opposite: settled(opposite)["all_in_net_pct"]}}
     held = events.loc[(events.index > start) & (events.index < end)].sort_index()
@@ -549,7 +561,8 @@ def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, 
 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
             model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False,
-            move_size_path=None):
+            move_size_path=None, break_even_path=None):
+    import score_entry_binance_candle_break_even_paper as break_even
     import score_entry_binance_candle_move_size_paper as move_size
 
     plan = registration.load(model_path)
@@ -566,12 +579,17 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         move_size_plan = move_size.load(plan["metadata"], move_size.PLAN if move_size_path is None else move_size_path)
     except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
         move_size_error = str(error)
+    break_even_plan, break_even_error = None, None
+    try:
+        break_even_plan = break_even.load(plan["metadata"], break_even.PLAN if break_even_path is None else break_even_path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+        break_even_error = str(error)
     journal.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(journal, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         try:
-            scan = publish(db, plan, source, now, clock, specialist, move_size_plan)
+            scan = publish(db, plan, source, now, clock, specialist, move_size_plan, break_even_plan)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
@@ -597,6 +615,13 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 move_size_error = str(error)
         if move_size_error is not None:
             result[move_size.KEY] = {"status": "unavailable", "error": move_size_error}
+        if break_even_plan is not None:
+            try:
+                result[break_even.KEY] = break_even.audit(db, break_even_plan, parent_book, observed, READY_LAG)
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+                break_even_error = str(error)
+        if break_even_error is not None:
+            result[break_even.KEY] = {"status": "unavailable", "error": break_even_error}
         if specialist is not None:
             meta = specialist["metadata"]
             trial_issues = issues[meta["revision"]]
