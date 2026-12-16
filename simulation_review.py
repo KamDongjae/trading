@@ -526,6 +526,14 @@ def direction_research_evidence(calibrated):
                 "independent": {cohort: {method: {side: {state: regime_result(row) for state, row in states.items()
                     if row["examined"] or row["at_55"]["specialist"]["offered"]} for side, states in sides.items()}
                     for method, sides in methods.items()} for cohort, methods in specialists["independent"].items()}}
+        lower = cross.get("lower_score", {})
+        if lower.get("status") == "settled" and lower.get("calibration_diagnostic", {}).get("all_reserved_receipts_complete"):
+            data = lower["calibration_diagnostic"]
+            section["lower_score"] = {"source": lower["source"], "funding_coverage": lower["funding_coverage"],
+                **{key: data[key] for key in ("lower_2025_funded", "lower_2026_funded")},
+                "independent": {cohort: {state: {name: paid(row[name]["funded"]) for name in (
+                    "fixed_55", "wider_55", "earlier_unsupported_55")} for state, row in states.items()}
+                    for cohort, states in data["independent"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -633,6 +641,10 @@ def compact_paper_decision(paper):
             "independent": {cohort: {method: {side: {state: row for state, row in states.items()
                 if state == "all" or row["at_55"]["specialist"]["passes"]} for side, states in sides.items()}
                 for method, sides in methods.items()} for cohort, methods in specialists["independent"].items()}}
+    lower = cross.get("lower_score", {})
+    if lower:
+        cross_summary["lower_score"] = pick(lower, ("source", "funding_coverage", "lower_2025_funded", "lower_2026_funded")) | {
+            "all_regimes": {cohort: states["all"] for cohort, states in lower["independent"].items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2665,7 +2677,7 @@ def cross_section_extreme_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
-def cross_section_scored_snapshot(root, parent, parent_digest, study, score_field, fields):
+def cross_section_scored_snapshot(root, parent, parent_digest, study, score_field, fields, *, digest_field="scores_sha256"):
     directory = root / "results"
     path = directory / f"score_entry_binance_candle_cross_section_{study}.json"
     source = path.relative_to(root).as_posix()
@@ -2678,9 +2690,9 @@ def cross_section_scored_snapshot(root, parent, parent_digest, study, score_fiel
                     **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
         settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         score_digest = sha256(json.dumps(report[score_field], sort_keys=True, allow_nan=False).encode()).hexdigest()
-        if report["sources"] != expected or any(report[key] != parent[key] for key in settings) or score_digest != report["scores_sha256"]:
+        if report["sources"] != expected or any(report[key] != parent[key] for key in settings) or score_digest != report[digest_field]:
             return {"source": source, "status": "source_mismatch"}
-        return {"source": source, **{key: report[key] for key in ("status", "independent", *fields)}}
+        return {"source": source, **{key: report[key] for key in ("status", *fields)}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2706,10 +2718,15 @@ def cross_section_direction_snapshot(root, paper):
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
                 "extreme_2026": cross_section_extreme_snapshot(root, report, digest),
                 "loss_risk": cross_section_scored_snapshot(root, report, digest, "loss_risk", "sealed_scores_2026",
-                                                           ("large_loss_net_pct", "candidate_rules")),
-                "peer_direction": cross_section_scored_snapshot(root, report, digest, "peer_direction", "independent_scores", ("universe", "fit")),
-                "payoff": cross_section_scored_snapshot(root, report, digest, "payoff", "independent_scores", ("fit_2025_nominees", "prior_rules_at_55")),
-                "regime_models": cross_section_scored_snapshot(root, report, digest, "regime_models", "independent_scores", ("prior_rules_at_55",)),
+                                                           ("large_loss_net_pct", "candidate_rules", "independent")),
+                "peer_direction": cross_section_scored_snapshot(root, report, digest, "peer_direction", "independent_scores",
+                                                                 ("universe", "fit", "independent")),
+                "payoff": cross_section_scored_snapshot(root, report, digest, "payoff", "independent_scores",
+                                                         ("fit_2025_nominees", "prior_rules_at_55", "independent")),
+                "regime_models": cross_section_scored_snapshot(root, report, digest, "regime_models", "independent_scores",
+                                                                ("prior_rules_at_55", "independent")),
+                "lower_score": cross_section_scored_snapshot(root, report, digest, "lower_score", "plan",
+                                                               ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
