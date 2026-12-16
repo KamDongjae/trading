@@ -3,6 +3,7 @@
 from hashlib import sha256
 from inspect import getsource
 import json
+import sqlite3
 from pickle import UnpicklingError
 
 import joblib
@@ -22,6 +23,9 @@ from simulation_review import write_json
 PLAN = paired.ROOT / ".cache/binance_cross_section_break_even_paper.joblib"
 RECEIPT = paired.ROOT / "score_entry_binance_candle_cross_section_break_even_paper_registration.json"
 KEY = "break_even_trial"
+EXPANDED_PLAN = paired.ROOT / ".cache/binance_cross_section_expanded_training_paper.joblib"
+EXPANDED_RECEIPT = paired.ROOT / "score_entry_binance_candle_cross_section_expanded_training_paper_registration.json"
+EXPANDED_KEY = "expanded_training_trial"
 RAW_FLOOR = .35
 CURVE = curve.CURVES[-1]
 REFERENCE_FIELDS = [*curve.REF.KEYS, "market_regime", "sd24", "relative4", "log_turnover", "price_sign", "price_magnitude"]
@@ -57,6 +61,22 @@ def load(parent, path=PLAN):
     return {"metadata": meta, "reference": reference, "fitted": fitted}
 
 
+def freeze(parent, frozen, latest, path, namespace, sources):
+    reference = frozen[REFERENCE_FIELDS]
+    with threadpool_limits(limits=2):
+        fitted, _ = paired.study.fit_forecasts(frozen)
+    coefficients = {**{name: fitted[name].tolist() for name in paired.VECTORS}, "prior": fitted["prior"],
+                    "costs": {side: [beta.tolist(), prior] for side, (beta, prior) in fitted["costs"].items()}}
+    meta = {**{key: parent[key] for key in paired.SETTINGS}, "mode": "paper_only", "parent_revision": parent["revision"],
+            "registered_at_kst": kst_now().isoformat(), "fit_before_kst": curve.REF.START.isoformat(),
+            "latest_training_settlement_kst": latest, "training_contracts": len(frozen),
+            "policy_namespace": namespace, "raw_support_floor": RAW_FLOOR, "recipe_sha256": recipe(), **sources,
+            "coefficient_sha256": STUDY.proof_hash(coefficients),
+            "reference_sha256": STUDY.proof_hash(curve.CROSS.RECORD(reference, REFERENCE_FIELDS))}
+    meta["revision"] = STUDY.proof_hash(meta)[:24]
+    save_once(path, {"metadata": meta, "reference": reference, "coefficients": coefficients})
+
+
 def register(parent, *, path=PLAN, receipt=RECEIPT):
     saved = load(parent, path)
     if saved is None:
@@ -75,21 +95,47 @@ def register(parent, *, path=PLAN, receipt=RECEIPT):
         latest = ready.loc[frozen.index].max().isoformat()
         if len(frozen) != fit["fit_count"] or latest != fit["latest_prior_settlement_kst"]:
             raise ValueError("Reproduce the earlier calibration population before freezing any new forecasts")
-        reference = frozen[REFERENCE_FIELDS]
-        with threadpool_limits(limits=2):
-            fitted, _ = paired.study.fit_forecasts(frozen)
-        coefficients = {**{name: fitted[name].tolist() for name in paired.VECTORS}, "prior": fitted["prior"],
-                        "costs": {side: [beta.tolist(), prior] for side, (beta, prior) in fitted["costs"].items()}}
-        meta = {**{key: parent[key] for key in paired.SETTINGS}, "mode": "paper_only", "parent_revision": parent["revision"],
-                "registered_at_kst": kst_now().isoformat(), "fit_before_kst": curve.REF.START.isoformat(),
-                "latest_training_settlement_kst": latest, "training_contracts": len(frozen),
-                "policy_namespace": "break_even", "raw_support_floor": RAW_FLOOR, "recipe_sha256": recipe(),
-                "break_even_replay_sha256": sha256(material).hexdigest(),
-                "coefficient_sha256": STUDY.proof_hash(coefficients),
-                "reference_sha256": STUDY.proof_hash(curve.CROSS.RECORD(reference, REFERENCE_FIELDS))}
-        meta["revision"] = STUDY.proof_hash(meta)[:24]
-        save_once(path, {"metadata": meta, "reference": reference, "coefficients": coefficients})
+        freeze(parent, frozen, latest, path, "break_even", {"break_even_replay_sha256": sha256(material).hexdigest()})
         saved = load(parent, path)
+    write_json(receipt, saved["metadata"])
+    return saved["metadata"]
+
+
+def load_expanded(parent, original, path=EXPANDED_PLAN):
+    saved = load(parent, path)
+    if saved is not None and (original is None or saved["metadata"]["baseline_revision"] != original["metadata"]["revision"]):
+        raise ValueError("The expanded training observer must keep its frozen 432-label comparison")
+    return saved
+
+
+def register_expanded(parent, original, *, path=EXPANDED_PLAN, receipt=EXPANDED_RECEIPT):
+    import score_entry_binance_candle_expanded_exact_training_replay as larger
+
+    saved = load_expanded(parent, original, path)
+    if saved is None:
+        rows, terms, hashes = paired.study.source_rows()
+        earlier, proof = curve.paired.supplement(rows, terms)
+        material = larger.OUT.read_bytes()
+        replay = json.loads(material)
+        evidence = replay["evidence"]
+        baseline = original["metadata"]
+        expected = {**hashes, **proof["sources"], "break_even_curve_sha256": baseline["break_even_replay_sha256"]}
+        if (replay["status"] != "historical_validation" or replay["sources"] != expected
+                or any(replay[key] != value for key, value in terms.items()) or replay["funding_coverage"]["missing_exact"]
+                or STUDY.proof_hash(replay["plan"]) != replay["seal_sha256"]
+                or STUDY.proof_hash(evidence) != replay["evidence_sha256"]):
+            raise ValueError("The expanded observer requires every sealed training quote in the verified earlier replay")
+        selected = curve.REF.PARSE(pd.DataFrame(replay["plan"]["positions"]))
+        exact, _ = larger.receive(replay, selected)
+        score_rows, measured = larger.add_training(earlier, selected, exact, terms)
+        ready = score_rows.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
+        frozen = curve.price_labels(score_rows.loc[ready.lt(curve.REF.START)], terms)
+        latest = ready.loc[frozen.index].max().isoformat()
+        if measured != evidence["measured"] or len(frozen) != evidence["expanded_fit"] or latest != evidence["latest_prior_settlement_kst"]:
+            raise ValueError("The additional paid labels must reproduce the earlier frozen candidate")
+        freeze(parent, frozen, latest, path, "expanded_break_even",
+               {"baseline_revision": baseline["revision"], "expanded_replay_sha256": sha256(material).hexdigest()})
+        saved = load_expanded(parent, original, path)
     write_json(receipt, saved["metadata"])
     return saved["metadata"]
 
@@ -106,37 +152,61 @@ def projected_funding(contract, signal, fill, complete, fetch):
             "latest_prior_rate_kst": latest.isoformat() if latest is not None else None}
 
 
-def rate(db, plan, rated, forecasts, signal, state, *, fetch=fetch_events):
-    meta = plan["metadata"]
-    if not pd.Timestamp(meta["registered_at_kst"]) < signal or state not in paired.policy.REGIMES:
-        return {}
-    book = paired.nominee_inputs(rated, forecasts, state, RAW_FLOOR)
-    if book.empty:
-        return {}
-    fill = signal + pd.Timedelta(minutes=meta["entry_delay_minutes"])
-    close = fill + pd.Timedelta(minutes=meta["hold_minutes"])
-    funding = {index: projected_funding(contract, signal, fill, close, fetch) for index, contract in book.contract.items()}
-    book = book.join(pd.DataFrame.from_dict(funding, orient="index"))
+def scores(plan, book):
     fitted = plan["fitted"]
     current = book.assign(original_up_nonflat=paired.study.conditional_up(book, fitted))
     baseline = (np.zeros_like(fitted["pooled"]), fitted["costs"])
     fixed = pd.DataFrame(paired.study.paid.predict(current, baseline, "hourly"), index=book.index)
-    trial = curve.cost_curve_scores(plan["reference"], current, fixed, meta, methods=(CURVE,))[CURVE]
+    trial = curve.cost_curve_scores(plan["reference"], current, fixed, plan["metadata"], methods=(CURVE,))[CURVE]
+    return fixed, fixed.assign(probability=trial)
+
+
+def forecast_pairs(db, fixed, trial, book, funding, signal, state, meta):
+    def arm(row):
+        return {"verdict": row.verdict, "price_up": float(row.prefill_price_up), "price_down": float(row.prefill_price_down),
+                "strength": float(row.signed_strength), "score": float(row.probability)}
+
     output = {}
     for index, offer in fixed.iterrows():
-        arm = {"verdict": offer.verdict, "price_up": float(offer.prefill_price_up), "price_down": float(offer.prefill_price_down),
-               "strength": float(offer.signed_strength)}
-        score = float(trial.at[index])
-        adaptive = paired.policy.admission(db, paired.context_key(meta, offer.verdict), signal, state, score)
+        other = trial.loc[index]
+        adaptive = paired.policy.admission(db, paired.context_key(meta, other.verdict), signal, state, float(other.probability))
         output[book.at[index, "contract"]] = {"revision": meta["revision"], "funding": funding[index],
-            "fixed": {**arm, "score": float(offer.probability)}, "trial": {**arm, "score": score, "adaptive_entry": adaptive}}
+            "fixed": arm(offer), "trial": {**arm(other), "adaptive_entry": adaptive}}
     return output
 
 
-def audit(db, plan, book, observed, ready_lag):
+def observe(db, plan, rated, forecasts, signal, state, *, expanded=None, fetch=fetch_events):
     meta = plan["metadata"]
-    result = paired.audit(db, meta, book, observed, ready_lag, forecast_key=KEY, raw_floor=RAW_FLOOR)
-    return {**result, "raw_support_floor": RAW_FLOOR, "training_contracts": meta["training_contracts"], "fit_before_kst": meta["fit_before_kst"]}
+    if not pd.Timestamp(meta["registered_at_kst"]) < signal or state not in paired.policy.REGIMES:
+        return {}, None
+    book = paired.nominee_inputs(rated, forecasts, state, RAW_FLOOR)
+    if book.empty:
+        return {}, None
+    fill = signal + pd.Timedelta(minutes=meta["entry_delay_minutes"])
+    close = fill + pd.Timedelta(minutes=meta["hold_minutes"])
+    funding = {index: projected_funding(contract, signal, fill, close, fetch) for index, contract in book.contract.items()}
+    book = book.join(pd.DataFrame.from_dict(funding, orient="index"))
+    fixed, trial = scores(plan, book)
+    result = {KEY: forecast_pairs(db, fixed, trial, book, funding, signal, state, meta)}
+    if expanded is not None and pd.Timestamp(expanded["metadata"]["registered_at_kst"]) < signal:
+        try:
+            updated = scores(expanded, book)[1]
+            result[EXPANDED_KEY] = forecast_pairs(db, trial, updated, book, funding, signal, state, expanded["metadata"])
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            return result, str(error)
+    return result, None
+
+
+def rate(db, plan, rated, forecasts, signal, state, *, fetch=fetch_events):
+    comparisons, _ = observe(db, plan, rated, forecasts, signal, state, fetch=fetch)
+    return comparisons.get(KEY, {})
+
+
+def audit(db, plan, book, observed, ready_lag, *, forecast_key=KEY):
+    meta = plan["metadata"]
+    result = paired.audit(db, meta, book, observed, ready_lag, forecast_key=forecast_key, raw_floor=RAW_FLOOR)
+    return {**result, "raw_support_floor": RAW_FLOOR, "training_contracts": meta["training_contracts"], "fit_before_kst": meta["fit_before_kst"],
+            **({"baseline_revision": meta["baseline_revision"]} if "baseline_revision" in meta else {})}
 
 
 if __name__ == "__main__":

@@ -155,7 +155,8 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
     return rated, forecasts, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
 
 
-def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, break_even_plan=None):
+def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, break_even_plan=None,
+            expanded_training_plan=None):
     signal, catalog, warm, symbols = source
     revision = plan["metadata"]["revision"]
     if signal is None or symbols is None or not pd.Timestamp(plan["metadata"]["registered_at_kst"]) < signal <= now() < signal + DELAY:
@@ -185,11 +186,16 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
 
         try:
             fetch = fetch_events if now() < signal + DELAY - pd.Timedelta(minutes=1) else None
-            comparison = break_even.rate(db, break_even_plan, rated, forecasts, signal, state, fetch=fetch)
-            for choice in forecasts:
-                if choice["contract"] in comparison:
-                    choice[break_even.KEY] = comparison[choice["contract"]]
-            scan["break_even_trial_candidates"] = len(comparison)
+            comparisons, expanded_error = break_even.observe(db, break_even_plan, rated, forecasts, signal, state,
+                                                             expanded=expanded_training_plan, fetch=fetch)
+            for key, comparison in comparisons.items():
+                for choice in forecasts:
+                    if choice["contract"] in comparison:
+                        choice[key] = comparison[choice["contract"]]
+                scan[f"{key}_candidates"] = len(comparison)
+            scan.setdefault("break_even_trial_candidates", 0)
+            if expanded_error is not None:
+                scan["expanded_training_trial_error"] = expanded_error
         except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
             scan["break_even_trial_error"] = str(error)
     if specialist is not None and pd.Timestamp(specialist["metadata"]["registered_at_kst"]) < signal:
@@ -235,7 +241,7 @@ def receipt(row, choice, checked, quote, payments):
 
     funding = settled(direction)
     alternate = {}
-    if "move_size_trial" in choice or "break_even_trial" in choice:
+    if any(key in choice for key in ("move_size_trial", "break_even_trial", "expanded_training_trial")):
         opposite = "LONG" if direction == "SHORT" else "SHORT"
         alternate = {"net_by_side": {direction: funding["all_in_net_pct"], opposite: settled(opposite)["all_in_net_pct"]}}
     held = events.loc[(events.index > start) & (events.index < end)].sort_index()
@@ -446,8 +452,10 @@ def price_direction_verification(clocks, snapshots, exact, due):
             totals[result] += 1
             group = by_regime.setdefault(item["market_regime"], {}).setdefault(side, Counter())
             group[result] += 1
+    settled = totals["correct"] + totals["opposite"] + totals["flat"]
     return {"scope": "Every sealed nomination, including below-entry candidates and overlapping four-hour windows.",
-            "settled": totals["correct"] + totals["opposite"] + totals["flat"], "outcomes": dict(totals),
+            "basis": "The signal side compared with the actual price change from the paper fill to the four-hour exit.",
+            "settled": settled, "accuracy_pct": 100. * totals["correct"] / settled if settled else None, "outcomes": dict(totals),
             "by_regime_and_side": {state: {side: {label: counts[label] for label in labels} for side, counts in groups.items()}
                                    for state, groups in by_regime.items()},
             "latest_opposite": list(recent_opposite)}
@@ -524,7 +532,8 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
             "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due),
                                     "clocks_due": len(due), "due_nominations_without_exact_receipts": verification["outcomes"]["missing_receipt"]},
-            "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned},
+            "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned,
+                "basis": "The signal side compared with the larger of the pre-fill up and down probabilities."},
             "price_direction_verification": verification,
             "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
     if report_adaptive:
@@ -561,7 +570,7 @@ def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, 
 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
             model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False,
-            move_size_path=None, break_even_path=None):
+            move_size_path=None, break_even_path=None, expanded_training_path=None):
     import score_entry_binance_candle_break_even_paper as break_even
     import score_entry_binance_candle_move_size_paper as move_size
 
@@ -584,12 +593,18 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         break_even_plan = break_even.load(plan["metadata"], break_even.PLAN if break_even_path is None else break_even_path)
     except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
         break_even_error = str(error)
+    expanded_plan, expanded_error = None, None
+    try:
+        expanded_path = break_even.EXPANDED_PLAN if expanded_training_path is None else expanded_training_path
+        expanded_plan = break_even.load_expanded(plan["metadata"], break_even_plan, expanded_path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+        expanded_error = str(error)
     journal.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(journal, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         try:
-            scan = publish(db, plan, source, now, clock, specialist, move_size_plan, break_even_plan)
+            scan = publish(db, plan, source, now, clock, specialist, move_size_plan, break_even_plan, expanded_plan)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
@@ -622,6 +637,14 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 break_even_error = str(error)
         if break_even_error is not None:
             result[break_even.KEY] = {"status": "unavailable", "error": break_even_error}
+        if expanded_plan is not None:
+            try:
+                result[break_even.EXPANDED_KEY] = break_even.audit(db, expanded_plan, parent_book, observed, READY_LAG,
+                                                                 forecast_key=break_even.EXPANDED_KEY)
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+                expanded_error = str(error)
+        if expanded_error is not None:
+            result[break_even.EXPANDED_KEY] = {"status": "unavailable", "error": expanded_error}
         if specialist is not None:
             meta = specialist["metadata"]
             trial_issues = issues[meta["revision"]]

@@ -638,7 +638,7 @@ def direction_research_evidence(calibrated):
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                    "factorized_probability_blend"):
+                    "factorized_probability_blend", "expanded_exact_training"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -806,7 +806,7 @@ def compact_paper_decision(paper):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                                     "factorized_probability_blend")))
+                                     "factorized_probability_blend", "expanded_exact_training")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -1790,10 +1790,15 @@ def paired_forecast_snapshot(path, report, study):
                 or plan["parent_revision"] != report["revision"] or plan["mode"] != "paper_only"
                 or plan["latest_training_settlement_kst"] >= plan["registered_at_kst"]):
             return {"status": "source_mismatch"}
-        if study == "break_even":
+        if study in ("break_even", "expanded_training"):
             if not plan["latest_training_settlement_kst"] < plan["fit_before_kst"] < plan["registered_at_kst"]:
                 return {"status": "source_mismatch"}
             keys += ("raw_support_floor", "training_contracts", "fit_before_kst")
+        if study == "expanded_training":
+            baseline = paired_forecast_snapshot(path, report, "break_even") or {}
+            if plan["baseline_revision"] != baseline.get("revision") or plan["training_contracts"] <= baseline.get("training_contracts", 0):
+                return {"status": "source_mismatch"}
+            keys += ("baseline_revision",)
         if trial is None:
             return {**{key: plan[key] for key in keys}, "status": "awaiting_first_poll",
                     "published_candidates": 0}
@@ -1820,7 +1825,7 @@ def cross_section_forward_snapshot(root, slot):
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         specialist = regime_specialist_forward_snapshot(root, report)
         raw_short = raw_short_forward_snapshot(path, report)
-        paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even")
+        paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training")
                   if (snapshot := paired_forecast_snapshot(path, report, study)) is not None}
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
@@ -3572,6 +3577,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
         expected = {key: value for key, value in curve["sources"].items() if key != "move_size_replay_sha256"}
         expected.update(curve["evidence"]["frozen_2025_validation"]["proof"]["sources"], break_even_curve_sha256=sha256(raw).hexdigest())
         report = read_json(path)
+        if report["status"] in {"sealed_before_pricing", "priced", "incomplete_pricing"}:
+            return {"source": source, "status": report["status"]}
         proof = report["evidence"]
         adaptive = proof["adaptive_six_hours"]
         settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
@@ -3585,6 +3592,16 @@ def break_even_followup_snapshot(root, parent, reference, study):
                        for row in adaptive["transitions"])
                 or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])):
             return {"source": source, "status": "source_mismatch"}
+        if study == "expanded_exact_training":
+            plan = report["plan"]
+            if (sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]
+                    or any(row["complete_at"] >= proof["frozen_at_kst"] for row in plan["positions"])
+                    or report["funding_coverage"]["required_contract_clocks"] != len(plan["positions"])
+                    or report["funding_coverage"]["missing_exact"]
+                    or proof["measured"]["selected"] != len(plan["positions"])
+                    or proof["measured"]["exact"] != len(plan["positions"])
+                    or proof["expanded_fit"] - proof["original_fit"] != proof["measured"]["closed_inputs"]):
+                return {"source": source, "status": "source_mismatch"}
         def summarize(tested):
             matched = tested["at_55_equal_month_regime_side_count"]
             return {"direction_same_contract": tested["direction_same_contract"],
@@ -3596,7 +3613,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                 **({"support_settings": report["support_settings"]} if "support_settings" in report else {}),
                 **({"vs_unblended_cost_curve": {name: summarize(tested) for name, tested in proof["vs_unblended_cost_curve"].items()}}
                    if "vs_unblended_cost_curve" in proof else {}),
-                **{key: proof[key] for key in ("down_short_60_readback", "score_coverage", "joint_funded_brier", "blend_fit_contracts")
+                **{key: proof[key] for key in ("down_short_60_readback", "score_coverage", "joint_funded_brier", "blend_fit_contracts",
+                                             "original_fit", "expanded_fit", "measured")
                    if key in proof},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3864,6 +3882,7 @@ def cross_section_direction_snapshot(root, paper):
                 "funded_break_even_curve": break_even,
                 "regime_input_drift": break_even_followup_snapshot(root, report, break_even, "regime_input_drift"),
                 "factorized_probability_blend": break_even_followup_snapshot(root, report, break_even, "factorized_probability_blend"),
+                "expanded_exact_training": break_even_followup_snapshot(root, report, break_even, "expanded_exact_training"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
