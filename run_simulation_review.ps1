@@ -26,7 +26,27 @@ if (!$env:SIM_REVIEW_CODEX -and !(Get-Command codex.exe -ErrorAction SilentlyCon
 New-Item -ItemType Directory -Path results -Force | Out-Null
 $log = Join-Path $PSScriptRoot "results\review-$(Get-Date -Format yyyy-MM-dd).log"
 $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$launcher = @'
+from pathlib import Path
+import sys
+import time
+
+script = Path(sys.argv[1]).resolve()
+sys.argv = sys.argv[1:]
+for attempt in range(5):
+    try:
+        # Compile the bytes this invocation will run. A concurrent source update can briefly expose a partial file.
+        source = compile(script.read_bytes(), str(script), "exec")
+    except (OSError, SyntaxError):
+        if attempt == 4:
+            raise
+        time.sleep(.5)
+    else:
+        break
+globals()["__file__"] = str(script)
+exec(source, globals())
+'@
 # Windows PowerShell may turn a native stderr message into a terminating error.
 $ErrorActionPreference = 'Continue'
-& $python simulation_review.py @args *>> $log
+$launcher | & $python - simulation_review.py @args *>> $log
 exit $LASTEXITCODE
