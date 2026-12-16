@@ -10,6 +10,7 @@ from threadpoolctl import threadpool_limits
 import score_entry_binance_candle_analog_net_gate_replay as analog
 import score_entry_binance_candle_expanded_score_agreement_replay as agreement
 import score_entry_binance_candle_funding_positioning as metrics
+from score_entry_binance_candle_regime_input_drift_replay import pending_confirmation
 from score_entry_net_policy_audit import MIN_CALIBRATION, kst_now
 from simulation_review import write_json
 
@@ -201,7 +202,7 @@ def run():
                 "earlier_paired_forecasts": len(history), "training": chronology, "parent_chronology": parent_chronology,
                 "positioning_coverage": coverage, "primary_delay_minutes": PRIMARY, "fits": fits,
                 "comparisons": comparisons_by_lag[str(PRIMARY)], "delay_sensitivity": comparisons_by_lag["15"],
-                "adaptive_six_hours": adaptive}
+                "adaptive_six_hours": adaptive, "pending_confirmations": pending_confirmation(frames, adaptive, LATER)}
     write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(), "sources": hashes,
               "positioning_archive": archive, "evidence": evidence, "evidence_sha256": STUDY.proof_hash(evidence),
               "scope": "Correct the frozen four-hour price direction on earlier out-of-time price forecasts. Test contract open interest, "
@@ -218,6 +219,8 @@ def run():
                       "same count", [(matched["all"][arm]["n"], matched["all"][arm]["wins"], round(matched["all"][arm]["sum_net_pct"], 3))
                                      for arm in ("fixed", "trial")], "passing", [key for key, item in matched.items() if item["passes"]], flush=True)
     print("Six-hour admissions", adaptive["positions"]["paid"]["n"], flush=True)
+    print("Pending confirmations", [(item["market_regime"], item["verdict"], item["cut"], item["later_paid"]["n"],
+                                      item["enough_evidence"]) for item in evidence["pending_confirmations"]], flush=True)
 
 
 if __name__ == "__main__":

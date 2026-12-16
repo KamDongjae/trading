@@ -3695,11 +3695,43 @@ def expanded_selection_snapshot(training_path, training, parent, study):
             return summary
 
         return {"source": source, "status": report["status"],
-                **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit", "positioning_coverage", "primary_delay_minutes") if key in proof},
+                **{key: proof[key] for key in ("earlier_paired_forecasts", "payoff_fit", "positioning_coverage", "primary_delay_minutes",
+                                             "pending_confirmations") if key in proof},
+                **({"range_short_confirmation": range_positioning_confirmation_snapshot(training_path, report)}
+                   if study == "relative_positioning" else {}),
                 "comparisons": {cohort: {name: summarize(row) for name, row in methods.items()}
                                 for cohort, methods in proof["comparisons"].items()},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def range_positioning_confirmation_snapshot(training_path, positioning):
+    name = "score_entry_binance_candle_range_positioning_confirmation.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(training_path.with_name(name))
+        related = training_path.with_name("score_entry_binance_candle_relative_positioning_replay.json")
+        plan, rule = report["plan"], report["rule"]
+        pending = positioning["evidence"]["pending_confirmations"]
+        keys = ("model", "cut", "trained_at_kst")
+        if (report["sources"]["positioning_replay_sha256"] != sha256(related.read_bytes()).hexdigest()
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]
+                or not any(item["market_regime"] == "range" and item["verdict"] == "SHORT"
+                           and all(rule[key] == item[key] for key in keys) for item in pending)
+                or any(row["market_regime"] != "range" or row["signal_at"] <= rule["trained_at_kst"] for row in plan["clocks"])):
+            return {"source": source, "status": "source_mismatch"}
+        summary = {"source": source, "status": report["status"], "rule": rule, "windows": len(plan["clocks"]),
+                   "nominees": len(plan["nominees"]), "missing_exact": report.get("funding_coverage", {}).get("missing_exact")}
+        if report["status"] != "historical_validation":
+            return summary
+        proof = report["evidence"]
+        if (summary["missing_exact"] or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        matched = proof["matched_monthly"]
+        return {**summary, "funded_at_55": proof["funded_at_55"], "matched_monthly": {key: matched[key] for key in
+                ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
