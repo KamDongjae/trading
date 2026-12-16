@@ -70,7 +70,7 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
             signal = pd.Timestamp(f"2026-06-01T{hour:02d}:00:00")
             fill = signal + pd.Timedelta(minutes=5)
             return {"signal_at": signal.isoformat(), "fill_at": fill.isoformat(), "complete_at": (fill + pd.Timedelta(hours=4)).isoformat(),
-                    "probability": trial_score, "fixed_score": fixed_score, "trial_net": actual, "fixed_net": -2.,
+                    "probability": trial_score, "fixed_score": fixed_score, "trial_net": actual, "fixed_net": actual,
                     "price_sign": 1, "verdict": "LONG", "fixed_side": "LONG"}
 
         rows = [row(9, .52, .57, -2.), row(10, .56, .51, 3.), row(11, .63, .58, 9.)]
@@ -83,7 +83,7 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         higher_cut = policy.proof(rows, .60)
         self.assertEqual(higher_cut["funded"]["sum_net_pct"], 9.)
 
-        rows[1]["trial_net"] = None
+        rows[1].update(trial_net=None, fixed_net=None)
         missing = policy.proof(rows, .55)
         self.assertEqual(missing["admitted_clocks"], 1)
         self.assertEqual(missing["verified_clocks"], 0)

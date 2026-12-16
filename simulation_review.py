@@ -469,6 +469,28 @@ def direction_research_evidence(calibrated):
                 "prior_rules_at_55": payoff["prior_rules_at_55"], "independent": {cohort: {side: {
                     state: payoff_result(row) for state, row in states.items() if row["nominees"]}
                     for side, states in sides.items()} for cohort, sides in payoff["independent"].items()}}
+        specialists = cross.get("regime_models", {})
+        if specialists.get("status") == "historical_validation":
+            def regime_result(row):
+                same_count = row["same_original_55_count"]
+                matched_at_55 = row.get("same_count_as_specialist_55", {})
+                return {"examined": row["examined"],
+                    "changed_direction": {arm: {"funded": paid(item["funded"]), "price_hits": item["gross_direction_hits"]}
+                        for arm, item in row["changed_direction"].items()},
+                    "at_55": {arm: {"funded": paid(item["funded"]), "price_hits": item["direction_hits"], "passes": item["passes"]}
+                        for arm, item in row["at_55"].items()},
+                    "same_count": {**{arm: paid(same_count[arm]["funded"]) for arm in ("fixed", "specialist")},
+                        "net_delta_pct_points": same_count["net_delta_pct_points"], "losses_avoided": same_count["losses_avoided"]},
+                    "same_count_at_specialist_55": {**{key: matched_at_55[key] for key in ("status", "specialist_positions", "fixed_below_55",
+                        "net_delta_pct_points", "losses_avoided") if key in matched_at_55},
+                        **{arm: paid(matched_at_55[arm]["funded"]) for arm in ("fixed", "specialist") if arm in matched_at_55},
+                        "months_that_remove_improvement": [month for month, item in matched_at_55.get("omit_each_month", {}).items()
+                            if item["net_delta_pct_points"] <= 0. or item["losses_avoided"] <= 0]}}
+
+            section["regime_models"] = {"source": specialists["source"], "prior_rules_at_55": specialists["prior_rules_at_55"],
+                "independent": {cohort: {method: {side: {state: regime_result(row) for state, row in states.items()
+                    if row["examined"] or row["at_55"]["specialist"]["offered"]} for side, states in sides.items()}
+                    for method, sides in methods.items()} for cohort, methods in specialists["independent"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -570,6 +592,12 @@ def compact_paper_decision(paper):
         cross_summary["payoff"] = pick(payoff, ("source", "fit_2025_nominees", "prior_rules_at_55")) | {
             "all_regimes": {cohort: {side: states["all"] for side, states in sides.items() if "all" in states}
                 for cohort, sides in payoff["independent"].items()}}
+    specialists = cross.get("regime_models", {})
+    if specialists:
+        cross_summary["regime_models"] = pick(specialists, ("source", "prior_rules_at_55")) | {
+            "independent": {cohort: {method: {side: {state: row for state, row in states.items()
+                if state == "all" or row["at_55"]["specialist"]["passes"]} for side, states in sides.items()}
+                for method, sides in methods.items()} for cohort, methods in specialists["independent"].items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -1310,6 +1338,24 @@ def historical_signed_direction_snapshot(root):
     return snapshot
 
 
+def regime_specialist_forward_snapshot(root, report):
+    trial = report.get("regime_specialist_paper", {})
+    if not trial or trial.get("status") == "unavailable":
+        return trial
+    try:
+        registration = read_json(root / "results" / "score_entry_binance_candle_cross_section_regime_models_paper_registration.json")
+        keys = ("revision", "registered_at_kst", "parent_revision", "mode")
+        costs = ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor")
+        if (any(trial[key] != registration[key] for key in keys) or any(trial[key] != report[key] for key in costs)
+                or trial["parent_revision"] != report["revision"] or trial["side"] != "SHORT" or trial["mode"] != "paper_only"):
+            return {"status": "source_mismatch"}
+        return {**{key: trial[key] for key in (*keys, "status", "side", "published_clocks", "independent_contract_receipts",
+                                               "settlement_coverage", "sealed_score_direction_alignment", "latest_forecasts")},
+                "funded_score_by_regime": trial["by_score"]["funded_score"]["by_regime"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "not_available"}
+
+
 def cross_section_forward_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_cross_section_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1322,10 +1368,12 @@ def cross_section_forward_snapshot(root, slot):
             return {"source": source, "status": "source_mismatch"}
         observed = datetime.fromisoformat(report["observed_at_kst"])
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
+        specialist = regime_specialist_forward_snapshot(root, report)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
-                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage") if key in report}}
+                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage") if key in report},
+                **({"regime_specialist_paper": specialist} if specialist else {})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2593,6 +2641,7 @@ def cross_section_direction_snapshot(root, paper):
                                                            ("large_loss_net_pct", "candidate_rules")),
                 "peer_direction": cross_section_scored_snapshot(root, report, digest, "peer_direction", "independent_scores", ("universe", "fit")),
                 "payoff": cross_section_scored_snapshot(root, report, digest, "payoff", "independent_scores", ("fit_2025_nominees", "prior_rules_at_55")),
+                "regime_models": cross_section_scored_snapshot(root, report, digest, "regime_models", "independent_scores", ("prior_rules_at_55",)),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

@@ -16,6 +16,7 @@ from threadpoolctl import threadpool_limits
 import register_binance_cross_section_paper as registration
 import score_entry_binance_candle_feed as feed
 import score_entry_binance_candle_raw_direction_policy as entry_policy
+import score_entry_binance_candle_cross_section_regime_models as regime_models
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
@@ -150,7 +151,7 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
     return rated, forecasts, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
 
 
-def publish(db, plan, source, now, clock):
+def publish(db, plan, source, now, clock, specialist=None):
     signal, catalog, warm, symbols = source
     revision = plan["metadata"]["revision"]
     if signal is None or symbols is None or not pd.Timestamp(plan["metadata"]["registered_at_kst"]) < signal <= now() < signal + DELAY:
@@ -168,13 +169,21 @@ def publish(db, plan, source, now, clock):
         context = f"{revision}/{choice['verdict']}"
         choice["adaptive_entry"] = ({"status": "outside_funded_score_support", "eligible": False} if score is None else
                                     entry_policy.admission(db, context, signal, state, score))
+    variants = {revision: forecasts}
+    if specialist is not None and pd.Timestamp(specialist["metadata"]["registered_at_kst"]) < signal:
+        try:
+            shorts = regime_models.paper_shorts(specialist, plan, rated, forecasts)
+            if shorts:
+                variants[specialist["metadata"]["revision"]] = shorts
+        except (KeyError, TypeError, ValueError) as error:
+            scan["regime_specialist_error"] = str(error)
     sealed = max(now(), clock())
     if not signal <= sealed < signal + DELAY:
         return {"status": "missed_publication", "ranked_contracts": len(rated)}
     with db:
-        db.execute("INSERT OR IGNORE INTO cross_section_clock VALUES (?,?,?,?,?,?,?,?)", (
-            revision, signal.isoformat(), sealed.isoformat(), (signal + DELAY).isoformat(), (signal + DELAY + HOLD).isoformat(),
-            state, len(rated), json.dumps(forecasts, allow_nan=False)))
+        db.executemany("INSERT OR IGNORE INTO cross_section_clock VALUES (?,?,?,?,?,?,?,?)", [(
+            key, signal.isoformat(), sealed.isoformat(), (signal + DELAY).isoformat(), (signal + DELAY + HOLD).isoformat(),
+            state, len(rated), json.dumps(choices, allow_nan=False)) for key, choices in variants.items()])
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -269,7 +278,7 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
              for state, group in admitted.items()}}
 
 
-def audit(db, meta, observed):
+def audit(db, meta, observed, *, report_adaptive=True):
     clocks = db.execute("SELECT * FROM cross_section_clock WHERE revision=? AND sealed_at<=? ORDER BY signal_at",
                         (meta["revision"], observed.isoformat())).fetchall()
     exact = {(row["signal_at"], row["contract"]): json.loads(row["evidence"]) for row in db.execute(
@@ -308,31 +317,47 @@ def audit(db, meta, observed):
             results[state] = {"admitted_at_55": len(chosen), "funded_at_55": paid, "disjoint_direction_checks": len(checked),
                               "actual_price_direction_hits": hits}
         sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results, "latest": directions[-1] if directions else None}
-    return {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
+    result = {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
             "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due),
                                     "clocks_due": len(due), "due_nominations_without_exact_receipts": unsettled},
             "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned},
-            "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides,
-            "adaptive_thresholds": adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed)}
+            "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
+    if report_adaptive:
+        result["adaptive_thresholds"] = adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed)
+    return result
 
 
-def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events, model_path=registration.PLAN):
+def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
+            model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN):
     plan = registration.load(model_path)
     if plan is None:
         return {"status": "not_registered"}
+    specialist, specialist_error = None, None
+    try:
+        if specialist_path is not None:
+            specialist = regime_models.load_paper(plan["metadata"]["revision"], specialist_path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+        specialist_error = str(error)
     journal.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(journal, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         try:
-            scan = publish(db, plan, source, now, clock)
+            scan = publish(db, plan, source, now, clock, specialist)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
         issues = settle(db, plan["metadata"]["revision"], observed, quote, payments)
         result = {**audit(db, plan["metadata"], observed), "observed_at_kst": observed.isoformat(), "scan": scan,
                   "latest_settlement_errors": issues[:8], "settlement_error_count": len(issues)}
+        if specialist is not None:
+            meta = specialist["metadata"]
+            trial_issues = settle(db, meta["revision"], observed, quote, payments)
+            result["regime_specialist_paper"] = {**audit(db, meta, observed, report_adaptive=False), "side": "SHORT",
+                "parent_revision": meta["parent_revision"], "settlement_error_count": len(trial_issues), "latest_settlement_errors": trial_issues[:4]}
+        elif specialist_error is not None:
+            result["regime_specialist_paper"] = {"status": "unavailable", "error": specialist_error}
     write_json(output, result)
     return result
