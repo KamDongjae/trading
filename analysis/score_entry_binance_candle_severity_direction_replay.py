@@ -23,7 +23,12 @@ def source_rows():
     earlier = archive.nominee.source_book()[0]
     available = earlier.complete_at + archive.STUDY.AUDIT.SETTLEMENT_LAG
     earlier = earlier.loc[earlier.signal_at.ge(FIT_BEFORE) & available.lt(archive.REF.START)]
-    rows = attach_prior(pd.concat([earlier, ledger], ignore_index=True))
+    rows = label_moves(pd.concat([earlier, ledger], ignore_index=True), terms)
+    return rows, terms, hashes
+
+
+def label_moves(rows, terms):
+    rows = attach_prior(rows)
     fee, slip = terms["fee_per_side"], terms["slippage_per_side"]
     # Invert the original long fill, fee and funding calculation to recover the raw price change.
     friction = (1. + slip) / ((1. - slip) * (1. - fee))
@@ -33,7 +38,7 @@ def source_rows():
             or not np.sign(gross.where(gross.abs().gt(1.e-10), 0.)).eq(rows.price_sign).all()):
         raise ValueError("The reconstructed price changes must reproduce the sealed price directions")
     cutoff = (VOLATILITY_MULTIPLIER * rows.sd24).clip(lower=100. * ((1. + fee) * friction - 1.))
-    return rows.assign(large_move=gross.abs().ge(cutoff)), terms, hashes
+    return rows.assign(large_move=gross.abs().ge(cutoff))
 
 
 def direction_inputs(rows, _):
@@ -139,12 +144,16 @@ def robust_comparison(fixed, trial):
     return {**result, "without_best_trial": trimmed, "omit_each_month": omissions, "passes": bool(passes)}
 
 
-def adaptive_replay(fixed, trial):
+def admission_frames(fixed, trial):
     offers = trial.assign(fixed_score=fixed.probability.where(fixed.verdict.eq(trial.verdict)), fixed_side=fixed.verdict,
-                          fixed_net=fixed.net_pct, trial_net=trial.net_pct, score_valid=True, fill_at=trial.timestamp)
+                          fixed_net=fixed.net_pct, trial_net=trial.net_pct, score_valid=trial.probability.ge(0.), fill_at=trial.timestamp)
     leaders = archive.rank.nomination.leaders(offers).sort_values(["signal_at", "contract"])
-    contexts = {("all", state, side): archive.cross.RECORD(group, archive.FIELDS)
-                for (state, side), group in leaders.groupby(["market_regime", "verdict"])}
+    return {("all", state, side): archive.cross.RECORD(group, archive.FIELDS)
+            for (state, side), group in leaders.groupby(["market_regime", "verdict"])}
+
+
+def adaptive_replay(fixed, trial):
+    contexts = admission_frames(fixed, trial)
     return {calendar: archive.observe({"move_size_direction": contexts}, calendar, cross_calendar=False)
             for calendar in sorted(trial.cohort.unique())}
 
