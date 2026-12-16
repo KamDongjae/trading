@@ -330,6 +330,8 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240, *,
             write_json(schema_path, schema)
             # 편집 작업이면 작업 폴더(임시 사본)에만 쓸 수 있게 workspace-write, 그 외는 읽기 전용
             command = [executable(name), "exec"]
+            if os.name == "nt":
+                command += ["--config", "features.prefer_mxc=true"]
             if reasoning_effort is not None:
                 command += ["--config", f"model_reasoning_effort={json.dumps(reasoning_effort)}"]
             command += ["--sandbox", "workspace-write" if edit_directory else "read-only",
@@ -1469,9 +1471,10 @@ def retry_scope_rejection(root, run_id):
     retryable = {"ValueError: Position cleanup is handled manually",
                  f"ValueError: Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines (0)"}
     reason = rejected["error"]
+    local_stop = reason in retryable or reason.startswith("ValueError: The editor returned no source changes.")
     if (any(item["run_id"] != run_id for item in (original, critique, final, rejected))
             or original["author"] != "Claude" or critique["author"] != "GPT" or critique["independent_cross_review"] is not True
-            or rejected["status"] != "rejected" or reason not in retryable or rejected["file"] != final["code_target"].strip()
+            or rejected["status"] != "rejected" or not local_stop or rejected["file"] != final["code_target"].strip()
             or rejected["plan"] != final["code_change"] or is_manual_cleanup_plan(rejected["plan"])
             or read_json(root / STRATEGY_FILE).get("source_run") != run_id):
         raise ValueError("Only the current independently agreed plan stopped by the earlier scope or empty-patch check can be retried")
