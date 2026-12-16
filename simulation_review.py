@@ -112,6 +112,9 @@ MANUAL_CLEANUP_MARKERS = ("hold_cap", "close_tracked", "_auto_close_check", "_au
                           "_auto_pos_matches", "auto_entry_hold_h", "auto_entry_binance_long_hold_h",
                           "보유시간상한", "포지션매칭", "자동정리")
 MANUAL_CLEANUP_EXCLUSIONS = ("건드리지않습니다", "수정하지않습니다", "변경하지않습니다", "수정대상에서제외합니다", "변경대상에서제외합니다")
+MANUAL_CLEANUP_ACTION = re.compile(r"(?:변경|수정|적용|편집|활성화|복구|수행|추가|제거|삭제|교체)(?:하고|하며|하되|합니다|하세요|한다|하도록)")
+MANUAL_CLEANUP_EXCLUDED_ITEM = re.compile(
+    r"(?:\d+시간)?자동정리|보유시간상한|포지션매칭(?:복구)?|" + "|".join(re.escape(marker) for marker in MANUAL_CLEANUP_MARKERS if marker.isascii()), re.IGNORECASE)
 
 
 def mentions_manual_cleanup(text):
@@ -124,8 +127,18 @@ def is_manual_cleanup_plan(plan):
         normalized = "".join(sentence.split()).rstrip(".!?")
         if not mentions_manual_cleanup(sentence):
             continue
+        heading, separator, listed = normalized.partition(":")
+        if not separator:
+            heading, separator, listed = normalized.partition("：")
+        if (separator and any(heading == prefix + ending for prefix in ("아래는", "다음은", "아래항목은", "다음항목은")
+                              for ending in MANUAL_CLEANUP_EXCLUSIONS)
+                and not MANUAL_CLEANUP_ACTION.search(listed)
+                and all(re.fullmatch(r"[\w.·/-]+", item)
+                        and (not mentions_manual_cleanup(item) or MANUAL_CLEANUP_EXCLUDED_ITEM.fullmatch(item))
+                        for item in listed.split(","))):
+            continue
         exclusion = next((suffix for suffix in MANUAL_CLEANUP_EXCLUSIONS if normalized.endswith(suffix)), None)
-        if exclusion is None or re.search(r"(?:변경|수정|적용|편집|활성화|복구)(?:하고|하며|하되|합니다|하세요|한다)", normalized.removesuffix(exclusion)):
+        if exclusion is None or MANUAL_CLEANUP_ACTION.search(normalized.removesuffix(exclusion)):
             return True
     return False
 
@@ -596,6 +609,9 @@ def direction_research_evidence(calibrated):
         followthrough_extension = cross.get("followthrough_extension", {})
         if followthrough_extension.get("status") in {"settled", "incomplete_pricing"}:
             section["followthrough_extension"] = followthrough_extension
+        admission_walk = cross.get("admission_walk", {})
+        if admission_walk.get("status") == "historical_validation":
+            section["admission_walk"] = admission_walk
         result["cross_section_direction"] = section
     return result
 
@@ -751,6 +767,8 @@ def compact_paper_decision(paper):
         cross_summary["trend_followthrough"] = followthrough
     if followthrough_extension := cross.get("followthrough_extension"):
         cross_summary["followthrough_extension"] = followthrough_extension
+    if admission_walk := cross.get("admission_walk"):
+        cross_summary["admission_walk"] = admission_walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3046,6 +3064,45 @@ def followthrough_extension_snapshot(root, parent, earlier):
         return {"source": source, "status": "not_available"}
 
 
+def admission_walk_snapshot(root, parent, extension):
+    path = root / "results" / "score_entry_binance_candle_admission_walk.json"
+    source = path.relative_to(root).as_posix()
+    if extension.get("status") != "settled":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        previous = (root / extension["source"]).read_bytes()
+        expected = {**json.loads(previous)["sources"], "followthrough_extension_sha256": sha256(previous).hexdigest()}
+        report = read_json(path)
+        proof = report["proof"]
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation" or report["sources"] != expected or report["cadence_hours"] != INTERVAL_HOURS
+                or report["actual_win_floor"] != .55 or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["proof_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        outcomes = {}
+        for mode, trials in proof["policies"].items():
+            outcomes[mode] = {}
+            for calendar, row in trials.items():
+                transitions = row["transitions"]
+                actions = row["actions"]
+                if (len(actions) != row["positions"]["paid"]["n"]
+                        or any(entry["sealed_review_at_kst"] >= entry["signal_at"] or entry["probability"] < entry["cut"] for entry in actions)
+                        or any(event["latest_prior_settlement_kst"] is not None and event["latest_prior_settlement_kst"] >= event["review_at_kst"]
+                               for event in transitions)):
+                    return {"source": source, "status": "source_mismatch"}
+                outcomes[mode][calendar] = {"opportunity_clocks": row["opportunity_clocks"], "positions": row["positions"],
+                    "rule_transitions": [{**{key: event[key] for key in ("regime", "side", "status", "review_at_kst")},
+                                          **{key: event["rule"][key] for key in ("model", "gate", "cut")},
+                                          **({"confirmation_funded": event["rule"]["forward"]["funded"],
+                                              "confirmation_without_best": event["rule"]["forward"]["funded_without_best_trade"],
+                                              "failed_checks": event["rule"]["confirmation_checks"]["failed_checks"]} if "forward" in event["rule"] else {})}
+                                         for event in transitions if event["rule"] is not None]}
+        return {"source": source, "status": report["status"], "policies": outcomes,
+                **{key: report[key] for key in ("paid_contracts", "opportunity_clocks", "cadence_hours", "candidate_cuts", "actual_win_floor")}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3273,6 +3330,7 @@ def cross_section_direction_snapshot(root, paper):
         analog = context_analog_snapshot(root, report, digest)
         rank = pair_rank_snapshot(root, report, digest)
         followthrough = nominee_direction_snapshot(root, report, rank, "trend_followthrough")
+        followthrough_extension = followthrough_extension_snapshot(root, report, followthrough)
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
@@ -3290,7 +3348,8 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
-                "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension_snapshot(root, report, followthrough),
+                "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension,
+                "admission_walk": admission_walk_snapshot(root, report, followthrough_extension),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
