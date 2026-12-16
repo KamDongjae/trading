@@ -5,6 +5,7 @@ import json
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 from scipy.special import expit, logit
 from threadpoolctl import threadpool_limits
 
@@ -43,6 +44,27 @@ def inputs():
     return known, held, terms, {**extra, **sources, refit.OUT.name: sha256(material).hexdigest()}
 
 
+def fit_research_adjustment(inputs, anchor, outcomes, weights, *, bounds=None):
+    # The paper model seals the source of its optimizer. This study varies weights and bounds independently.
+    prior = logit(anchor.to_numpy().clip(1.e-4, 1. - 1.e-4))
+    labels = outcomes.to_numpy(dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    if weights.shape != labels.shape or not np.isfinite(weights).all() or not (weights > 0.).all():
+        raise ValueError("Expected one finite positive weight per settled row")
+    penalty = 12.
+
+    def objective(coefficients):
+        linear = prior + inputs @ coefficients
+        loss = np.dot(weights, np.logaddexp(0., linear) - labels * linear) + .5 * penalty * np.dot(coefficients, coefficients)
+        gradient = inputs.T @ (weights * (expit(linear) - labels)) + penalty * coefficients
+        return loss, gradient
+
+    fitted = minimize(objective, np.zeros(inputs.shape[1]), method="L-BFGS-B", jac=True, bounds=bounds, options={"maxiter": 500})
+    if not fitted.success or not np.isfinite(fitted.x).all():
+        raise ValueError(f"Cannot fit a stable research correction: {fitted.message}")
+    return fitted.x
+
+
 def fit_directions(known):
     precise = known.loc[known.price_sign.ne(0.)]
     outcomes = precise.price_sign.gt(0.)
@@ -55,9 +77,10 @@ def fit_directions(known):
         raise ValueError("The earlier exact net payoffs must supply a finite positive regret scale")
     weighted = original * (1. + 2. * (distance / scale).clip(upper=1.))
     weighted *= original.sum() / weighted.sum()
-    directions = {name: BASE.regularized_adjustment(precise, outcomes, "original_up_nonflat", DESIGN,
-                    design_matrix=confidence.direction_design, sample_weights=weights)
-                  for name, weights in ((BASELINE, original), (WEIGHTED, weighted))}
+    directions = {
+        BASELINE: BASE.regularized_adjustment(precise, outcomes, "original_up_nonflat", DESIGN, design_matrix=confidence.direction_design),
+        WEIGHTED: fit_research_adjustment(confidence.direction_design(precise, DESIGN), precise.original_up_nonflat, outcomes, weighted),
+    }
     return directions, confidence.fit_costs(precise), scale
 
 
@@ -72,8 +95,8 @@ def calibration_inputs(rows, _):
 
 def calibrate(history):
     sample = history.loc[history.price_sign.ne(0.)]
-    return BASE.regularized_adjustment(sample, sample.price_sign.gt(0.), "raw_direction_estimate", False,
-                                      design_matrix=calibration_inputs, bounds=((None, None), (-.75, 1.)))
+    return fit_research_adjustment(calibration_inputs(sample, None), sample.raw_direction_estimate,
+                                   sample.price_sign.gt(0.), weighted_windows(sample), bounds=((None, None), (-.75, 1.)))
 
 
 def forecast(rows, raw, costs, correction):
