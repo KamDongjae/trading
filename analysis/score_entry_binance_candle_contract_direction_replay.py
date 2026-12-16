@@ -112,7 +112,7 @@ def comparisons(held, models, seen):
     return result
 
 
-def range_transfer(known, held, terms, previous_fit):
+def range_transfer_book(held, terms):
     raw = RANGE_ARCHIVE.read_bytes()
     source = json.loads(raw)
     plan = source["plan"]
@@ -136,18 +136,22 @@ def range_transfer(known, held, terms, previous_fit):
     offered["original_hurdle"] = offered.probability.div(direction).clip(0., 1.)
     offered["flat_probability"] = offered.original_flat
     offered["signed_strength"] = offered.price_up_probability - offered.price_down_probability
-    forecasts, fit = fit_and_score(known, offered, REF.START)
-    if fit["offsets"] != previous_fit["offsets"]:
-        raise ValueError("The transfer may not refit the original rule")
     quotes = refit.cross.depth.leaders.receipt_rows(source["new_exact_receipts"])
     priced = offered.join(quotes.set_index(REF.KEYS), on=REF.KEYS, validate="one_to_one")
     if priced[["price_sign", "long_net_pct", "short_net_pct"]].isna().any(axis=None):
         raise ValueError("Every additional forecast needs both funded outcomes")
+    return offered, priced, {"source_sha256": sha256(raw).hexdigest(), "reserved_clocks": len(clock),
+                             "overlapping_clocks_removed": len(clock) - len(free), "additional_exact_nominees": len(priced)}
+
+
+def range_transfer(known, held, terms, previous_fit):
+    offered, priced, archive = range_transfer_book(held, terms)
+    forecasts, fit = fit_and_score(known, offered, REF.START)
+    if fit["offsets"] != previous_fit["offsets"]:
+        raise ValueError("The transfer may not refit the original rule")
     settled = {method: previous.settle(priced, rows) for method, rows in {REGISTERED: offered, **forecasts}.items()}
     checked = comparisons(settled[REGISTERED], settled, fit["offsets"])
-    return {"source_sha256": sha256(raw).hexdigest(), "reserved_clocks": len(clock),
-            "overlapping_clocks_removed": len(clock) - len(free), "additional_exact_nominees": len(priced),
-            "comparisons": {name: checked[name] for name in ("all", "range/LONG", "range/SHORT")}}
+    return {**archive, "comparisons": {name: checked[name] for name in ("all", "range/LONG", "range/SHORT")}}
 
 
 def main():
