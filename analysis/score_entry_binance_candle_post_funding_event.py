@@ -58,7 +58,7 @@ def scan_events(path, contract, ticker, bitcoin, market):
     return rows.assign(contract=contract, ticker=ticker).reset_index()
 
 
-def candidates(observed):
+def candidates(observed, *, all_nominees=False):
     path = REF.CATALOG.parent
     catalog = json.loads(REF.CATALOG.read_text(encoding="utf-8-sig"))
     kinds = json.loads((path / "_subtypes.json").read_text(encoding="utf-8-sig"))
@@ -70,9 +70,11 @@ def candidates(observed):
     with ThreadPoolExecutor(max_workers=4) as pool:
         parts = list(pool.map(lambda pair: scan_events(path, *pair, bitcoin, market), members))
     offers = pd.concat([part for part in parts if part is not None and not part.empty], ignore_index=True)
-    leaders = offers.sort_values(["signal_at", "priority", "contract"], ascending=[True, False, True]).drop_duplicates("signal_at")
-    return leaders.assign(timestamp=leaders.signal_at + ROTATION.ENTRY, complete_at=leaders.signal_at + ROTATION.ENTRY + ROTATION.HOLD,
-                          block_start=leaders.signal_at.dt.to_period("M").dt.start_time).reset_index(drop=True)
+    ranked = offers.sort_values(["signal_at", "priority", "contract"], ascending=[True, False, True])
+    if not all_nominees:
+        ranked = ranked.drop_duplicates("signal_at")
+    return ranked.assign(timestamp=ranked.signal_at + ROTATION.ENTRY, complete_at=ranked.signal_at + ROTATION.ENTRY + ROTATION.HOLD,
+                         block_start=ranked.signal_at.dt.to_period("M").dt.start_time).reset_index(drop=True)
 
 
 def design(rows):
