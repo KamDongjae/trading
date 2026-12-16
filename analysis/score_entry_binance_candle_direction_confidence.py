@@ -73,13 +73,18 @@ def fit(known):
     return direction, fit_costs(nonflat)
 
 
-def rate(held, fitted, *, price_design=direction_design):
-    coefficients, costs = fitted
+def conditional_costs(held, costs):
     amounts = direction_design(held, "fixed_slope")
     hurdle = {}
     for side, (fit_cost, prior) in costs.items():
         anchor = PAID.hurdle_inputs(held, side, prior).original_cost_clear.clip(1.e-4, 1. - 1.e-4)
         hurdle[side] = expit(logit(anchor) + amounts @ fit_cost)
+    return hurdle
+
+
+def rate(held, fitted, *, price_design=direction_design):
+    coefficients, costs = fitted
+    hurdle = conditional_costs(held, costs)
     forecasts = {"registered": held}
     for name, fit_direction in coefficients.items():
         initial = logit(held.original_up_nonflat.clip(1.e-4, 1. - 1.e-4))
