@@ -648,7 +648,7 @@ def direction_research_evidence(calibrated):
                     "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage",
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
-                    "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit"):
+                    "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -823,7 +823,7 @@ def compact_paper_decision(paper):
                                      "cross_section_long_coverage", "absolute_cut_walk", "conditional_tail_walk",
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
                                      "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
-                                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit")))
+                                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -5004,6 +5004,48 @@ def admission_order_fit_snapshot(directory, parent, vintage_cost):
         return {"source": source, "status": "not_available"}
 
 
+def capacity_confirmation_snapshot(directory, parent, discovery):
+    name = "score_entry_binance_candle_capacity_confirmation.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        prefix = "score_entry_binance_candle_"
+        archive_names = ("capacity_cut_replay", "price_first_up_short_confirmation", "expanded_training_holdout",
+                         "regime_specialist_holdout", "extreme_candidate_depth")
+        files = {key: directory / f"{prefix}{key}.json" for key in archive_names}
+        previous = {key: path.read_bytes() for key, path in files.items()}
+        hashes = {**json.loads(previous["capacity_cut_replay"])["sources"],
+                  **{files[key].name: sha256(material).hexdigest() for key, material in previous.items()}}
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                  "hold_minutes", "score_floor")
+        evidence, plan = report["evidence"], report["plan"]
+        proof = report["funding_coverage"]
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        actual = {(row["signal_at"], row["contract"]) for row in report["new_exact_receipts"]}
+        rated = {(row["signal_at"], row["contract"]) for row in plan["forecasts"]}
+        if (discovery["status"] != "historical_validation" or report["sources"] != hashes
+                or any(report[key] != parent[key] for key in fields) or len(plan["clocks"]) != evidence["reserved_clocks"]
+                or len(rated) != evidence["scored_clocks"] or not actual.issubset(rated)
+                or proof["missing_exact"] or len(actual) != proof["required_contract_clocks"]
+                or len(actual) != proof["verified_receipts_in_plan"]
+                or (report["reference_months"], report["fraction"]) != (3, .75)
+                or digest(evidence) != report["evidence_sha256"] or digest(plan) != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        metrics = {}
+        for key, row in evidence["results"].items():
+            metrics[key] = {"profiles": {arm: {k: result[k] for k in (
+                "paid", "physical_hits", "passes_deletion_checks")} for arm, result in row["profiles"].items()},
+                "equal_count": {k: row["equal_count"][k] for k in (
+                    "fixed", "trial", "net_delta_pct_points", "losses_avoided", "same_signal_clocks", "passes")},
+                "passes": row["passes"]}
+        return {"source": source, "status": report["status"], "reserved_by_regime": evidence["reserved_by_regime"],
+                "new_exact_contracts": len(actual), "results": metrics}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5112,6 +5154,7 @@ def cross_section_direction_snapshot(root, paper):
         admission = admission_walk_snapshot(root, report, followthrough_extension)
         refit = direction_refit_snapshot(directory, report)
         vintage_cost = vintage_cost_calibration_snapshot(directory, report, refit)
+        capacity = capacity_cut_replay_snapshot(directory, report, vintage_cost)
         severity = severity_direction_snapshot(root, report, admission)
         break_even = direction_overlay_snapshot(root, report, severity, "funded_break_even_curve")
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
@@ -5166,8 +5209,9 @@ def cross_section_direction_snapshot(root, paper):
                 "entry_boundary_replay": entry_boundary_replay_snapshot(directory, report),
                 "direction_refit": refit,
                 "vintage_cost_calibration": vintage_cost,
-                "capacity_cut_replay": capacity_cut_replay_snapshot(directory, report, vintage_cost),
+                "capacity_cut_replay": capacity,
                 "admission_order_fit": admission_order_fit_snapshot(directory, report, vintage_cost),
+                "capacity_confirmation": capacity_confirmation_snapshot(directory, report, capacity),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
