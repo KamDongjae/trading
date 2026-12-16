@@ -128,26 +128,47 @@ def paper_account_records(root, now):
                    "account_snapshot_kst": str(account_time) if account_time else None}
 
 
+def attach_entry_features(root, samples):
+    by_ticker = {}
+    for case in samples:
+        if case["exchange"] == "binance":
+            entered = timestamp(case["entry_time"])
+            if entered is not None:
+                by_ticker.setdefault(case["ticker"], []).append((case, entered - timedelta(minutes=10), entered))
+    if not by_ticker:
+        return
+    for path in sorted(root.glob("binance_score_diagnostics_v2_*.csv")):
+        try:
+            stream = path.open(encoding="utf-8-sig", newline="")
+        except FileNotFoundError:
+            continue
+        with stream:
+            rows = csv.reader(stream)
+            columns = {key: index for index, key in enumerate(next(rows, []))}
+            if "ticker" not in columns or "timestamp" not in columns:
+                continue
+            ticker, stamp = columns["ticker"], columns["timestamp"]
+            required_index = max(ticker, stamp)
+            fields = [(key, columns[key]) for key in FEATURES if key in columns]
+            for row in rows:
+                if len(row) <= required_index or row[ticker] not in by_ticker:
+                    continue
+                score_time = row[stamp]
+                scored = timestamp(score_time)
+                if scored is None:
+                    continue
+                for case, start, end in by_ticker[row[ticker]]:
+                    if start <= scored <= end and score_time > case.get("score_time", ""):
+                        case["score_time"] = score_time
+                        case["entry_features"] = {key: row[index] for key, index in fields if index < len(row) and row[index]}
+
+
 def collect_auto_entry_losses(root, now, prior_breaches=()):
     cases, sources = paper_account_records(root, now)
     losses = sorted((c for c in cases if c["roi_at_5x"] < -30), key=lambda c: c["roi_at_5x"])
     peers = sorted((c for c in cases if c["roi_at_5x"] >= -30),
                    key=lambda c: c["entry_time"], reverse=True)
-    samples = losses[:20] + peers[:20]
-    by_ticker = {}
-    for case in samples:
-        if case["exchange"] == "binance":
-            by_ticker.setdefault(case["ticker"], []).append(case)
-    for path in sorted(root.glob("binance_score_diagnostics_v2_*.csv")) if by_ticker else ():
-        for row in csv_rows(path):
-            for case in by_ticker.get(row.get("ticker"), ()):
-                score_time = row.get("timestamp") or ""
-                scored = timestamp(score_time)
-                entered = timestamp(case["entry_time"])
-                if (scored and entered - timedelta(minutes=10) <= scored <= entered
-                        and score_time > case.get("score_time", "")):
-                    case["score_time"] = score_time
-                    case["entry_features"] = {key: row[key] for key in FEATURES if row.get(key)}
+    attach_entry_features(root, losses[:20] + peers[:20])
     def position_key(case):
         return (case["exchange"], case["ticker"], case["side"], case["entry_time"])
 
