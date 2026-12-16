@@ -1499,6 +1499,23 @@ def regime_specialist_forward_snapshot(root, report):
         return {"status": "not_available"}
 
 
+def raw_short_forward_snapshot(path, report):
+    raw = report.get("raw_short_paper")
+    if not raw or raw["status"] == "unavailable":
+        return raw
+    try:
+        trial = read_json(path.with_name("score_entry_binance_candle_cross_section_raw_short_paper_registration.json"))
+        metadata = {key: value for key, value in trial.items() if key != "revision"}
+        proof = sha256(json.dumps(metadata, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
+        fields = ("revision", "registered_at_kst", "mode", "parent_revision", "regime", "side")
+        if (proof != trial["revision"] or any(trial[key] != raw[key] for key in fields)
+                or trial["cut"] != raw["raw_score_cut"] or trial["parent_revision"] != report["revision"]):
+            return {"status": "source_mismatch"}
+        return raw
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"status": "unavailable"}
+
+
 def cross_section_forward_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_cross_section_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1512,11 +1529,12 @@ def cross_section_forward_snapshot(root, slot):
         observed = datetime.fromisoformat(report["observed_at_kst"])
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         specialist = regime_specialist_forward_snapshot(root, report)
+        raw_short = raw_short_forward_snapshot(path, report)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
                 **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage") if key in report},
-                **({"regime_specialist_paper": specialist} if specialist else {})}
+                **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2806,12 +2824,17 @@ def regime_specialist_holdout_snapshot(root, parent_digest):
             return {"source": source, "status": "source_mismatch"}
         fields = ("reserved_clocks", "specialist_offered", "specialist_with_funded_score", "specialist_months", "passes",
                   "pooled_at_55", "specialist_short_at_55", "pooled_same_raw_rank_counts", "specialist_same_counts",
-                  "same_count_unmatched", "net_delta_pct_points", "losses_avoided", "omit_each_month")
+                  "matched_pooled_below_funded_55", "same_count_unmatched", "net_delta_pct_points", "losses_avoided", "omit_each_month")
+        raw_fields = ("offered", "funded", "direction_hits", "passes")
+        calendars = {cohort: {state: {**{key: row[key] for key in fields if key in row},
+                         "raw_fixed_cuts": {side: {cut: {key: data[key] for key in raw_fields} for cut, data in cuts.items()}
+                                            for side, cuts in row.get("pooled_raw_fixed_cuts", {}).items()}}
+                     for state, row in regimes.items() if state == "all" or row["reserved_clocks"]}
+                    for cohort, regimes in replay["by_calendar"].items()}
         return {"source": source, "status": status, "scope": replay["scope"], "ranked_contract_windows": replay["ranked_contract_windows"],
                 "paper_checks": replay["paper_checks"], "funding_coverage": replay["funding_coverage"],
                 "strict_clocks": sum(row["cohort"] == "outside_recorded_activity" for row in plan["clocks"]),
-                "by_calendar": {cohort: {state: {key: row[key] for key in fields if key in row} for state, row in regimes.items()
-                    if state == "all" or row["reserved_clocks"]} for cohort, regimes in replay["by_calendar"].items()}}
+                "by_calendar": calendars}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 

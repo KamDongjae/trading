@@ -16,6 +16,7 @@ from threadpoolctl import threadpool_limits
 import register_binance_cross_section_paper as registration
 import score_entry_binance_candle_feed as feed
 import score_entry_binance_candle_raw_direction_policy as entry_policy
+import score_entry_binance_candle_raw_short_paper as raw_short_paper
 import score_entry_binance_candle_cross_section_regime_models as regime_models
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
@@ -454,6 +455,12 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         parent_book = read_book(db, plan["metadata"]["revision"], observed)
         result = {**audit(db, plan["metadata"], observed, book=parent_book), "observed_at_kst": observed.isoformat(), "scan": scan,
                   "latest_settlement_errors": issues[:8], "settlement_error_count": len(issues)}
+        try:
+            raw_short = raw_short_paper.audit(plan["metadata"], parent_book, observed, READY_LAG)
+            if raw_short is not None:
+                result["raw_short_paper"] = raw_short
+        except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+            result["raw_short_paper"] = {"status": "unavailable", "error": str(error)}
         if specialist is not None:
             meta = specialist["metadata"]
             trial_issues = settle(db, meta["revision"], observed, quote, payments)
