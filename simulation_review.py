@@ -117,6 +117,7 @@ RETURN_REVIEW_FOCUS = (
     "hourly_prior_nomination_calibration은 과거 가격 방향 보정에 두 후보 종목을 쓴 비교입니다. "
     "two_leader_replay에서는 실제 가격으로 확인한 대체 종목의 수익 기회와 진입 전 점수로 다시 고른 결과를 구분하세요. "
     "opportunities_allowing_overlap은 한 손실에 여러 대안이 흑자였을 때 각각 포함합니다. "
+    "ex_contract_breadth에서는 후보 종목을 뺀 시장 폭이 실제 가격 방향과 비용 차감 후 성과를 함께 개선했는지 확인하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2162,15 +2163,16 @@ def independent_price_direction_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
-def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False):
+def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, study=None):
     directory = root / "results"
-    study = "hourly_price_prior" if hourly_prior else "joint_price_and_win"
+    study = study or ("hourly_price_prior" if hourly_prior else "joint_price_and_win")
     path = directory / f"score_entry_binance_candle_{study}_replay.json"
     source = path.relative_to(root).as_posix()
     try:
         report = read_json(path)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
-        report_key = "earlier_hourly_report_sha256" if hourly_prior else "earlier_joint_report_sha256"
+        report_key = {"hourly_price_prior": "earlier_hourly_report_sha256", "joint_price_and_win": "earlier_joint_report_sha256",
+                      "ex_contract_breadth": "earlier_breadth_report_sha256"}[study]
         paths = {report_key: directory / f"score_entry_binance_candle_funded_{study}.json",
                  "reference_quotes_sha256": directory / "score_entry_binance_candle_raw_direction_independent_calendar.json"}
         if (any(report[key] != paper[key] for key in fields)
@@ -2694,6 +2696,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "hourly_price_prior_replay": joint_price_and_win_replay_snapshot(root, report, hourly_prior=True),
                 "hourly_prior_nomination_calibration": funded_study_snapshot(root, report, "hourly_prior_nomination_calibration"),
                 "two_leader_replay": two_leader_replay_snapshot(root, report),
+                "ex_contract_breadth": funded_study_snapshot(root, report, "ex_contract_breadth"),
+                "ex_contract_breadth_replay": joint_price_and_win_replay_snapshot(root, report, study="ex_contract_breadth"),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),

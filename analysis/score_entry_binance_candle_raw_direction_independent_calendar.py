@@ -89,6 +89,10 @@ def reserve(observed, already_used, strictly_used):
 def frozen_leaders(clocks, expanded, baseline):
     features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[CLOCK], since=START,
                                          supplemental=lambda bars: closed_inputs.measurements(bars)[["atr_pct"]])
+    return leaders_from_features(features, expanded, baseline)
+
+
+def leaders_from_features(features, expanded, baseline):
     fields = expanded["metadata"]["features"]
     with threadpool_limits(limits=1):
         submitted = expanded["model"].predict_proba(features[fields])
