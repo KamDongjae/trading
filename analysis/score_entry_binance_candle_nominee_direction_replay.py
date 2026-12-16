@@ -224,7 +224,7 @@ def adaptive_replay(incumbent, trial, *, use_earlier_same_calendar=False):
             for review_at in sorted(block for block in reviews if REF.START <= block <= windows.review_at.max()):
                 known = history.loc[history.available_at.lt(review_at)].sort_values("signal_at")
                 previous = status
-                if not status or review_at in history_events or status["status"] == "confirmation_failed":
+                if not status or review_at in history_events or status["status"] in policy.FAILED_STATES:
                     status = policy.next_state(cross.RECORD(known, fields), status, review_at)
                 proposed = signal_blocks.get(review_at)
                 if proposed is None:

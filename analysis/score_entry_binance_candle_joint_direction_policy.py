@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 import score_entry_binance_candle_funded_direction_pair_choice as choice
+from score_entry_binance_candle_raw_direction_policy import FAILED_STATES, recent_performance, restore_confirmation_times
 from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTHS, TARGET
 
 
@@ -110,7 +111,7 @@ def choose_rule(offers, arms):
 
 def next_state(book, previous, arms, selected_at):
     rule = previous.get("rule")
-    if rule and previous["status"] != "confirmation_failed":
+    if rule and previous["status"] not in FAILED_STATES:
         start = pd.Timestamp(previous["candidate_selected_at_kst"])
         future = book.loc[book.signal_at.gt(start)]
         checked = proof(future, rule)
@@ -118,7 +119,18 @@ def next_state(book, previous, arms, selected_at):
             state = "awaiting_confirmation"
         else:
             state = "confirmed" if checked["passes_55_profit_and_score"] else "confirmation_failed"
-        return {**previous, "status": state, "forward": checked}
+        result = {**previous, "status": state, "forward": checked}
+        if confirmation := previous.get("confirmed_at_kst"):
+            recent = future.loc[future.signal_at.gt(pd.Timestamp(confirmation))]
+            scored = choice.choose(recent, rule["model"], rule["cut"], rule["positive_expected_net"])
+            positions = AUDIT.execute(scored.loc[scored.admitted], "probability").sort_values("signal_at")
+            monitor = recent_performance(positions.net_pct)
+            result["post_confirmation"] = monitor
+            if monitor["enough_evidence"] and not monitor["passes"]:
+                result["status"] = "performance_failed"
+        elif state == "confirmed":
+            result["confirmed_at_kst"] = selected_at.isoformat()
+        return result
     rule, training = choose_rule(AUDIT.recent(book, selected_at), arms)
     verified = book.verified_at.notna()
     return {"status": "awaiting_confirmation" if rule else "awaiting_training", "rule": rule,
@@ -130,12 +142,17 @@ def review(db, revision, arms, offers, checked_at):
     record_payouts(db, revision, offers, checked_at)
     block = checked_at.floor("6h").isoformat()
     latest = db.execute("""SELECT block_at,sealed_at,rules FROM paper_joint_policy_review
-                           WHERE revision=? AND block_at<=? ORDER BY block_at DESC LIMIT 1""", (revision, block)).fetchone()
+                           WHERE revision=? AND block_at<=? AND sealed_at<=? ORDER BY block_at DESC LIMIT 1""",
+                        (revision, block, checked_at.isoformat())).fetchone()
     book = payout_book(db, revision, offers, checked_at)
     # Keep the normal settlement lag so awaiting quotes do not bias the most recent review block.
     eligible = book.loc[(book.complete_at + AUDIT.SETTLEMENT_LAG).lt(checked_at)]
     if latest is None or latest["block_at"] != block:
         previous = {} if latest is None else json.loads(latest["rules"])
+        if latest is not None:
+            restore_confirmation_times(previous, db.execute("""SELECT sealed_at,rules FROM paper_joint_policy_review
+                                       WHERE revision=? AND sealed_at<=? ORDER BY block_at""", (revision, latest["sealed_at"])),
+                                       selected_field="candidate_selected_at_kst")
         rules = {state: next_state(eligible.loc[eligible.market_regime.eq(state)], previous.get(state, {}), arms, checked_at)
                  for state in STATES}
         with db:
@@ -143,6 +160,8 @@ def review(db, revision, arms, offers, checked_at):
                        (revision, block, checked_at.isoformat(), json.dumps(rules, allow_nan=False)))
             latest = db.execute("SELECT block_at,sealed_at,rules FROM paper_joint_policy_review WHERE revision=? AND block_at=?",
                                 (revision, block)).fetchone()
+        if latest["sealed_at"] > checked_at.isoformat():
+            raise ValueError("A joint paper rule cannot be read before its review was sealed")
     recent = AUDIT.recent(eligible, checked_at).dropna(subset=["verified_at"])
     readiness = {}
     for state in STATES:

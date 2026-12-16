@@ -168,11 +168,11 @@ def observe(frames, cohort, *, cross_calendar):
                 append_signal(proposals, held, state_of_rule, frozen, now)
             boundary = (block - policy.LOOKBACK).isoformat()
             span = tuple((key, bisect_left(dates[key], boundary), bisect_left(ready[key], now)) for key in training)
-            if span != signature or state_of_rule == "confirmation_failed":
+            if span != signature or state_of_rule in policy.FAILED_STATES:
                 signature = span
                 prior = {key: training[key][first:last] for key, first, last in span}
                 previous = state_of_rule
-                if state_of_rule in {"awaiting_training", "confirmation_failed"}:
+                if state_of_rule == "awaiting_training" or state_of_rule in policy.FAILED_STATES:
                     choice = qualify(prior)
                     if choice:
                         frozen = {**choice, "trained_at_kst": now, "review_at_kst": now}
@@ -189,6 +189,13 @@ def observe(frames, cohort, *, cross_calendar):
                             checks = confirmation_checks(later, frozen["cut"], proof)
                             state_of_rule = "confirmed" if not checks["failed_checks"] else "confirmation_failed"
                             frozen = {**frozen, "forward": proof, "confirmation_checks": checks, "review_at_kst": now}
+                    if confirmation := frozen.get("confirmed_at_kst"):
+                        recent = policy.monitor_rule(sample, frozen["cut"], confirmation)
+                        if recent["enough_evidence"] and not recent["passes"]:
+                            state_of_rule = "performance_failed"
+                            frozen = {**frozen, "post_confirmation": recent, "review_at_kst": now}
+                    elif state_of_rule == "confirmed":
+                        frozen["confirmed_at_kst"] = now
                 if state_of_rule != previous or not history or history[-1]["regime"] != state or history[-1]["side"] != side:
                     latest = max((ready[key][last - 1] for key, first, last in span if first < last), default=None)
                     history.append({"regime": state, "side": side, "status": state_of_rule, "review_at_kst": now,

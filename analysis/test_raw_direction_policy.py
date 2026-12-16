@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 
@@ -64,6 +65,75 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertFalse(report["passes"])
         self.assertEqual(compared["missing_matched_funding_clocks_by_month"], {"2026-04": 1})
         self.assertEqual(compared["positions_per_arm"], 8)
+
+    def test_confirmation_must_survive_leaving_out_a_month(self):
+        rows = observations(("2026-01", "2026-02", "2026-03"), True)
+        rows = [row for row in rows if row["probability"] >= .55]
+        for i, row in enumerate(rows):
+            won = i < 8
+            row.update(price_sign=1, trial_net=5. if won else -.8, fixed_net=-8., probability=.72 if won else .62)
+        result = policy.proof(rows, .55)
+        self.assertTrue(result["enough_evidence"])
+        self.assertTrue(result["funded_without_best_trade"]["meets_55_and_positive_net_in_this_sample"])
+        omitted = result["funded_omit_each_entry_month"]["2026-01"]
+        self.assertEqual(omitted["wins"], 4)
+        self.assertFalse(omitted["meets_55_and_positive_net_in_this_sample"])
+        self.assertFalse(result["passes"])
+
+    def test_fresh_losses_suspend_a_confirmed_cut_and_require_new_confirmation(self):
+        training = observations(("2026-01", "2026-02", "2026-03"), True)
+        confirmed_at = pd.Timestamp("2026-06-10T12:02:00")
+        bad_at = pd.Timestamp("2026-12-10T06:03:00")
+        self.check_up(training, pd.Timestamp("2026-03-10T06:02:00"))
+        confirmation = training + observations(("2026-04", "2026-05", "2026-06"), True)
+        self.assertEqual(self.check_up(confirmation, confirmed_at)["confirmed_at_kst"], confirmed_at.isoformat())
+        followed = confirmation + observations(("2026-07", "2026-08", "2026-09"), True)
+        good = self.check_up(followed, pd.Timestamp("2026-09-10T06:02:00"))
+        self.assertTrue(good["post_confirmation"]["passes"])
+        rows = followed + observations(("2026-10", "2026-11", "2026-12"), False)
+        failed = self.check_up(rows, bad_at)
+        self.assertTrue(failed["forward"]["passes"])
+        self.assertEqual(failed["post_confirmation"]["funded"]["wins"], 0)
+        self.assertEqual(failed["status"], "performance_failed")
+        self.assertTrue(policy.admission(self.db, "rev", bad_at, "up", .9)["eligible"])
+        self.assertFalse(policy.admission(self.db, "rev", bad_at + pd.Timedelta(minutes=1), "up", .9)["eligible"])
+        thaw = bad_at + pd.Timedelta(hours=6)
+        replacing = self.check_up(rows, thaw)
+        self.assertEqual(replacing["status"], "awaiting_confirmation")
+        self.assertEqual(replacing["selected_at_kst"], thaw.isoformat())
+        pending = self.check_up(rows, thaw + pd.Timedelta(hours=6))
+        self.assertEqual(pending["forward"]["verified_clocks"], 0)
+
+    def test_performance_requires_both_positive_returns_and_the_win_floor(self):
+        for returns in ([10.] * 6 + [-1.] * 6, [1.] * 7 + [-2.] * 5):
+            with self.subTest(returns=returns):
+                outcome = policy.recent_performance([1.] * 20 + returns)
+                self.assertEqual(outcome["funded"]["n"], 12)
+                self.assertTrue(outcome["enough_evidence"])
+                self.assertFalse(outcome["passes"])
+        pending = policy.recent_performance([-1.] * 20 + [None])
+        self.assertFalse(pending["enough_evidence"])
+        self.assertEqual(pending["missing_positions"], 1)
+
+    def test_legacy_confirmed_rule_recovers_its_original_seal(self):
+        self.check_up(observations(("2026-01", "2026-02", "2026-03"), True), pd.Timestamp("2026-03-10T06:02:00"))
+        rows = observations(("2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06"), True)
+        first = pd.Timestamp("2026-06-10T12:02:00")
+        self.check_up(rows, first)
+        self.check_up(rows, first + pd.Timedelta(hours=6))
+        with self.db:
+            saved = self.db.execute("SELECT block_at,rules FROM paper_raw_price_direction_policy_review").fetchall()
+            for row in saved:
+                rules = json.loads(row["rules"])
+                rules["up"].pop("confirmed_at_kst", None)
+                self.db.execute("UPDATE paper_raw_price_direction_policy_review SET rules=? WHERE revision=? AND block_at=?",
+                                (json.dumps(rules), "rev", row["block_at"]))
+        real = self.check_up(rows, first + pd.Timedelta(hours=12))
+        self.assertEqual(real["confirmed_at_kst"], first.isoformat())
+
+    def check_up(self, rows, now):
+        regimes = {state: rows if state == "up" else [] for state in policy.REGIMES}
+        return policy.review(self.db, "rev", regimes, now)["by_regime"]["up"]
 
     def test_below_cut_clock_leaves_room_for_the_next_trade(self):
         def row(hour, trial_score, fixed_score, actual):

@@ -12,6 +12,7 @@ from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTH
 CUTS = (TARGET, .575, .60)
 REGIMES = tuple(state for state in STATES if state != "unknown")
 REVIEW_HOURS = 6
+FAILED_STATES = ("confirmation_failed", "performance_failed")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_raw_price_direction_policy_review (
     revision TEXT NOT NULL,
@@ -87,6 +88,8 @@ def proof(rows, cut):
               and matched["positions_per_arm"] >= MIN_CALIBRATION and not matched["missing_matched_funding_clocks_by_month"])
     paid = observed_target(net)
     trimmed = observed_target(net.drop(net.idxmax())) if len(net) else paid
+    entry_months = pd.Series([row["signal_at"][:7] for row in verified], dtype=str)
+    omitted = {month: observed_target(net.loc[entry_months.ne(month)]) for month in sorted(months)}
     price_gain = sum(int((row["price_sign"] > 0) == (row["verdict"] == "LONG"))
                      - int((row["price_sign"] > 0) == (row["fixed_side"] == "LONG"))
                      for row in verified if row["price_sign"] != 0)
@@ -95,23 +98,51 @@ def proof(rows, cut):
                                    columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
     passes = (enough and paid["meets_55_and_positive_net_in_this_sample"] and trimmed["meets_55_and_positive_net_in_this_sample"]
+              and all(item["meets_55_and_positive_net_in_this_sample"] for item in omitted.values())
               and price_gain >= 0 and ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.
               and all(item["net_delta_pct_points"] > 0. and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()))
     return {"enough_evidence": bool(enough), "admitted_clocks": len(admitted), "verified_clocks": len(verified),
             "verified_trade_months": len(months), "funded": paid, "funded_without_best_trade": trimmed,
+            "funded_omit_each_entry_month": omitted,
             "extra_correct_price_directions_on_same_clocks": price_gain, "score_order": ordering,
             "matched_trade_count_and_cost": matched, "passes": bool(passes)}
 
 
+def recent_performance(returns):
+    sample = pd.Series(list(returns), dtype=float).iloc[-MIN_CALIBRATION:]
+    verified = sample.dropna()
+    paid = observed_target(verified)
+    enough = len(verified) == MIN_CALIBRATION
+    return {"window_positions": MIN_CALIBRATION, "observed_positions": len(sample), "funded": paid,
+            "missing_positions": len(sample) - len(verified), "enough_evidence": enough,
+            "passes": bool(enough and paid["meets_55_and_positive_net_in_this_sample"])}
+
+
+def monitor_rule(rows, cut, confirmed_at):
+    held = disjoint_entries([row for row in rows if row["signal_at"] > confirmed_at and row["probability"] >= cut])
+    performance = recent_performance(row["trial_net"] if row["price_sign"] is not None else None for row in held)
+    return {**performance, "first_signal_at_kst": held[-MIN_CALIBRATION]["signal_at"] if len(held) >= MIN_CALIBRATION
+            else (held[0]["signal_at"] if held else None), "latest_signal_at_kst": held[-1]["signal_at"] if held else None}
+
+
 def next_state(rows, previous, checked, *, cuts=CUTS):
     cut = previous.get("cut")
-    if cut is not None and previous["status"] != "confirmation_failed":
+    if cut is not None and previous["status"] not in FAILED_STATES:
         expected = [row for row in rows if row["signal_at"] > previous["selected_at_kst"]]
         forward = proof(expected, cut)
         status = "awaiting_confirmation"
         if forward["enough_evidence"]:
             status = "confirmed" if forward["passes"] else "confirmation_failed"
-        return {**previous, "status": status, "forward": forward}
+        confirmation = previous.get("confirmed_at_kst")
+        result = {**previous, "status": status, "forward": forward}
+        if confirmation is not None:
+            recent = monitor_rule(rows, cut, confirmation)
+            result["post_confirmation"] = recent
+            if recent["enough_evidence"] and not recent["passes"]:
+                result["status"] = "performance_failed"
+        elif status == "confirmed":
+            result["confirmed_at_kst"] = checked.isoformat()
+        return result
     recent = [row for row in rows if row["signal_at"] >= (checked - LOOKBACK).isoformat()]
     training = [(cut, proof(recent, cut)) for cut in cuts]
     candidates = [(min(item["net_delta_pct_points"] for item in evidence["matched_trade_count_and_cost"]["omit_each_month"].values()),
@@ -124,6 +155,21 @@ def next_state(rows, previous, checked, *, cuts=CUTS):
     return {"status": "awaiting_confirmation", "cut": -negative_cut, "selected_at_kst": checked.isoformat(), "training": evidence}
 
 
+def restore_confirmation_times(previous, snapshots, *, selected_field="selected_at_kst"):
+    missing = {state for state, rule in previous.items() if rule["status"] == "confirmed" and "confirmed_at_kst" not in rule}
+    if not missing:
+        return
+    for row in snapshots:
+        past = json.loads(row["rules"])
+        for state in tuple(missing):
+            rule = past.get(state, {})
+            if rule.get("status") == "confirmed" and rule.get(selected_field) == previous[state][selected_field]:
+                previous[state]["confirmed_at_kst"] = row["sealed_at"]
+                missing.remove(state)
+        if not missing:
+            break
+
+
 def review(db, revision, regimes, checked, *, cuts=CUTS):
     block = checked.floor(f"{REVIEW_HOURS}h").isoformat()
     latest = db.execute("""SELECT block_at,sealed_at,rules FROM paper_raw_price_direction_policy_review
@@ -131,6 +177,9 @@ def review(db, revision, regimes, checked, *, cuts=CUTS):
                         (revision, checked.isoformat())).fetchone()
     if latest is None or latest["block_at"] != block:
         previous = {} if latest is None else json.loads(latest["rules"])
+        if latest is not None:
+            restore_confirmation_times(previous, db.execute("""SELECT sealed_at,rules FROM paper_raw_price_direction_policy_review
+                                       WHERE revision=? AND sealed_at<=? ORDER BY block_at""", (revision, latest["sealed_at"])))
         rules = {state: next_state([row for row in regimes[state] if pd.Timestamp(row["complete_at"]) + READY_LAG <= checked],
                                    previous.get(state, {}), checked, cuts=cuts) for state in REGIMES}
         with db:

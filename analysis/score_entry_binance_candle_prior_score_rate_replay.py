@@ -123,7 +123,7 @@ def confirmation_replay(rows):
         for state, past in evidence.items():
             matured = past.loc[past.released_at.lt(block)]
             previous = rules.get(state, {})
-            if last_counts.get(state) != len(matured) or previous.get("status") == "confirmation_failed":
+            if last_counts.get(state) != len(matured) or previous.get("status") in POLICY.FAILED_STATES:
                 records = STUDY.settlement.records(matured, fields)
                 current = POLICY.next_state(records, previous, block)
                 rules[state] = current
