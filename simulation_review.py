@@ -569,6 +569,9 @@ def direction_research_evidence(calibrated):
         holdout = cross.get("regime_specialist_holdout", {})
         if holdout.get("status") in {"settled", "incomplete_pricing"}:
             section["regime_specialist_holdout"] = holdout
+        analog = cross.get("context_analog_replay", {})
+        if analog.get("status") == "historical_validation":
+            section["context_analog_replay"] = analog
         result["cross_section_direction"] = section
     return result
 
@@ -689,6 +692,9 @@ def compact_paper_decision(paper):
     specialist_holdout = cross.get("regime_specialist_holdout", {})
     if specialist_holdout:
         cross_summary["regime_specialist_holdout"] = specialist_holdout
+    analog = cross.get("context_analog_replay", {})
+    if analog:
+        cross_summary["context_analog_replay"] = analog
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2839,6 +2845,44 @@ def regime_specialist_holdout_snapshot(root, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def context_analog_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_context_analog_replay.json"
+    source = path.relative_to(root).as_posix()
+    stem = "score_entry_binance_candle_cross_section"
+    input_files = {"cross_section_2025_exact_sha256": f"{stem}_2025_exact.json", "extreme_2026_sha256": f"{stem}_extreme_2026.json",
+                   "funded_calibration_sha256": f"{stem}_funded_calibration.json", "extension_sha256": "score_entry_binance_candle_regime_specialist_holdout.json"}
+    try:
+        report = read_json(path)
+        policy = report["raw_6h_policy"]
+        forecasts, decisions = report["forecasts"], policy["decisions"]
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in input_files.items()}}
+        if (report["status"] != "historical_validation" or any(report["sources"][key] != digest for key, digest in expected.items())
+                or any(report[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or sha256(json.dumps(forecasts, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["forecasts_sha256"]
+                or sha256(json.dumps(decisions, sort_keys=True, allow_nan=False).encode()).hexdigest() != policy["decisions_sha256"]
+                or any(not row["locked_at_kst"] < row["signal_at"] or (row["last_training_paid_kst"] is not None
+                       and not row["last_training_paid_kst"] < row["locked_at_kst"]) for row in decisions)):
+            return {"source": source, "status": "source_mismatch"}
+        methods = {}
+        for method, cohorts in report["by_method"].items():
+            methods[method] = {}
+            for cohort, sides in cohorts.items():
+                methods[method][cohort] = {side: {"at_55": states["all"]["at_55"]["funded"],
+                    "passed_regimes": [state for state, row in states.items() if state != "all" and row["passes"]]}
+                    for side, states in sides.items()}
+        policy_results = {cohort: {side: {"funded": states["all"]["adaptive_6h"]["funded"],
+            "passed_regimes": [state for state, row in states.items() if state != "all" and row["passes"]]}
+            for side, states in sides.items()} for cohort, sides in policy["by_calendar"].items()}
+        return {"source": source, "status": report["status"], "closed_nominees_by_calendar": report["closed_nominees_by_calendar"],
+                "diagnosis_on_raw_down_short_57_5": report["diagnosis_on_raw_down_short_57_5"], "methods": methods,
+                "raw_6h_policy": {"opportunities": len(decisions), "admitted": sum(row["admitted"] for row in decisions),
+                                  "lookback_months": policy["review_lookback_months"], "by_calendar": policy_results}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2871,6 +2915,7 @@ def cross_section_direction_snapshot(root, paper):
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
+                "context_analog_replay": context_analog_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
