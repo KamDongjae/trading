@@ -658,7 +658,7 @@ def direction_research_evidence(calibrated):
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
-                    "frozen_down_short_confirmation", "contract_direction_replay"):
+                    "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -779,6 +779,8 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["frozen_down_short_confirmation"] = confirmation
     if contract_replay := cross.get("contract_direction_replay"):
         cross_summary["contract_direction_replay"] = contract_replay
+    if up_short_variance := cross.get("up_short_variance_extension"):
+        cross_summary["up_short_variance_extension"] = up_short_variance
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
@@ -5304,6 +5306,38 @@ def contract_direction_replay_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def up_short_variance_extension_snapshot(directory, parent):
+    name = "score_entry_binance_candle_up_short_variance_extension.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        confirmation = directory / "score_entry_binance_candle_up_short_variance_confirmation.json"
+        training = directory / "score_entry_binance_candle_adverse_semivariance.json"
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        evidence = report["evidence"]
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (any(report[key] != parent[key] for key in terms) or report["funding_coverage"]["missing_exact"]
+                or any(sha256(path.read_bytes()).hexdigest() != report["sources"][path.name] for path in (confirmation, training))
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+
+        def paid(row):
+            return {key: row[key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+
+        all_trades, new_trades = evidence["updated_combined"], evidence["supplement_only"]
+        matched = all_trades["matched"]
+        return {"source": source, "status": report["status"], "locked_rule": report["lock"],
+                "remaining_market_hours": evidence["remaining_market_hours"], "new_positions": evidence["new_positions"],
+                "baseline": paid(all_trades["baseline"]), "guarded": paid(all_trades["guarded"]),
+                "guarded_new_only": paid(new_trades["guarded"]), "confirmation_passed": evidence["confirmation_passed"],
+                "same_count": {"n": matched["trial"]["n"], "net_delta_pct_points": matched["net_delta_pct_points"],
+                               "losses_avoided": matched["losses_avoided"], "severe_losses_avoided": matched["severe_losses_avoided"]}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5482,6 +5516,7 @@ def cross_section_direction_snapshot(root, paper):
                 "minute_label_refit": minute_labels,
                 "frozen_down_short_confirmation": frozen_down_short_confirmation_snapshot(directory, report, minute_labels),
                 "contract_direction_replay": contract_direction_replay_snapshot(directory, report),
+                "up_short_variance_extension": up_short_variance_extension_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

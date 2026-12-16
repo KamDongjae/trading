@@ -50,19 +50,17 @@ def source(terms, base):
     return lock, sources, blocked, prior
 
 
-def freeze(known, terms, lock, sources, blocked, prior):
-    observed = kst_now()
-    boundary = pd.Timestamp(lock["chosen_at"])
-    market = STUDY.PAYOFF.funded.market_history(observed, start=CROSS.VALIDATION)
+def eligible_clocks(market, boundary, observed):
     eligible = market.loc[(market.index > boundary) & market.market_state.eq("up"), "market_state"]
     clocks = eligible.rename("market_regime").rename_axis("signal_at").reset_index()
     clocks = clocks.assign(timestamp=clocks.signal_at + STUDY.ROTATION.ENTRY,
                            block_start=clocks.signal_at.dt.to_period("M").dt.start_time)
     clocks["complete_at"] = clocks.timestamp + STUDY.ROTATION.HOLD
-    ready = clocks.loc[(clocks.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(observed)]
-    chosen, counts = REF.TOP.balanced.sample_clocks(ready, blocked, per_state=LIMIT, salt=COHORT)
-    clocks = ready.loc[ready.signal_at.isin(chosen), REF.CLOCK].assign(cohort=COHORT)
-    print("Reserved", len(clocks), "from", counts["up"], "previously unused up-market hours", flush=True)
+    return clocks.loc[(clocks.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(observed)]
+
+
+def quote_nominees(known, terms, lock, prior, clocks, market):
+    boundary = pd.Timestamp(lock["chosen_at"])
     features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[REF.CLOCK],
                                          since=boundary, supplemental=CROSS.measurements)
     panel = CROSS.design(features, market)
@@ -76,15 +74,26 @@ def freeze(known, terms, lock, sources, blocked, prior):
         anchor = original.probability.div(original.price_down_probability)
         if not anchor.between(0., 1.).all():
             raise ValueError("The raw cost estimate must agree with the nominated price direction")
-        original = REPLAY.attach_prior(original.assign(original_hurdle=anchor, cohort=COHORT))
+        original = REPLAY.attach_prior(original.assign(original_hurdle=anchor))
         cost = discovery.forecast_control(known, original, REF.START)
-        baseline = REPLAY.entries(cost, cut=lock["floor"]).reset_index(drop=True)
+        baseline = REPLAY.entries(cost, cut=lock["floor"]).reset_index(drop=True).assign(cohort=clocks.cohort.iloc[0])
         historical = discovery.attach(discovery.chronological_cost_scores(known))
         masked = discovery.attach(baseline)
         predictions, audit = discovery.rate(historical, masked)
     if any(prior["final_fit"][key] != audit[key] for key in ("training_candidates", "training_severe_losses")):
         raise ValueError("Use exactly the same 2025 receipts that trained the original risk model")
-    held = predictions[ARM]
+    return predictions[ARM], audit
+
+
+def freeze(known, terms, lock, sources, blocked, prior):
+    observed = kst_now()
+    boundary = pd.Timestamp(lock["chosen_at"])
+    market = STUDY.PAYOFF.funded.market_history(observed, start=CROSS.VALIDATION)
+    ready = eligible_clocks(market, boundary, observed)
+    chosen, counts = REF.TOP.balanced.sample_clocks(ready, blocked, per_state=LIMIT, salt=COHORT)
+    clocks = ready.loc[ready.signal_at.isin(chosen), REF.CLOCK].assign(cohort=COHORT)
+    print("Reserved", len(clocks), "from", counts["up"], "previously unused up-market hours", flush=True)
+    held, audit = quote_nominees(known, terms, lock, prior, clocks, market)
     plan = {"clocks": CROSS.RECORD(clocks, [*REF.CLOCK, "cohort"]),
             "offered": CROSS.RECORD(held, [*CROSS.FIELDS, "risk", *discovery.FEATURES])}
     report = {**terms, "status": "sealed_before_pricing", "observed_at_kst": observed.isoformat(), "sources": sources,
@@ -92,6 +101,19 @@ def freeze(known, terms, lock, sources, blocked, prior):
               "seal_sha256": STUDY.proof_hash(plan), "blocked_sha256": STUDY.proof_hash(CROSS.RECORD(blocked, REF.WINDOW))}
     write_json(OUT, report)
     return report
+
+
+def affordable_trades(offers, prices):
+    quoted = offers.merge(prices, on=REF.KEYS, how="left", validate="one_to_one")
+    full = quoted.dropna(subset=["short_net_pct", "long_net_pct", "price_sign"])
+    return full.assign(net_pct=full.short_net_pct, direction_hit=full.price_sign.lt(0.))
+
+
+def evaluate(full, lock):
+    guarded = full.loc[full.risk.le(lock["risk_ceiling"])]
+    return {"complete_funded": len(full), "guard_unverified": int(full.risk.isna().sum()),
+            "baseline": observed_target(full.net_pct), "guarded": observed_target(guarded.net_pct),
+            "matched": discovery.comparison(full, guarded)}
 
 
 def main():
@@ -114,14 +136,10 @@ def main():
         raise ValueError("The confirmation requires only eligible upswing shorts after the selection time")
     carried = report.get("new_exact_receipts", [])
     prices, coverage, additional = CROSS.depth.price_plans(report, {COHORT: offers}, carried, all_choices=True, cache=CACHE)
-    quoted = offers.merge(prices, on=REF.KEYS, how="left", validate="one_to_one")
-    full = quoted.dropna(subset=["short_net_pct", "long_net_pct", "price_sign"])
-    full = full.assign(net_pct=full.short_net_pct, direction_hit=full.price_sign.lt(0.))
-    trial = full.loc[full.risk.le(lock["risk_ceiling"])]
-    matched = discovery.comparison(full, trial)
-    proof = {"reserved_clocks": len(clocks), "eligible_shorts": len(offers), "complete_funded": len(full),
-             "guard_unverified": int(full.risk.isna().sum()), "baseline": observed_target(full.net_pct),
-             "guarded": observed_target(trial.net_pct), "matched": matched,
+    full = affordable_trades(offers, prices)
+    evaluated = evaluate(full, lock)
+    matched = evaluated["matched"]
+    proof = {"reserved_clocks": len(clocks), "eligible_shorts": len(offers), **evaluated,
              "confirmation_passed": bool(not coverage["missing_exact"] and matched.get("passes_with_contract_concentration_check")
                                          and matched["severe_losses_avoided"] > 0)}
     write_json(OUT, {**report, "status": "incomplete_pricing" if coverage["missing_exact"] else "historical_validation",
