@@ -1443,6 +1443,25 @@ def historical_signed_direction_snapshot(root):
             snapshot[year] = {"source": source, "status": "not_available"}
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             snapshot[year] = {"source": source, "status": "unavailable", "detail": type(error).__name__}
+    path = directory / "binance_direct_sign_score_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        replay = read_json(path)
+        plan = replay["plan"]
+        hashes = {year: sha256((directory / names[key]).read_bytes()).hexdigest()
+                  for year, key in (("2022", "2022"), ("2023-12", "2023"))}
+        if (replay["status"] != "historical_paired_replay" or plan["sources_sha256"] != hashes
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != replay["seal_sha256"]):
+            snapshot["direct_price_score"] = {"source": source, "status": "source_mismatch"}
+        else:
+            fields = ("original_55_same_clocks", "direct_55", "direct_55_months", "passes")
+            snapshot["direct_price_score"] = {"source": source, "status": replay["status"],
+                "training_before_kst": plan["training"]["before_kst"], "calendars": {
+                    year: {key: row[key] for key in fields} for year, row in replay["calendars"].items()}}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        snapshot["direct_price_score"] = {"source": source, "status": "unavailable"}
     return snapshot
 
 

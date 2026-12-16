@@ -47,12 +47,12 @@ def model():
                                          l2_regularization=10., early_stopping=False, random_state=41)
 
 
-def fit(early):
-    inputs = early[list(FEATURES)].astype("float32")
+def fit(early, *, features=FEATURES, before=VALIDATION):
+    inputs = early[list(features)].astype("float32")
     weights = 1. / early.groupby("signal_at").contract.transform("size")
     direction = np.sign(early.proxy_price_ratio.sub(1.).where(early.proxy_price_ratio.sub(1.).abs().gt(depth.RAW.FLAT_TOLERANCE), 0.))
-    if set(direction) != {-1, 0, 1} or not early.complete_at.lt(VALIDATION).all():
-        raise ValueError("Use only pre-2025 completed candles with observed price signs")
+    if set(direction) != {-1, 0, 1} or not early.complete_at.lt(before).all():
+        raise ValueError("Use only candles completed before the training cutoff with observed price signs")
     price = model().fit(inputs, direction, sample_weight=weights / weights.mean())
     hurdle = {}
     for side, sign in zip(SIDES, (1, -1), strict=True):
@@ -63,9 +63,9 @@ def fit(early):
     return price, hurdle
 
 
-def rate_candidates(fitted, rows):
+def rate_candidates(fitted, rows, *, features=FEATURES):
     price, hurdle = fitted
-    inputs = rows[list(FEATURES)].astype("float32")
+    inputs = rows[list(features)].astype("float32")
     down, _, up = price.predict_proba(inputs).T
     verdict = np.where(up >= down, "LONG", "SHORT")
     return rows.assign(verdict=verdict, price_up_probability=up, price_down_probability=down,
