@@ -115,6 +115,7 @@ RETURN_REVIEW_FOCUS = (
     "long_mid_atr_replay의 롱 40점과 중간 ATR 결과를 side_pressure_and_volatility의 사전 학습 결과와 함께 확인하세요. "
     "hourly_price_prior에서는 가격 방향 학습에 쓴 2024년 시간봉과 2025년 비용 보정, 2026년 정산 결과를 구분하세요. "
     "hourly_prior_nomination_calibration은 과거 가격 방향 보정에 두 후보 종목을 쓴 비교입니다. "
+    "two_leader_replay에서는 실제 가격으로 확인한 대체 종목의 수익 기회와 진입 전 점수로 다시 고른 결과를 구분하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2192,6 +2193,38 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False):
         return {"source": source, "status": "not_available"}
 
 
+def two_leader_replay_snapshot(root, paper):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_two_leader_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        parents = {"earlier_hourly_report_sha256": "score_entry_binance_candle_funded_hourly_price_prior.json",
+                   "reference_quotes_sha256": "score_entry_binance_candle_raw_direction_independent_calendar.json",
+                   "earlier_candidate_selection_sha256": "score_entry_binance_candle_funded_raw_direction_candidate_selection.json"}
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in parents.items())
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        groups = {}
+        for calendar, states in report.get("by_calendar", {}).items():
+            groups[calendar] = {}
+            for state, stats in states.items():
+                groups[calendar][state] = {"native_leader_opportunities": stats["native_leader_opportunities"],
+                    **{name: {**{key: item[key] for key in ("funded", "admitted_by_side", "identical_clock_pairs",
+                                    "replaced_contracts_on_admitted_clocks", "same_clock_direction_hits_added", "passes")},
+                              "same_count": {key: item["matched_trade_count_and_cost"][key] for key in
+                                             ("positions_per_arm", "net_delta_pct_points", "losses_avoided", "omit_each_month")}}
+                       for name, item in stats.items() if "funded" in item}}
+        return {"source": source, "status": report["status"], "earlier_rule": report["earlier_rule"], "by_calendar": groups,
+                "funding_coverage": {key: report.get("funding_coverage", {}).get(key) for key in
+                                     ("requested_contracts", "reused_contracts", "new_verified_contracts", "missing_contracts")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def long_mid_atr_replay_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_long_mid_atr_replay.json"
@@ -2659,6 +2692,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "hourly_price_prior": funded_study_snapshot(root, report, "hourly_price_prior"),
                 "hourly_price_prior_replay": joint_price_and_win_replay_snapshot(root, report, hourly_prior=True),
                 "hourly_prior_nomination_calibration": funded_study_snapshot(root, report, "hourly_prior_nomination_calibration"),
+                "two_leader_replay": two_leader_replay_snapshot(root, report),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),

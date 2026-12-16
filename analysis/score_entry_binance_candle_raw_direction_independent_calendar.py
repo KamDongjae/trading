@@ -86,7 +86,7 @@ def reserve(observed, already_used, strictly_used):
     return pd.concat([strict, separate], ignore_index=True).sort_values("timestamp")
 
 
-def frozen_nominations(clocks, expanded, baseline):
+def frozen_leaders(clocks, expanded, baseline):
     features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[CLOCK], since=START,
                                          supplemental=lambda bars: closed_inputs.measurements(bars)[["atr_pct"]])
     fields = expanded["metadata"]["features"]
@@ -96,8 +96,11 @@ def frozen_nominations(clocks, expanded, baseline):
                                 long_net_pct=np.nan, short_net_pct=np.nan)
         leaders = paper.universe.top_directions(rated)
         offers = model.CAL.contracts(pd.concat(leaders.values(), ignore_index=True))
-        returns = model.lag.RETURNS.forecast_return(offers, np.asarray(baseline["coefficients"]), baseline["mode"])
-        return model.lag.nominate(returns)
+        return model.lag.RETURNS.forecast_return(offers, np.asarray(baseline["coefficients"]), baseline["mode"])
+
+
+def frozen_nominations(clocks, expanded, baseline):
+    return model.lag.nominate(frozen_leaders(clocks, expanded, baseline))
 
 
 def score(clocks, expanded, baseline, price):
