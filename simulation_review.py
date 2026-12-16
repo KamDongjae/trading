@@ -108,6 +108,8 @@ RETURN_REVIEW_FOCUS = (
     "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
     "새 가격 방향 모델의 장세별 진입 컷은 raw_price_direction_observer.adaptive_thresholds에서 확인하고, 컷을 고른 뒤 발생한 독립 정산으로 판정하세요. "
     "raw_direction_independent_calendar에서는 기존 가격 모델의 검증 시점과 겹치지 않는 표본과 로컬 연구 기록 전체와 겹치지 않는 표본을 구분하세요. "
+    "joint_price_and_win에서는 가격 방향과 비용 차감 후 결과를 함께 학습한 후보의 롱·숏 정산을 각각 확인하세요. "
+    "joint_price_side_specialists는 롱·숏 각자 원래 선정한 계약에서 같은 비용으로 따로 검증한 결과입니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2153,6 +2155,35 @@ def independent_price_direction_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
+def joint_price_and_win_replay_snapshot(root, paper):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_joint_price_and_win_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        paths = {"earlier_joint_report_sha256": directory / "score_entry_binance_candle_funded_joint_price_and_win.json",
+                 "reference_quotes_sha256": directory / "score_entry_binance_candle_raw_direction_independent_calendar.json"}
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or any(sha256(path.read_bytes()).hexdigest() != report["sources"][key] for key, path in paths.items())
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        result = {}
+        for cohort, groups in report.get("by_calendar", {}).items():
+            result[cohort] = {state: {name: {**{key: item[key] for key in (
+                "admitted_by_side", "missing_admissions_at_55", "paid_by_side_at_55", "max_score_by_side")},
+                "funded_at_55": item["trial"]["funded_at_55"], "actual_price_accuracy_pct": item["trial"]["actual_price_accuracy_pct"],
+                "matched_count": item["same_count_and_cost_at_55"]["positions_per_arm"],
+                "matched_net_delta_pct_points": item["same_count_and_cost_at_55"]["net_delta_pct_points"]}
+                for name, item in variants.items()} for state, variants in groups.items()}
+        confirmed = {calendar: {state: proof["passes"] for state, proof in groups.items()}
+                     for calendar, groups in report.get("earlier_rule_confirmation", {}).items()}
+        return {"source": source, "status": report["status"], "by_calendar": result, "earlier_rule_confirmation": confirmed}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -2589,6 +2620,9 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "capped_price_expectancy": funded_study_snapshot(root, report, "capped_price_expectancy"),
                 "raw_direction_regime_interactions": funded_study_snapshot(root, report, "raw_direction_regime_interactions"),
                 "raw_direction_admission_attribution": funded_study_snapshot(root, report, "raw_direction_admission_attribution"),
+                "joint_price_and_win": funded_study_snapshot(root, report, "joint_price_and_win"),
+                "joint_price_and_win_replay": joint_price_and_win_replay_snapshot(root, report),
+                "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
