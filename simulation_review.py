@@ -3251,6 +3251,49 @@ def severity_direction_snapshot(root, parent, admission):
         return {"source": source, "status": "not_available"}
 
 
+def range_short_transfer_snapshot(root, parent, extension):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_range_short_transfer.json"
+    source = path.relative_to(root).as_posix()
+    if extension.get("status") != "settled":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"], "coverage": report.get("funding_coverage")}
+        evidence = report["evidence"]
+        earlier = directory / "score_entry_binance_candle_cross_section_2025_exact.json"
+        hashes = {"cross_section_2025_exact_sha256": sha256(earlier.read_bytes()).hexdigest(),
+                  "followthrough_extension_sha256": sha256((root / extension["source"]).read_bytes()).hexdigest()}
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        adaptive = evidence["adaptive_2026"]
+        if (report["funding_coverage"]["missing_exact"] or any(report["sources"][key] != value for key, value in hashes.items())
+                or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(report["plan_2025"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]
+                or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(row["last_training_settlement_kst"] >= row["locked_at_kst"]
+                       for method in evidence["recalibrated"].values() for row in method["training"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
+                or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
+                       for action in adaptive["actions"])
+                or any(event["latest_prior_settlement_kst"] is not None and event["latest_prior_settlement_kst"] >= event["review_at_kst"]
+                       for event in adaptive["transitions"])):
+            return {"source": source, "status": "source_mismatch"}
+        selection = evidence["earlier_candidate"]
+        if selection and (not evidence["recalibrated"][selection["method"]]["walked_2025"][f"{selection['floor']:.3f}"]["passes_comparison"]
+                          or selection["confirmation"] != evidence["recalibrated"][selection["method"]]["frozen_2026_diagnostic_only"][f"{selection['floor']:.3f}"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, "status": report["status"], "scope": report["scope"], "earlier_candidate": selection,
+                "raw_floors": {year: {cut: {"funded": row["funded"], "passes": row["passes"]} for cut, row in cuts.items()}
+                               for year, cuts in evidence["raw_floors"].items()},
+                "recalibrated": {name: {"direction_2026": values["direction_2026"],
+                                         "funded_55_diagnostic": values["frozen_2026_diagnostic_only"]["0.550"]["funded"]}
+                                 for name, values in evidence["recalibrated"].items()},
+                "adaptive_2026": {"opportunity_clocks": adaptive["opportunity_clocks"], "paid": adaptive["positions"]["paid"]}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3499,6 +3542,7 @@ def cross_section_direction_snapshot(root, paper):
                 "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
                 "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension,
                 "admission_walk": admission, "severity_direction": severity_direction_snapshot(root, report, admission),
+                "range_short_transfer": range_short_transfer_snapshot(root, report, followthrough_extension),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
