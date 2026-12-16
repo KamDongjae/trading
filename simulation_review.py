@@ -3227,6 +3227,21 @@ def resume_timed_out_review(root, result, strategy_path, pending_path):
         return review(root, result, strategy_path, pending_path)
 
 
+def has_pinned_review_result(root, result):
+    if "binance_funded_four_hour_paper" not in result:
+        return False
+    try:
+        proposal = read_json(root / "discussion" / "claude_to_gpt.json")
+        account = (result.get("loss_cases") or {}).get("account_refresh")
+        if (proposal.get("run_id") != result["run_id"] or proposal.get("cut") not in {row["cut"] for row in result["candidates"]}
+                or not {"entry_rule", "loss_analysis", "auto_entry_losses"} <= proposal.keys()
+                or (account is not None and proposal.get("account_refresh") != account)):
+            return False
+        return proposal.get("return_review_basis") == return_review_basis(review_result_evidence(result))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def run(root, now, simulate_only):
     if not simulate_only:
         maintain_discussion_archive(root, now)
@@ -3272,12 +3287,13 @@ def run(root, now, simulate_only):
         finally:
             pending.unlink(missing_ok=True)
     result = daily["runs"][run_id]
-    snapshot = funded_four_hour_snapshot(root, slot)
-    previous_snapshot = result.get("binance_funded_four_hour_paper")
-    fresh_paper = snapshot.get("same_review_slot") or snapshot.get("calibrated_liquid_universe", {}).get("same_review_slot")
-    if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or fresh_paper)):
-        result["binance_funded_four_hour_paper"] = snapshot
-        write_json(result_path, daily)
+    if simulate_only or is_new or not has_pinned_review_result(root, result):
+        snapshot = funded_four_hour_snapshot(root, slot)
+        previous_snapshot = result.get("binance_funded_four_hour_paper")
+        fresh_paper = snapshot.get("same_review_slot") or snapshot.get("calibrated_liquid_universe", {}).get("same_review_slot")
+        if is_new or (snapshot != previous_snapshot and (previous_snapshot is None or fresh_paper)):
+            result["binance_funded_four_hour_paper"] = snapshot
+            write_json(result_path, daily)
     if not simulate_only and not publish_deferred:
         try:
             resume_timed_out_review(root, result, strategy_path, pending_path)
