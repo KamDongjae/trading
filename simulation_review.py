@@ -3235,9 +3235,18 @@ def severity_direction_snapshot(root, parent, admission):
             return {"source": source, "status": "source_mismatch"}
         groups = {context: {key: item[key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}
                   for context, item in evidence["matched_by_month_regime_side_at_55"].items()}
+        adaptive = {}
+        for calendar, replay in evidence["adaptive_replay"].items():
+            if (len(replay["actions"]) != replay["positions"]["paid"]["n"]
+                    or any(action["sealed_review_at_kst"] >= action["signal_at"] for action in replay["actions"])
+                    or any(event["latest_prior_settlement_kst"] is not None and event["latest_prior_settlement_kst"] >= event["review_at_kst"]
+                           for event in replay["transitions"])):
+                return {"source": source, "status": "source_mismatch"}
+            adaptive[calendar] = {"opportunity_clocks": replay["opportunity_clocks"], "paid": replay["positions"]["paid"],
+                "rules_confirmed": sum(row["status"] == "confirmed" for row in replay["transitions"])}
         return {"source": source, "status": report["status"], "scope": report["scope"],
                 **{key: evidence[key] for key in ("fixed", "trial", "direction_by_calendar", "matched_by_month_at_55")},
-                "matched_by_month_regime_side_at_55": groups}
+                "matched_by_month_regime_side_at_55": groups, "adaptive_replay": adaptive}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 

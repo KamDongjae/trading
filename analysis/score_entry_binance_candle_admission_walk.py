@@ -21,7 +21,6 @@ RAW = "raw_nomination"
 FIXED = trend.METHODS[0]
 CUTS = (.45, .50, .55, .575, .60)
 GATES = ("all", "unanimous")
-ARMS = (RAW, *trend.METHODS)
 CADENCE = pd.Timedelta(hours=policy.REVIEW_HOURS)
 FIELDS = ["signal_at", "fill_at", "complete_at", "probability", "verdict", "price_sign",
           "fixed_score", "fixed_side", "fixed_net", "trial_net", "score_valid", "contract", "cohort"]
@@ -147,7 +146,7 @@ def observe(frames, cohort, *, cross_calendar):
     contexts = sorted({(state, side) for rows in frames.values() for _, state, side in rows})
     proposals, history = [], []
     for state, side in contexts:
-        variants = {(model, gate): frames[model].get((gate, state, side), []) for model in ARMS for gate in GATES}
+        variants = {(model, gate): offers.get((gate, state, side), []) for model, offers in frames.items() for gate in GATES}
         clocks = sorted({row["signal_at"] for rows in variants.values() for row in rows if row["cohort"] == cohort})
         if not clocks:
             continue

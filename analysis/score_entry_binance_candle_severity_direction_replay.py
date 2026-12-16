@@ -125,6 +125,16 @@ def robust_comparison(fixed, trial):
     return {**result, "without_best_trial": trimmed, "omit_each_month": omissions, "passes": bool(passes)}
 
 
+def adaptive_replay(fixed, trial):
+    offers = trial.assign(fixed_score=fixed.probability.where(fixed.verdict.eq(trial.verdict)), fixed_side=fixed.verdict,
+                          fixed_net=fixed.net_pct, trial_net=trial.net_pct, score_valid=True, fill_at=trial.timestamp)
+    leaders = archive.rank.nomination.leaders(offers).sort_values(["signal_at", "contract"])
+    contexts = {("all", state, side): archive.cross.RECORD(group, archive.FIELDS)
+                for (state, side), group in leaders.groupby(["market_regime", "verdict"])}
+    return {calendar: archive.observe({"move_size_direction": contexts}, calendar, cross_calendar=False)
+            for calendar in sorted(trial.cohort.unique())}
+
+
 def main():
     rows, terms, hashes = source_rows()
     with threadpool_limits(limits=2):
@@ -140,14 +150,16 @@ def main():
     by_calendar = {name: {"fixed": directions(fixed.loc[group.index]), "trial": directions(group)}
                    for name, group in trial.groupby("cohort")}
     evidence = {"fixed": directions(fixed), "trial": directions(trial), "direction_by_calendar": by_calendar,
-                "matched_by_month_at_55": month_only, "matched_by_month_regime_side_at_55": contexts, "training": fits}
+                "matched_by_month_at_55": month_only, "matched_by_month_regime_side_at_55": contexts,
+                "training": fits, "adaptive_replay": adaptive_replay(fixed, trial)}
     write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(),
         "sources": {**hashes, "admission_walk_sha256": sha256(archive.OUT.read_bytes()).hexdigest()},
         "evidence": evidence, "evidence_sha256": archive.STUDY.proof_hash(evidence),
         "scope": "Train on already settled, different calendars before each month. Use the same nominees, four-hour price receipts, "
                  "fees, slippage, funding and conditional cost model. Combine separate price-direction models for ordinary and "
                  "large moves, defined by twice the pre-entry volatility or the fee and slippage break-even move, whichever is larger. "
-                 "Reserve one position per clock before matching at 55 points. Match counts by month, regime and predicted side."})
+                 "Reserve one position per clock before matching at 55 points. Match counts by month, regime and predicted side. "
+                 "Replay six-hour reviews at score cuts from 45 to 60 using only earlier settlements and a later confirmation window."})
     print(evidence["fixed"], evidence["trial"], "matched", contexts["all"]["trial"]["n"],
           "passed", [name for name, item in contexts.items() if item["passes"]], flush=True)
 
