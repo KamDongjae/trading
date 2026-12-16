@@ -572,6 +572,9 @@ def direction_research_evidence(calibrated):
         analog = cross.get("context_analog_replay", {})
         if analog.get("status") == "historical_validation":
             section["context_analog_replay"] = analog
+        transfer = cross.get("contract_transfer", {})
+        if transfer.get("status") == "historical_validation":
+            section["contract_transfer"] = transfer
         result["cross_section_direction"] = section
     return result
 
@@ -695,6 +698,9 @@ def compact_paper_decision(paper):
     analog = cross.get("context_analog_replay", {})
     if analog:
         cross_summary["context_analog_replay"] = analog
+    transfer = cross.get("contract_transfer", {})
+    if transfer:
+        cross_summary["contract_transfer"] = transfer
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2883,6 +2889,45 @@ def context_analog_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def contract_transfer_snapshot(root, parent, analog):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_contract_transfer.json"
+    source = path.relative_to(root).as_posix()
+    if analog.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        baseline = read_json(root / analog["source"])
+        digests = {"forecasts": "forecasts_sha256", "fit_boundaries": "fit_boundaries_sha256", "sealed_listing_dates": "listing_dates_sha256"}
+        if (report["status"] != "historical_validation" or any(report["sources"][key] != value for key, value in baseline["sources"].items())
+                or any(report[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or any(sha256(json.dumps(report[key], sort_keys=True, allow_nan=False).encode()).hexdigest() != report[digest]
+                       for key, digest in digests.items())
+                or any(not row["latest_training_paid_kst"] < row["sealed_at_kst"] <= row["issue_month_kst"] for row in report["fit_boundaries"])):
+            return {"source": source, "status": "source_mismatch"}
+        folds = report["contract_folds"]
+        contracts = {row["contract"]: int(sha256(row["contract"].encode()).hexdigest()[:8], 16) % folds
+                     for row in next(iter(report["forecasts"].values()))}
+        if any(row["withheld_fold"] != contracts[row["contract"]] for rows in report["forecasts"].values() for row in rows):
+            return {"source": source, "status": "source_mismatch"}
+        fields = ("observed", "unique_contracts", "top_three_position_count", "by_listing_age",
+                  "omitting_any_one_contract_worst_win_pct", "omitting_any_one_contract_worst_net_pct_points")
+        raw = report["raw_57_5_down_short"]
+        samples = {label: {key: data[key] for key in fields} for label, data in raw["separate_calendars"].items()}
+        methods = {}
+        for method, calendars in report["by_method"].items():
+            methods[method] = {}
+            for label, evidence in calendars.items():
+                methods[method][label] = {"price_and_win_error": evidence["probability_error_all"],
+                    "by_listing_scope": {scope: {side: {"funded_at_55": rows["all"]["at_55"]["funded"],
+                        "passed_regimes": [state for state, data in rows.items() if state != "all" and data["passes"]]}
+                        for side, rows in evidence[scope].items()} for scope in ("all_known_onboard_dates", "listed_after_raw_model_training")}}
+        return {"source": source, "status": report["status"], "held_out_contract_folds": folds,
+                "raw_57_5_down_short": {"separate_calendars": samples, "same_contract_counts": raw["same_contract_counts"]}, "methods": methods}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2899,6 +2944,7 @@ def cross_section_direction_snapshot(root, paper):
                 or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
             return {"source": source, "status": "source_mismatch"}
         digest = sha256(material).hexdigest()
+        analog = context_analog_snapshot(root, report, digest)
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
@@ -2915,7 +2961,7 @@ def cross_section_direction_snapshot(root, paper):
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
-                "context_analog_replay": context_analog_snapshot(root, report, digest),
+                "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
