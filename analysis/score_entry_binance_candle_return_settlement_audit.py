@@ -304,7 +304,8 @@ def refresh_pairs(db, fixed, trial, observed, checked, *, quote=fetch_closed, cl
 def raw_direction_settlement_audit(db, raw, fixed, recalibrated, observed, checked):
     meta = raw["metadata"]
     if (meta["baseline_revision"] != fixed["revision"] or meta["joint_revision"] != fixed["joint_revision"]
-            or any(meta[key] != fixed[key] for key in COSTS)):
+            or recalibrated["baseline_revision"] != fixed["revision"] or recalibrated["joint_revision"] != fixed["joint_revision"]
+            or any(meta[key] != fixed[key] or recalibrated[key] != fixed[key] for key in COSTS)):
         raise ValueError("The raw direction audit needs the same fixed model and original execution costs")
     rows = db.execute("""SELECT raw.*,audit.evidence
                          FROM paper_raw_price_direction_forecast raw
@@ -359,6 +360,7 @@ def raw_direction_settlement_audit(db, raw, fixed, recalibrated, observed, check
                 for arm in ("raw", "fixed")}
 
     summary = {"status": "verified_samples" if verified else "awaiting_independent_receipt", "published_clocks": len(rows),
+               **{key: meta[key] for key in COSTS},
                "awaiting_four_hours": len(rows) - len(due), "independently_verified_clocks": len(verified),
                "disjoint_reserved_clocks": len(reserved), "disjoint_verified_clocks": len(sample),
                "due_without_independent_receipt": len(due) - len(verified), "disjoint_four_hour_outcomes": outcomes(sample)}

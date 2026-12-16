@@ -111,6 +111,7 @@ RETURN_REVIEW_FOCUS = (
     "raw_direction_independent_calendar에서는 기존 가격 모델의 검증 시점과 겹치지 않는 표본과 로컬 연구 기록 전체와 겹치지 않는 표본을 구분하세요. "
     "joint_price_and_win에서는 가격 방향과 비용 차감 후 결과를 함께 학습한 후보의 롱·숏 정산을 각각 확인하세요. "
     "joint_price_side_specialists는 롱·숏 각자 원래 선정한 계약에서 같은 비용으로 따로 검증한 결과입니다. "
+    "long_mid_atr_replay의 롱 40점과 중간 ATR 결과를 side_pressure_and_volatility의 사전 학습 결과와 함께 확인하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2185,6 +2186,32 @@ def joint_price_and_win_replay_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
+def long_mid_atr_replay_snapshot(root, paper):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_long_mid_atr_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        sources = {"reference": "score_entry_binance_candle_raw_direction_independent_calendar.json",
+                   "specialist": "score_entry_binance_candle_funded_joint_price_side_specialists.json",
+                   "pressure": "score_entry_binance_candle_funded_side_pressure_and_volatility.json"}
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key]
+                       for key, filename in sources.items())
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        groups = {cohort: {state: {key: metrics[key] for key in (
+            "missing_exact", "long_at_40", "long_with_middle_atr", "middle_atr_price_direction", "unfiltered_at_same_count",
+            "same_count_delta_pct_points", "same_count_losses_avoided", "same_count_net_delta_omit_each_month")}
+            for state, metrics in states.items()} for cohort, states in report.get("by_calendar", {}).items()}
+        return {"source": source, "status": report["status"], "long_score_floor": report["admission_floor"],
+                "by_calendar": groups, "observational_candidate": True}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -2625,6 +2652,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "joint_price_and_win_replay": joint_price_and_win_replay_snapshot(root, report),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
+                "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),
                 "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),
