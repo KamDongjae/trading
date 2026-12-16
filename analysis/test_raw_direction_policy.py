@@ -1,12 +1,17 @@
 import json
 import sqlite3
 import unittest
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
 
 import score_entry_binance_candle_break_even_paper as break_even
 import score_entry_binance_candle_raw_direction_policy as policy
+import simulation_review as review
 
 
 def observations(months, profitable):
@@ -186,6 +191,41 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertEqual(missing["admitted_clocks"], 1)
         self.assertEqual(missing["verified_clocks"], 0)
         self.assertEqual(missing["matched_trade_count_and_cost"]["missing_matched_funding_clocks_by_month"], {"2026-06": 1})
+
+
+class PaperReviewSnapshotTest(unittest.TestCase):
+    def test_waits_only_for_a_sealed_current_clock_until_its_report_arrives(self):
+        slot = datetime(2026, 12, 17, 0, tzinfo=review.KST)
+        source = "results/paper.json"
+        stale = {"source": source, "revision": "parent", "same_review_slot": False}
+        fresh = {**stale, "same_review_slot": True}
+        now = [slot + timedelta(minutes=5, seconds=30)]
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            now[0] += timedelta(seconds=seconds)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = (root / source).with_suffix(".sqlite")
+            path.parent.mkdir()
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE cross_section_clock (revision TEXT, signal_at TEXT, sealed_at TEXT, fill_at TEXT)")
+                with patch.object(review, "cross_section_forward_snapshot", return_value=stale):
+                    review.wait_for_sealed_paper_snapshot(root, slot, clock=lambda: now[0], wait=wait)
+                self.assertFalse(waits)
+                db.execute("INSERT INTO cross_section_clock VALUES (?,?,?,?)", ("parent", "2026-12-17T00:00:00",
+                           "2026-12-17T00:02:00", "2026-12-17T00:05:00"))
+                db.commit()
+
+            with patch.object(review, "cross_section_forward_snapshot", side_effect=[stale, fresh]):
+                review.wait_for_sealed_paper_snapshot(root, slot, clock=lambda: now[0], wait=wait)
+            self.assertEqual(waits, [5.])
+            now[0] = slot + review.PAPER_SNAPSHOT_DEADLINE - timedelta(seconds=2)
+            with patch.object(review, "cross_section_forward_snapshot", return_value=stale):
+                review.wait_for_sealed_paper_snapshot(root, slot, clock=lambda: now[0], wait=wait)
+            self.assertEqual(waits, [5., 2.])
 
 
 if __name__ == "__main__":

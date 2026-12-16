@@ -4,6 +4,7 @@ import argparse
 import ast
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import difflib
 from hashlib import sha256
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,8 @@ ROOT = Path(__file__).resolve().parent
 KST = timezone(timedelta(hours=9))
 COMPARISON_CUTS = (-0.5, -0.45, -0.4, -0.35, -0.3, -0.2)
 INTERVAL_HOURS = 6
+# The hourly paper run checks newly matured four-hour positions at minute seven.
+PAPER_SNAPSHOT_DEADLINE = timedelta(minutes=8)
 CODE_TARGETS = frozenset(("trading_server.py", "trading_client.py", "sizing_rule.py", "loss_cases.py"))
 CODE_LINE_LIMIT = 1000  # [2026-12-07 사용자 요청] 바뀐 줄 1000줄 이내
 CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, diff 검토는 Claude (되돌리려면 둘을 맞바꿈)
@@ -1840,6 +1844,34 @@ def cross_section_forward_snapshot(root, slot):
                 **paired}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
+
+
+def wait_for_sealed_paper_snapshot(root, slot, *, clock=lambda: datetime.now(KST), wait=time.sleep):
+    deadline = slot + PAPER_SNAPSHOT_DEADLINE
+    if not slot <= clock() < deadline:
+        return
+    snapshot = cross_section_forward_snapshot(root, slot)
+    revision = snapshot.get("revision")
+    if not revision or snapshot.get("same_review_slot"):
+        return
+    path = (root / snapshot["source"]).with_suffix(".sqlite")
+    stamp = slot.astimezone(KST).replace(tzinfo=None).isoformat()
+    checked = clock().astimezone(KST).replace(tzinfo=None).isoformat()
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=.25)) as journal:
+            sealed = journal.execute("SELECT 1 FROM cross_section_clock WHERE revision=? AND signal_at=? "
+                                     "AND sealed_at>=signal_at AND sealed_at<fill_at AND sealed_at<=?",
+                                     (revision, stamp, checked)).fetchone()
+    except (OSError, sqlite3.Error):
+        return
+    if sealed is None:
+        return
+    while not snapshot.get("same_review_slot"):
+        remaining = (deadline - clock()).total_seconds()
+        if remaining <= 0:
+            return
+        wait(min(5., remaining))
+        snapshot = cross_section_forward_snapshot(root, slot)
 
 
 def funded_four_hour_snapshot(root, slot):
@@ -4723,6 +4755,8 @@ def run(root, now, simulate_only):
             pending.unlink(missing_ok=True)
     result = daily["runs"][run_id]
     if simulate_only or is_new or not has_pinned_review_result(root, result):
+        if is_new and not simulate_only:
+            wait_for_sealed_paper_snapshot(root, slot)
         snapshot = funded_four_hour_snapshot(root, slot)
         previous_snapshot = result.get("binance_funded_four_hour_paper")
         fresh_paper = snapshot.get("same_review_slot") or snapshot.get("calibrated_liquid_universe", {}).get("same_review_slot")
