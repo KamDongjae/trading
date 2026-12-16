@@ -3214,6 +3214,32 @@ def admission_walk_snapshot(root, parent, extension):
         return {"source": source, "status": "not_available"}
 
 
+def severity_direction_snapshot(root, parent, admission):
+    path = root / "results" / "score_entry_binance_candle_severity_direction_replay.json"
+    source = path.relative_to(root).as_posix()
+    if admission.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        previous = (root / admission["source"]).read_bytes()
+        report = read_json(path)
+        evidence = report["evidence"]
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation"
+                or report["sources"] != {**json.loads(previous)["sources"], "admission_walk_sha256": sha256(previous).hexdigest()}
+                or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(evidence[arm]["subjects"] != admission["paid_contracts"] for arm in ("fixed", "trial"))
+                or any(fit["latest_training_settlement_kst"] >= fit["frozen_at_kst"] for fit in evidence["training"])):
+            return {"source": source, "status": "source_mismatch"}
+        groups = {context: {key: item[key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}
+                  for context, item in evidence["matched_by_month_regime_side_at_55"].items()}
+        return {"source": source, "status": report["status"], "scope": report["scope"],
+                **{key: evidence[key] for key in ("fixed", "trial", "direction_by_calendar", "matched_by_month_at_55")},
+                "matched_by_month_regime_side_at_55": groups}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3442,6 +3468,7 @@ def cross_section_direction_snapshot(root, paper):
         rank = pair_rank_snapshot(root, report, digest)
         followthrough = nominee_direction_snapshot(root, report, rank, "trend_followthrough")
         followthrough_extension = followthrough_extension_snapshot(root, report, followthrough)
+        admission = admission_walk_snapshot(root, report, followthrough_extension)
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
@@ -3460,7 +3487,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
                 "trend_followthrough": followthrough, "followthrough_extension": followthrough_extension,
-                "admission_walk": admission_walk_snapshot(root, report, followthrough_extension),
+                "admission_walk": admission, "severity_direction": severity_direction_snapshot(root, report, admission),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
