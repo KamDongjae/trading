@@ -581,6 +581,9 @@ def direction_research_evidence(calibrated):
         horizon = cross.get("horizon_direction", {})
         if horizon.get("status") == "historical_validation":
             section["horizon_direction"] = horizon
+        btc_factor = cross.get("btc_factor", {})
+        if btc_factor.get("status") == "historical_validation":
+            section["btc_factor"] = btc_factor
         result["cross_section_direction"] = section
     return result
 
@@ -713,6 +716,9 @@ def compact_paper_decision(paper):
     horizon = cross.get("horizon_direction", {})
     if horizon:
         cross_summary["horizon_direction"] = horizon
+    btc_factor = cross.get("btc_factor", {})
+    if btc_factor:
+        cross_summary["btc_factor"] = btc_factor
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3028,6 +3034,49 @@ def horizon_direction_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
+def btc_factor_snapshot(root, parent, analog):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_btc_factor_replay.json"
+    source = path.relative_to(root).as_posix()
+    if analog.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        earlier = read_json(root / analog["source"])
+        registration = read_json(directory / "score_entry_binance_candle_cross_section_paper_registration.json")
+        proof = report["proof"]
+        fit = proof["training"]
+        if (report["status"] != "historical_validation" or report["sources"] != earlier["sources"]
+                or any(report[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["proof_sha256"]
+                or fit["parent_revision"] != registration["revision"]
+                or not fit["fit_last_completed_kst"] < fit["error_first_signal_kst"] <= fit["error_last_completed_kst"] < "2025-01-01T00:00:00"
+                or not fit["calibration_paid_end_kst"] < "2026-01-01T00:00:00"):
+            return {"source": source, "status": "source_mismatch"}
+        available = {(row["signal_at"], row["contract"]) for row in proof["unadjusted_predictions"]}
+        for forecasts in proof["funded_4h_forecasts"].values():
+            for row in forecasts:
+                up, down = row["prefill_price_up"], row["prefill_price_down"]
+                if ((row["signal_at"], row["contract"]) not in available or row["verdict"] != ("LONG" if up >= down else "SHORT")
+                        or abs(row["signed_strength"] - (up - down)) > 1e-10 or row["probability"] > max(up, down) + 1e-10):
+                    return {"source": source, "status": "source_mismatch"}
+        models = {method: {cohort: {side: {"funded_at_55": rows["all"]["at_55"]["funded"],
+                    "passed_regimes": [state for state, cell in rows.items() if state != "all" and cell["passes"]]}
+                for side, rows in scope["trade_policy"].items()} for cohort, scope in calendars.items()}
+                  for method, calendars in report["model_at_55"].items()}
+        fields = ("same_instrument_signals", "changed_direction", "more_correct_directions", "net_delta_pct_points", "losses_avoided",
+                  "without_largest_improvement_pct_points", "older_known_beta")
+        paired = {cohort: {key: row[key] for key in fields} for cohort, row in report["same_contract_split_vs_direct"].items()}
+        count_fields = ("positions_per_arm", "status", "net_delta_pct_points", "losses_avoided", "unmatched_trial", "unmatched_fixed")
+        counts = {cohort: {side: {key: row[key] for key in count_fields if key in row} for side, row in sides.items()}
+                  for cohort, sides in report["same_55_entry_counts_split_vs_direct"].items()}
+        return {"source": source, "status": report["status"], "training_windows": fit["fit_windows"], "error_windows": fit["error_windows"],
+                "btc_exact_price_direction": report["btc_exact_price_direction"], "model_at_55": models,
+                "same_contract_split_vs_direct": paired, "same_55_entry_counts_split_vs_direct": counts}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -3064,6 +3113,7 @@ def cross_section_direction_snapshot(root, paper):
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
+                "btc_factor": btc_factor_snapshot(root, report, analog),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

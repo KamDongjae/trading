@@ -28,30 +28,37 @@ def price_sign(values):
     return np.sign(move.where(move.abs().gt(cross.depth.RAW.FLAT_TOLERANCE), 0.))
 
 
-def historical_scores(book):
+def historical_panel(book, *, supplemental=cross.measurements, extra_fields=(), intermediate_hours=(), warmup_days=0):
     parent = registration.load()
     _, _, quotes, _, _, _ = BASE.sources()
     _, baseline, old = REF.registered_models()
     _, origin = REF.verified_plan(quotes, old, baseline)
     market = STUDY.PAYOFF.funded.market_history(pd.Timestamp(kst_now()), start=cross.START)
-    raw, _ = cross.dense.closed_features(origin.iloc[[-1]], label_from=cross.START, label_before=cross.VALIDATION,
-                                         supplemental=cross.measurements, include_price_ratio=True, intermediate_hours=HOURS)
-    training = cross.design(raw, market)
+    raw, _ = cross.dense.closed_features(origin.iloc[[-1]], label_from=cross.START - pd.Timedelta(days=warmup_days),
+                                         label_before=cross.VALIDATION, supplemental=supplemental,
+                                         include_price_ratio=True, intermediate_hours=intermediate_hours)
+    training = cross.design(raw.loc[raw.signal_at.ge(cross.START)], market)
     expected = parent["metadata"]["training"]
     if (len(training) != expected["rows_2024"] or not training.complete_at.lt(cross.VALIDATION).all()
             or training.complete_at.max().isoformat() != expected["latest_fit_exit_kst"]):
-        raise ValueError("Shorter horizons must train on the same earlier closed contract windows as the registered four-hour price model")
+        raise ValueError("Use the same earlier closed contract windows as the registered four-hour price model")
     clocks = book[REF.CLOCK].drop_duplicates()
-    features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks, since=cross.VALIDATION,
-                                         supplemental=cross.measurements)
+    features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks,
+                                         since=cross.VALIDATION - pd.Timedelta(days=warmup_days), supplemental=supplemental)
     ranked = cross.design(features, market)
-    offered = book[REF.KEYS].merge(ranked[[*REF.KEYS, "market_regime", *cross.FEATURES]], on=REF.KEYS, how="left", validate="one_to_one")
+    offered = book[REF.KEYS].merge(ranked[[*REF.KEYS, "market_regime", *cross.FEATURES, *extra_fields]],
+                                   on=REF.KEYS, how="left", validate="one_to_one")
     if (not offered.market_regime.equals(book.market_regime) or offered[list(cross.FEATURES)].isna().any(axis=None)):
         raise ValueError("Each prior nomination needs its contemporaneous universe ranks and market state")
     reconstructed = cross.rate_candidates(parent["raw_models"], offered)
     expected_columns = ["probability", "price_up_probability", "price_down_probability"]
     if not reconstructed.verdict.equals(book.verdict) or not np.allclose(reconstructed[expected_columns], book[expected_columns], atol=1.e-10, rtol=0.):
-        raise ValueError("The new horizons may not change the original four-hour candidate features or scores")
+        raise ValueError("The experiment must preserve the original four-hour candidate features and scores")
+    return training, offered, parent["metadata"]["revision"]
+
+
+def historical_scores(book):
+    training, offered, revision = historical_panel(book, intermediate_hours=HOURS)
     one_clock = training.groupby("signal_at").contract.transform("size")
     weights = 1. / one_clock
     X = training[list(cross.FEATURES)].astype("float32")
@@ -66,7 +73,7 @@ def historical_scores(book):
             down, flat, up = model.predict_proba(Z).T
             columns.update({f"p_{hour}h_down": down, f"p_{hour}h_flat": flat, f"p_{hour}h_up": up})
     receipt = {"latest_2024_training_exit_kst": training.complete_at.max().isoformat(), "train_contract_windows": len(training),
-               "train_clocks": training.signal_at.nunique(), "parent_revision": parent["metadata"]["revision"],
+               "train_clocks": training.signal_at.nunique(), "parent_revision": revision,
                "reproduced_original_4h_nominees": len(book), "hours_trained": list(HOURS)}
     return book.assign(**columns), receipt
 
