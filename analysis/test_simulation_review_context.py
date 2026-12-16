@@ -46,6 +46,13 @@ class ReviewContextTest(unittest.TestCase):
                 review.ask_review_stage("claude", "Proposal", "Review", full, short, fields, timeout=1, retry_timeout=1)
             self.assertEqual(ask.call_count, 1)
 
+    def test_markdown_scope_exclusion_keeps_cleanup_protected(self):
+        exclusions = ("**건드리지 않는 것:** 기존 auto_entry_log.csv의 열과 순서, `_write_auto_diagnostics`의 기존 출력, "
+                      "레버리지 상수(AUTO_ENTRY_LEVERAGE=3, AUTO_ENTRY_LEV_MAX=3), 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구 코드.")
+        self.assertFalse(review.is_manual_cleanup_plan(exclusions))
+        self.assertTrue(review.is_manual_cleanup_plan(exclusions.replace("자동 정리", "자동 정리 삭제")))
+        self.assertTrue(review.is_manual_cleanup_plan(exclusions + "\n포지션 매칭 코드를 수정합니다."))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -136,6 +136,14 @@ def is_manual_cleanup_plan(plan):
         heading, separator, listed = normalized.partition(":")
         if not separator:
             heading, separator, listed = normalized.partition("：")
+        if separator and heading.strip("*") == "건드리지않는것":
+            plain_list = listed.replace("**", "").replace("`", "")
+            items = plain_list.split(",")
+            if (not MANUAL_CLEANUP_ACTION.search(plain_list)
+                    and all(re.fullmatch(r"[\w.·/()=+-]+", item)
+                            and (not mentions_manual_cleanup(item)
+                                 or MANUAL_CLEANUP_EXCLUDED_ITEM.fullmatch(item.removesuffix("코드"))) for item in items)):
+                continue
         if (separator and any(heading == prefix + ending for prefix in ("아래는", "다음은", "아래항목은", "다음항목은")
                               for ending in MANUAL_CLEANUP_EXCLUSIONS)
                 and not MANUAL_CLEANUP_ACTION.search(listed)
