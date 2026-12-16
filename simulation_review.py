@@ -1110,14 +1110,15 @@ def simulate(root, output, profile, cuts, entry_rule, timeout, *, daily_tuning=F
                "--atr-max", str(profile["atr_max"]), "--server-baseline-cut", str(profile["baseline_cut"]),
                "--entry-rule", entry_rule, "--cuts", *map(str, cuts),
                *(["--daily-tuning"] if daily_tuning else [])]
+    priority = subprocess.NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     started = time.time_ns()
     try:
-        subprocess.run(command, cwd=root, check=True, timeout=timeout)
+        subprocess.run(command, cwd=root, check=True, timeout=timeout, creationflags=priority)
     except subprocess.TimeoutExpired:
         if not retry_cached_timeout or not predictions_saved_since(output, started):
             raise
         print("Simulation timed out after saving forecasts. Retrying once with that prediction cache.", flush=True)
-        subprocess.run([*command, "--require-prediction-cache"], cwd=root, check=True, timeout=1800)
+        subprocess.run([*command, "--require-prediction-cache"], cwd=root, check=True, timeout=1800, creationflags=priority)
     return read_json(output)
 
 
