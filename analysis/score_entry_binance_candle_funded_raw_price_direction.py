@@ -87,6 +87,10 @@ def forecast(fitted, offered, method, *, price_design=price_features):
     p_up = (1. - p_flat) * up_given_move
     p_down = (1. - p_flat) * (1. - up_given_move)
     funded = p_up[:, None] * branches[1.] + p_down[:, None] * branches[-1.] + p_flat[:, None] * flat_paid
+    return assign_price_forecast(offered, p_up, p_down, p_flat, funded)
+
+
+def assign_price_forecast(offered, p_up, p_down, p_flat, funded):
     if (not np.isfinite(funded).all() or (funded < 0.).any() or (funded.sum(axis=1) > 1. + 1.e-10).any()):
         raise ValueError("Conditioned funded win probabilities must be a single coherent distribution")
     choose_long = p_up >= p_down

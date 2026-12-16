@@ -122,6 +122,7 @@ RETURN_REVIEW_FOCUS = (
     "월별 거래 수를 맞춘 결과와 55점 이상 전체 진입 결과를 각각 표시하세요. "
     "prior_score_rate_replay는 월말의 사후 점수 순위를 다음 달 이전에 고정한 컷과 비교합니다. "
     "six_hour_settlement_confirmation은 과거 정산을 시간순으로 공개하며 후보 기준을 별도 확인하는 절차를 검증합니다. "
+    "move_size_replay에서는 수수료·슬리피지 경계를 기준으로 작은 움직임과 큰 움직임의 방향을 나눠 시험합니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2108,7 +2109,8 @@ def funded_study_snapshot(root, paper, study):
                 return {"source": source, "status": "source_mismatch"}
         snapshot = {"source": source, "status": report["status"],
                     "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
-                    **{key: report[key] for key in ("policy_admissions_by_calendar", "hourly_prior", "direction_prevalence_before_2026") if key in report}}
+                    **{key: report[key] for key in ("policy_admissions_by_calendar", "hourly_prior", "direction_prevalence_before_2026",
+                                                    "gross_move_barrier_log_pct", "observations_by_gross_size") if key in report}}
         if study == "raw_direction_admission_attribution":
             snapshot["admission_replacements_by_calendar"] = {calendar: {
                 state: {"different_side_clocks": sample["different_side_clocks"],
@@ -2181,7 +2183,7 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
                          frozen_leaders_sha256=directory / "score_entry_binance_candle_two_leader_replay.json")
         else:
             report_key = {"hourly_price_prior": "earlier_hourly_report_sha256", "joint_price_and_win": "earlier_joint_report_sha256",
-                          "ex_contract_breadth": "earlier_breadth_report_sha256"}[study]
+                          "ex_contract_breadth": "earlier_breadth_report_sha256", "move_size": "earlier_move_size_sha256"}[study]
             paths[report_key] = directory / f"score_entry_binance_candle_funded_{study}.json"
         if (any(report[key] != paper[key] for key in fields)
                 or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
@@ -2742,6 +2744,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "ex_contract_breadth_replay": joint_price_and_win_replay_snapshot(root, report, study="ex_contract_breadth"),
                 "monthly_price_refresh_replay": joint_price_and_win_replay_snapshot(root, report, study="monthly_price_refresh"),
                 "prior_score_rate_replay": prior_score_rate_replay_snapshot(root, report),
+                "move_size": funded_study_snapshot(root, report, "move_size"),
+                "move_size_replay": joint_price_and_win_replay_snapshot(root, report, study="move_size"),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),
