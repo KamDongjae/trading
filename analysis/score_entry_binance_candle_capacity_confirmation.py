@@ -91,27 +91,36 @@ def reserve(market, used, cutoff):
     return ready.loc[ready.signal_at.isin(selected), REF.CLOCK].assign(cohort=COHORT), available
 
 
-def quote_forecasts(registration, refitted, clocks, market, archive):
-    features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[REF.CLOCK],
-                                         since=REF.START, supplemental=cross.measurements)
-    detailed = cross.design(features, market).assign(cohort=COHORT)
-    baseline = cross.rate_candidates(registration["raw_models"], detailed)
-    anchor = (baseline.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
-              .drop_duplicates("signal_at"))
-    long = anchor.verdict.eq("LONG")
-    support = anchor.price_up_probability.where(long, anchor.price_down_probability)
-    price_features = anchor[list(cross.FEATURES)].astype("float32")
-    physical = {}
-    for name, model in refitted.items():
-        down, _, up = model.predict_proba(price_features).T
-        physical[f"{name}_support"] = np.where(long, up, down)
-    offers = anchor.assign(raw_price_support=support, raw_cost_cover=anchor.probability.div(support), **physical)
+def exact_vintage_fit():
     past, _, _ = vintage.inputs()
     earlier = past.loc[(past.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(REF.START)]
     fitted = vintage.fit(earlier)
     if fitted is None:
         raise ValueError("The 2025 funded correction needs both kinds of settled outcome")
-    forecast = vintage.predict(offers, fitted)[vintage.BOTH]
+    return fitted
+
+
+def vintage_forecasts(original, refitted, fitted):
+    long = original.verdict.eq("LONG")
+    support = original.price_up_probability.where(long, original.price_down_probability)
+    price_features = original[list(cross.FEATURES)].astype("float32")
+    physical = {}
+    for name, model in refitted.items():
+        down, _, up = model.predict_proba(price_features).T
+        physical[f"{name}_support"] = np.where(long, up, down)
+    supported = original.assign(raw_price_support=support, raw_cost_cover=original.probability.div(support), **physical)
+    return vintage.predict(supported, fitted)
+
+
+def quote_forecasts(registration, refitted, clocks, market, archive):
+    features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[REF.CLOCK],
+                                         since=REF.START, supplemental=cross.measurements)
+    detailed = cross.design(features, market).assign(cohort=COHORT)
+    baseline = cross.rate_candidates(registration["raw_models"], detailed)
+    offers = (baseline.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
+              .drop_duplicates("signal_at"))
+    fitted = exact_vintage_fit()
+    forecast = vintage_forecasts(offers, refitted, fitted)[vintage.BOTH]
     ready = archive.loc[archive.raw_score.ge(BASE.FLOOR)]
     review_at = (forecast.signal_at - pd.Timedelta(nanoseconds=1)).dt.floor(discovery.ARCHIVE.CADENCE)
     shifted = pd.DateOffset(months=REFERENCE_MONTHS)
