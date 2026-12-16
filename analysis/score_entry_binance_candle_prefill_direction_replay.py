@@ -61,9 +61,9 @@ def hurdle_inputs(rows, side, fallback):
     return rows.assign(original_cost_clear=rows.original_hurdle.where(rows.verdict.eq(side), fallback))
 
 
-def fit(known, method):
+def fit(known, method, *, feature_design=design):
     ordered = known.loc[known.price_sign.ne(0.)]
-    matrix = lambda rows, _: design(rows, method)
+    matrix = lambda rows, _: feature_design(rows, method)
     direction = BASE.regularized_adjustment(ordered, ordered.price_sign.gt(0.), "original_up_nonflat", True, design_matrix=matrix)
     costs = {}
     for side, sign in (("LONG", 1), ("SHORT", -1)):
@@ -77,9 +77,9 @@ def fit(known, method):
     return direction, costs
 
 
-def score(offered, fitted, method):
+def score(offered, fitted, method, *, feature_design=design):
     price_fit, costs = fitted
-    inputs = design(offered, method)
+    inputs = feature_design(offered, method)
     log_odds = lambda values: logit(values.clip(1.e-4, 1. - 1.e-4))
     conditional_up = expit(log_odds(offered.original_up_nonflat) + inputs @ price_fit)
     p_up = (1. - offered.original_flat) * conditional_up

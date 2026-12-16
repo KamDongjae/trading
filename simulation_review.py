@@ -578,6 +578,9 @@ def direction_research_evidence(calibrated):
         prefill = cross.get("prefill_direction", {})
         if prefill.get("status") == "historical_validation":
             section["prefill_direction"] = prefill
+        horizon = cross.get("horizon_direction", {})
+        if horizon.get("status") == "historical_validation":
+            section["horizon_direction"] = horizon
         result["cross_section_direction"] = section
     return result
 
@@ -707,6 +710,9 @@ def compact_paper_decision(paper):
     prefill = cross.get("prefill_direction", {})
     if prefill:
         cross_summary["prefill_direction"] = prefill
+    horizon = cross.get("horizon_direction", {})
+    if horizon:
+        cross_summary["horizon_direction"] = horizon
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2978,6 +2984,50 @@ def prefill_direction_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
+def horizon_direction_snapshot(root, parent, analog):
+    path = root / "results/score_entry_binance_candle_horizon_direction_replay.json"
+    source = path.relative_to(root).as_posix()
+    if analog.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        earlier = read_json(root / analog["source"])
+        registration = read_json(root / "results/score_entry_binance_candle_cross_section_paper_registration.json")
+        proof = report["proof"]
+        if (report["status"] != "historical_validation" or report["sources"] != earlier["sources"]
+                or any(report[key] != parent[key] for key in ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor"))
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["proof_sha256"]
+                or proof["training"]["parent_revision"] != registration["revision"]
+                or proof["training"]["reproduced_original_4h_nominees"] != len(proof["shorter_horizon_scores"])
+                or not proof["training"]["latest_2024_training_exit_kst"] < proof["calibration"]["latest_training_paid_kst"] < proof["calibration"]["first_held_signal_kst"]):
+            return {"source": source, "status": "source_mismatch"}
+        available = {(row["signal_at"], row["contract"]) for row in proof["shorter_horizon_scores"]}
+        for rows in proof["funded_4h_forecasts"].values():
+            for row in rows:
+                up, down = row["prefill_price_up"], row["prefill_price_down"]
+                if ((row["signal_at"], row["contract"]) not in available or row["verdict"] != ("LONG" if up >= down else "SHORT")
+                        or abs(row["signed_strength"] - (up - down)) > 1e-10 or row["probability"] > max(up, down) + 1e-10):
+                    return {"source": source, "status": "source_mismatch"}
+        models = {method: {cohort: {side: {"funded_at_55": rows["all"]["at_55"]["funded"],
+                    "passed_regimes": [state for state, cell in rows.items() if state != "all" and cell["passes"]]}
+                for side, rows in scope["trade_policy"].items()} for cohort, scope in calendars.items()}
+                  for method, calendars in report["model_at_55"].items()}
+        paired_fields = ("same_instrument_signals", "changed_direction", "more_correct_directions", "net_delta_pct_points", "losses_avoided")
+        deltas = {method: {cohort: {key: row[key] for key in paired_fields} for cohort, row in calendars.items()}
+                  for method, calendars in report["same_contract_gain_vs_4h_only"].items()}
+        locked = proof["rules_selected_from_2025"]
+        holdout = {}
+        for cohort, sides in report["hard_rule_outcomes"].items():
+            if cohort == "exact_2025":
+                continue
+            holdout[cohort] = {key: sides[side][state][rule] for key, rule in locked.items() for side, state in (key.split("/"),)}
+        return {"source": source, "status": report["status"], "one_two_hour_price_validation": report["one_two_hour_price_validation"],
+                "rules_selected_from_2025": locked, "locked_rule_holdouts": holdout, "model_at_55": models, "same_contract_gain_vs_4h_only": deltas,
+                "same_contract_flip_robustness": report["same_contract_flip_robustness"]}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -3013,6 +3063,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
+                "horizon_direction": horizon_direction_snapshot(root, report, analog),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

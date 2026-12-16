@@ -55,7 +55,10 @@ def market_inputs(rows, btc):
     return joined.assign(relative4=joined.r4 - joined.btc_r4, relative24=joined.r24 - joined.btc_r24)
 
 
-def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=None, supplemental=None, include_price_ratio=False):
+def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=None, supplemental=None, include_price_ratio=False,
+                    intermediate_hours=()):
+    if any(hour not in (1, 2, 3) for hour in intermediate_hours):
+        raise ValueError("Intermediate price labels must end inside the same four-hour training window")
     source = history if history is not None else market.ROTATION.ARCHIVE.ROOT / "history_binance"
     symbols = json.loads((source / "_symbols.json").read_text(encoding="utf-8-sig"))
     subtype_path = source / "_subtypes.json"
@@ -104,6 +107,8 @@ def closed_features(book, *, label_from=FIRST, label_before=FOLDS[-1], history=N
                                  proxy_long_net=long, proxy_short_net=short)
             if include_price_ratio:
                 sealed["proxy_price_ratio"] = exit_price / entry
+            for hour in intermediate_hours:
+                sealed[f"proxy_price_ratio_{hour}h"] = bars.close.shift(-hour).reindex(stamps).to_numpy() / entry
             labels = windows.separate_from(sealed, blocked)
         tests = None
         if contract in scopes:
