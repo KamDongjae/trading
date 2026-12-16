@@ -643,7 +643,7 @@ def direction_research_evidence(calibrated):
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                    "direction_confidence", "pair_score_history"):
+                    "direction_confidence", "pair_score_history", "cost_headroom"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -812,7 +812,7 @@ def compact_paper_decision(paper):
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                                      "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                                     "direction_confidence", "pair_score_history")))
+                                     "direction_confidence", "pair_score_history", "cost_headroom")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4312,18 +4312,22 @@ def post_funding_event_snapshot(directory, parent, *, confirmation=False):
         return {"source": source, "status": "not_available"}
 
 
+VINTAGE_COST_REFERENCES = (
+    "verification/binance_2022_signed_direction_replay_2026-12-16.json", "verification/binance_december_2023_four_hour_replay.json",
+    "score_entry_binance_candle_funded_regime_payoff_2024.json", "score_entry_binance_candle_funded_directional_calibration.json",
+    "score_entry_binance_candle_funded_extreme_direction_pair_training.json",
+)
+
+
 def vintage_rank_transfer_snapshot(directory, parent):
     name = "score_entry_binance_candle_vintage_rank_transfer.json"
     source = f"results/{name}"
-    refs = ("verification/binance_2022_signed_direction_replay_2026-12-16.json", "verification/binance_december_2023_four_hour_replay.json",
-            "score_entry_binance_candle_funded_regime_payoff_2024.json", "score_entry_binance_candle_funded_directional_calibration.json",
-            "score_entry_binance_candle_funded_extreme_direction_pair_training.json")
     try:
         report = read_json(directory / name)
         proof = report["evidence"]
         fields = ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         if (report["status"] != "historical_validation" or any(report[key] != parent[key] for key in fields)
-                or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in refs}
+                or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in VINTAGE_COST_REFERENCES}
                 or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
                 or any(not row["latest_earlier_settlement_kst"] < row["fit_before_kst"] == f"{year}-01-01T00:00:00"
                        for year, row in proof["annual_walk"].items())):
@@ -4339,6 +4343,38 @@ def vintage_rank_transfer_snapshot(directory, parent):
                   for year, row in proof["annual_walk"].items()}
         return {"source": source, "status": report["status"], "coverage": proof["coverage"], "annual_walk": annual,
                 "contexts_qualifying_in_both_2025_and_2026": proof["contexts_qualifying_in_both_2025_and_2026"]}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def cost_headroom_snapshot(directory, parent):
+    name = "score_entry_binance_candle_cost_headroom.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        proof = report["evidence"]
+        fit, adaptive = proof["training"], proof["adaptive_six_hours"]
+        fields = ("fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation" or report["floor"] != parent["score_floor"]
+                or any(report[key] != parent[key] for key in fields)
+                or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in VINTAGE_COST_REFERENCES}
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or not fit["latest_receipt_kst"] < fit["fit_before_kst"]
+                or any(fold["latest_receipt_kst"] >= fold["fit_before_kst"] for fold in fit["past_folds"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
+                or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
+                       for action in adaptive["actions"])):
+            return {"source": source, "status": "source_mismatch"}
+        matched = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "fixed_price_hits", "trial_price_hits", "passes")
+        summary = {calendar: {name: {"at_55": row["at_55"], "same_count_at_55": {
+            key: row["same_count_at_55"][key] for key in matched}} for name, row in groups["all"].items()}
+                   for calendar, groups in proof["independent"].items()}
+        return {"source": source, "status": report["status"], "training": fit, "coverage": proof["coverage"],
+                "minimum_price_margin_pct": report["minimum_price_margin_pct"], "independent": summary,
+                "historical_cost_stages": {stream: contexts["all"] for stream, contexts in proof["historical_cost_stages"].items()},
+                "passes_both_2026_calendars": proof["passes_both_2026_calendars"], "adaptive_six_hours": {
+                    **adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
+                    "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -4426,6 +4462,7 @@ def cross_section_direction_snapshot(root, paper):
                 "post_funding_event": post_funding_event_snapshot(directory, report),
                 "vintage_rank_transfer": vintage_rank_transfer_snapshot(directory, report),
                 "direction_confidence": direction_confidence_snapshot(directory, report),
+                "cost_headroom": cost_headroom_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
