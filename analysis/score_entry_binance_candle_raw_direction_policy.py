@@ -79,7 +79,7 @@ def proof(rows, cut):
     price_gain = sum(int((row["price_sign"] > 0) == (row["verdict"] == "LONG"))
                      - int((row["price_sign"] > 0) == (row["fixed_side"] == "LONG"))
                      for row in verified if row["price_sign"] != 0)
-    realized_scores = pd.DataFrame([row for row in rows if row["trial_net"] is not None],
+    realized_scores = pd.DataFrame([row for row in rows if row["trial_net"] is not None and row.get("score_valid", True)],
                                    columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
     passes = (enough and paid["meets_55_and_positive_net_in_this_sample"] and trimmed["meets_55_and_positive_net_in_this_sample"]

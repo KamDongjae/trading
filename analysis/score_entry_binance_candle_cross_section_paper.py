@@ -15,6 +15,7 @@ from threadpoolctl import threadpool_limits
 
 import register_binance_cross_section_paper as registration
 import score_entry_binance_candle_feed as feed
+import score_entry_binance_candle_raw_direction_policy as entry_policy
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS cross_section_settlement_retry (
     last_attempt_at TEXT NOT NULL, error TEXT NOT NULL,
     PRIMARY KEY(revision, signal_at, contract)
 );
-"""
+""" + entry_policy.SCHEMA
 
 
 def liquid_members(catalog, symbols, signal):
@@ -159,15 +160,21 @@ def publish(db, plan, source, now, clock):
     rated, forecasts, scan = rank_universe(plan, signal, catalog, warm, symbols, deadline=signal + DELAY)
     if rated is None:
         return scan
+    if not forecasts:
+        return {"status": "no_liquid_candidate"}
+    state = rated.market_regime.iat[0]
+    for choice in forecasts:
+        score = choice["funded_score"]
+        context = f"{revision}/{choice['verdict']}"
+        choice["adaptive_entry"] = ({"status": "outside_funded_score_support", "eligible": False} if score is None else
+                                    entry_policy.admission(db, context, signal, state, score))
     sealed = max(now(), clock())
     if not signal <= sealed < signal + DELAY:
         return {"status": "missed_publication", "ranked_contracts": len(rated)}
-    if not forecasts:
-        return {"status": "no_liquid_candidate"}
     with db:
         db.execute("INSERT OR IGNORE INTO cross_section_clock VALUES (?,?,?,?,?,?,?,?)", (
             revision, signal.isoformat(), sealed.isoformat(), (signal + DELAY).isoformat(), (signal + DELAY + HOLD).isoformat(),
-            rated.market_regime.iat[0], len(rated), json.dumps(forecasts, allow_nan=False)))
+            state, len(rated), json.dumps(forecasts, allow_nan=False)))
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -218,6 +225,51 @@ def settle(db, revision, checked, quote, payments):
     return errors
 
 
+def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
+    rules = {}
+    for side in cross.SIDES:
+        inputs = {state: [] for state in entry_policy.REGIMES}
+        next_fill = {state: pd.Timestamp.min for state in inputs}
+        for item in clocks:
+            state = item["market_regime"]
+            if state not in inputs:
+                continue
+            start, end = (pd.Timestamp(item[key]) for key in ("fill_at", "complete_at"))
+            choice = next((offer for offer in snapshots[item["signal_at"]] if offer["verdict"] == side), None)
+            if choice is None or start < next_fill[state]:
+                continue
+            next_fill[state] = end
+            actual = exact.get((item["signal_at"], choice["contract"]))
+            funded = actual["all_in_net_pct"] if actual is not None else None
+            change = actual["price_change_pct"] if actual is not None else None
+            score = choice["funded_score"]
+            inputs[state].append({"signal_at": item["signal_at"], "complete_at": end.isoformat(),
+                                  "probability": score if score is not None else 0., "score_valid": score is not None,
+                                  "fixed_score": choice["probability"], "price_sign": int(np.sign(change)) if change is not None else None,
+                                  "trial_net": funded, "fixed_net": funded, "verdict": side, "fixed_side": side})
+        rules[side] = entry_policy.review(db, f"{revision}/{side}", inputs, observed)
+
+    # One funded candidate per clock, and no second position while the first four-hour position remains open.
+    admitted = {"all": [], **{state: [] for state in STATES}}
+    available_at = pd.Timestamp.min
+    for item in clocks:
+        start = pd.Timestamp(item["fill_at"])
+        if start < available_at:
+            continue
+        candidates = [choice for choice in snapshots[item["signal_at"]] if choice.get("adaptive_entry", {}).get("eligible")]
+        if not candidates:
+            continue
+        choice = min(candidates, key=lambda row: (-row["funded_score"], row["contract"]))
+        actual = exact.get((item["signal_at"], choice["contract"]))
+        net = actual["all_in_net_pct"] if actual is not None else None
+        admitted["all"].append(net)
+        admitted[item["market_regime"]].append(net)
+        available_at = pd.Timestamp(item["complete_at"])
+    return {"rules_by_side": rules, "admissions": {state: {"admitted": len(group),
+             "funded": observed_target(pd.Series([item for item in group if item is not None], dtype=float))}
+             for state, group in admitted.items()}}
+
+
 def audit(db, meta, observed):
     clocks = db.execute("SELECT * FROM cross_section_clock WHERE revision=? AND sealed_at<=? ORDER BY signal_at",
                         (meta["revision"], observed.isoformat())).fetchall()
@@ -227,6 +279,8 @@ def audit(db, meta, observed):
     nominations = [offer for offers in snapshots.values() for offer in offers]
     aligned = sum(row["verdict"] == ("LONG" if row["price_up_probability"] >= row["price_down_probability"] else "SHORT")
                   for row in nominations)
+    due = {row["signal_at"] for row in clocks if pd.Timestamp(row["complete_at"]) + READY_LAG <= observed}
+    unsettled = sum((signal, offer["contract"]) not in exact for signal in due for offer in snapshots[signal])
     sides = {}
     for field in ("probability", "funded_score"):
         directions, entries = [], []
@@ -258,8 +312,11 @@ def audit(db, meta, observed):
     return {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
+            "settlement_coverage": {"clocks_awaiting_settlement_window": len(clocks) - len(due),
+                                    "clocks_due": len(due), "due_nominations_without_exact_receipts": unsettled},
             "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned},
-            "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
+            "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides,
+            "adaptive_thresholds": adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed)}
 
 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events, model_path=registration.PLAN):

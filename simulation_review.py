@@ -140,7 +140,8 @@ RETURN_REVIEW_FOCUS = (
     "monthly_funded에서는 매월 초까지 끝난 정산만으로 점수를 보정합니다. 과거 월에 확정한 컷의 실제 진입 수와 단순 55점 성과를 구분하세요. "
     "extreme_2026은 기존 교차 검증과 겹치지 않는 급등·급락 4시간 구간입니다. 55점 미만의 후보 전체 결과는 진단에만 사용하세요. "
     "loss_risk에서는 비용 차감 후 6% 이상 손실 위험을 진입 전 자료로 예측합니다. 같은 거래 수 비교와 55점 컷을 유지한 결과를 구분하세요. "
-    "cross_section_forward_paper는 새로 발행한 전체 종목 모의 신호입니다. 진입 전 방향 일치, 4시간 가격 적중, 55점 이상 순승률을 각각 확인하세요. "
+    "cross_section_forward_paper는 새로 발행한 전체 종목 모의 신호입니다. 진입 전 방향 일치, 4시간 가격 적중, 55점 이상 순승률과 "
+    "롱·숏별 장세 컷의 별도 정산 상태를 각각 확인하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -607,23 +608,31 @@ def proposal_review_evidence(payload, *, short=False):
     return {"result": compact, "auto_entry_losses": trimmed_account}
 
 
-def propose_review(author, instruction, payload, fields):
+class ReviewAgentTimeout(RuntimeError):
+    """An analysis stage exhausted its allowed response attempts."""
+
+
+def ask_review_stage(name, stage, instruction, full, shortened, fields, *, timeout, retry_timeout):
     try:
-        return ask(author, instruction, proposal_review_evidence(payload), fields, timeout=PROPOSAL_REVIEW_TIMEOUT)
+        return ask(name, instruction, full, fields, timeout=timeout)
     except subprocess.TimeoutExpired:
-        print(f"Proposal timed out for {payload['result']['run_id']}; retrying the saved backtest with fewer examples", flush=True)
-        return ask(author, instruction + " 손실 분석과 제안은 수치 근거 중심으로 간결하게 적으세요.",
-                   proposal_review_evidence(payload, short=True), fields, timeout=PROPOSAL_REVIEW_TIMEOUT)
+        run_id = full["result"]["run_id"]
+        print(f"{stage} timed out for {run_id}; retrying with the decision evidence", flush=True)
+        try:
+            return ask(name, instruction + " 각 항목의 결정과 수치 근거를 간결하게 적으세요.", shortened, fields, timeout=retry_timeout)
+        except subprocess.TimeoutExpired as error:
+            raise ReviewAgentTimeout(f"{stage} for {run_id} timed out twice") from error
+
+
+def propose_review(author, instruction, payload, fields):
+    return ask_review_stage(author, "Proposal", instruction, proposal_review_evidence(payload),
+                            proposal_review_evidence(payload, short=True), fields,
+                            timeout=PROPOSAL_REVIEW_TIMEOUT, retry_timeout=PROPOSAL_REVIEW_TIMEOUT)
 
 
 def finalize_review(author, instruction, payload, fields):
-    try:
-        return ask(author, instruction, final_review_evidence(payload), fields, timeout=FINAL_REVIEW_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        print(f"Final review timed out for {payload['result']['run_id']}; retrying saved proposal and review with a smaller payload",
-              flush=True)
-        return ask(author, instruction + " 답변은 각 항목의 결정과 근거를 짧게 적으세요.",
-                   final_review_evidence(payload, short=True), fields, timeout=FINAL_REVIEW_RETRY_TIMEOUT)
+    return ask_review_stage(author, "Final review", instruction, final_review_evidence(payload), final_review_evidence(payload, short=True),
+                            fields, timeout=FINAL_REVIEW_TIMEOUT, retry_timeout=FINAL_REVIEW_RETRY_TIMEOUT)
 
 
 def critique_review(critic, instruction, payload, fields):
@@ -639,12 +648,8 @@ def critique_review(critic, instruction, payload, fields):
     diagnostics = {key: loss[key] for key in ("feature_medians", "by_month", "filter_note") if key in loss}
     with_examples = {**evidence, "account_examples": examples, "model_examples": samples, "loss_diagnostics": diagnostics,
                      "claude": {**evidence["claude"], **{key: proposal[key] for key in ("proposal", "loss_analysis") if key in proposal}}}
-    try:
-        return ask(critic, instruction, with_examples, fields, timeout=CRITIQUE_REVIEW_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        print(f"Critique timed out for {payload['result']['run_id']}; retrying with the decision inputs only", flush=True)
-        return ask(critic, instruction + " 각 항목의 결론과 수치 근거를 짧게 답하세요.",
-                   evidence, fields, timeout=CRITIQUE_REVIEW_RETRY_TIMEOUT)
+    return ask_review_stage(critic, "Critique", instruction, with_examples, evidence, fields,
+                            timeout=CRITIQUE_REVIEW_TIMEOUT, retry_timeout=CRITIQUE_REVIEW_RETRY_TIMEOUT)
 
 
 def git(directory, *arguments, input_text=None):
@@ -1270,7 +1275,8 @@ def cross_section_forward_snapshot(root, slot):
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
-                                                "sealed_score_direction_alignment", "latest_forecasts", "by_score")}}
+                                                "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
+                **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -3172,6 +3178,14 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
         return {"source": source, "status": "unavailable", "detail": type(error).__name__}
 
 
+def resume_timed_out_review(root, result, strategy_path, pending_path):
+    try:
+        return review(root, result, strategy_path, pending_path)
+    except ReviewAgentTimeout as error:
+        print(f"{error}; resuming the saved review without rerunning the backtest", flush=True)
+        return review(root, result, strategy_path, pending_path)
+
+
 def run(root, now, simulate_only):
     if not simulate_only:
         maintain_discussion_archive(root, now)
@@ -3225,7 +3239,7 @@ def run(root, now, simulate_only):
         write_json(result_path, daily)
     if not simulate_only and not publish_deferred:
         try:
-            review(root, result, strategy_path, pending_path)
+            resume_timed_out_review(root, result, strategy_path, pending_path)
         finally:
             try:
                 review_daily_short_tuning(root, now, result)
