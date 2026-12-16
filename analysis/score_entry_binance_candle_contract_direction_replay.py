@@ -112,23 +112,24 @@ def comparisons(held, models, seen):
     return result
 
 
-def range_transfer_book(held, terms):
-    raw = RANGE_ARCHIVE.read_bytes()
+def transfer_book(held, terms, archive, regime):
+    raw = archive.read_bytes()
     source = json.loads(raw)
     plan = source["plan"]
     if (source["status"] != "historical_validation" or any(source[key] != value for key, value in terms.items())
             or STUDY.proof_hash(plan) != source["seal_sha256"] or source["funding_coverage"]["missing_exact"]):
-        raise ValueError("The additional range calendar needs verified forecasts, quotes and identical costs")
+        raise ValueError("The transfer calendar needs verified forecasts, quotes and identical costs")
     clock = REF.PARSE(pd.DataFrame(plan["clocks"])).sort_values("timestamp")
-    offers = REF.PARSE(pd.DataFrame(plan["nominees"]))
-    if not offers.signal_at.isin(clock.signal_at).all() or not offers.market_regime.eq("range").all():
-        raise ValueError("Use only reserved range nominations")
+    nominations = plan["nominees"] if "nominees" in plan else plan["forecasts"]["registered"]
+    offers = REF.PARSE(pd.DataFrame(nominations))
+    if not offers.signal_at.isin(clock.signal_at).all() or not offers.market_regime.eq(regime).all():
+        raise ValueError("Use only the reserved nominations for the selected regime")
     free = REF.TOP.balanced.without_overlap(clock, held[REF.WINDOW])
     offered = (offers.loc[offers.signal_at.isin(free.signal_at)]
                .sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
                .drop_duplicates("signal_at").reset_index(drop=True))
     if not len(offered) or clock.timestamp.shift(-1).lt(clock.complete_at).any():
-        raise ValueError("The transfer book must contain separate four-hour range holds")
+        raise ValueError("The transfer book must contain separate four-hour holds")
     offered = REPLAY.attach_prior(offered)
     direction = offered.price_up_probability.where(offered.verdict.eq("LONG"), offered.price_down_probability)
     if not direction.gt(0.).all() or not offered.probability.between(0., direction + 1.e-10).all():
@@ -145,7 +146,7 @@ def range_transfer_book(held, terms):
 
 
 def range_transfer(known, held, terms, previous_fit):
-    offered, priced, archive = range_transfer_book(held, terms)
+    offered, priced, archive = transfer_book(held, terms, RANGE_ARCHIVE, "range")
     forecasts, fit = fit_and_score(known, offered, REF.START)
     if fit["offsets"] != previous_fit["offsets"]:
         raise ValueError("The transfer may not refit the original rule")

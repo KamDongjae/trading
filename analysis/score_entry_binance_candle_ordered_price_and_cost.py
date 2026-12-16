@@ -20,6 +20,7 @@ SIGN = "ranked_loss_on_price_boundaries"
 JOINT = "ranked_loss_on_price_and_funded_boundaries"
 BOUNDARY_WEIGHTS = {SIGN: (0., .5, .5, 0.), JOINT: (.25, .25, .25, .25)}
 METHODS = (RAW, CONTROL, SIGN, JOINT)
+TRANSFER_ARCHIVES = {"range": contract.RANGE_ARCHIVE, "up": OUT.with_stem("score_entry_binance_candle_price_first_up_short_confirmation")}
 
 
 def labels(rows):
@@ -156,30 +157,37 @@ def main():
         latest = archived.settle(held, held_forecasts[method]) if method in held_forecasts else held
         combined = pd.concat([*rows[method], latest], ignore_index=True).assign(cohort=cohort)
         frames[method] = REPLAY.admission_frames(native, combined)
-    offered, priced, extra = contract.range_transfer_book(held, terms)
-    transfer_forecasts = forecasts(offered, held_model, REF.START)
-    priced = archived.settle(priced, priced)
+    transfer_results, transfer_signals = {}, {}
+    for regime, archive in TRANSFER_ARCHIVES.items():
+        offered, priced, extra = contract.transfer_book(held, terms, archive, regime)
+        rated = forecasts(offered, held_model, REF.START)
+        priced = archived.settle(priced, priced)
+        key = f"{regime}_transfer"
+        transfer_results[key] = {**extra, "comparisons": assess(priced, rated)}
+        transfer_signals[key] = rated
+        sources[archive.name] = extra["source_sha256"]
     fields = [*REF.KEYS, "verdict", "probability", *refit.PROBABILITIES, "signed_strength", "forecast_long_paid", "forecast_short_paid"]
     plan = {name: {method: refit.cross.RECORD(data, fields) for method, data in predictions.items()}
-            for name, predictions in (("2026", held_forecasts), ("range_transfer", transfer_forecasts))}
-    evaluations = {"held_clocks": len(held), "comparisons": assess(held, held_forecasts),
-        "range_transfer": {**extra, "comparisons": assess(priced, transfer_forecasts)},
+            for name, predictions in {"2026": held_forecasts, **transfer_signals}.items()}
+    evaluations = {"held_clocks": len(held), "comparisons": assess(held, held_forecasts), **transfer_results,
         "chronological_six_hours": refit.ARCHIVE.observe(frames, cohort, cross_calendar=False)}
-    write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(),
-        "sources": {**sources, contract.RANGE_ARCHIVE.name: extra["source_sha256"]},
+    write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(), "sources": sources,
         "training": timing, "frozen_2025_fit": held_model[-1], "boundary_weights": BOUNDARY_WEIGHTS,
         "plan": plan, "seal_sha256": STUDY.proof_hash(plan), "evidence": evaluations, "evidence_sha256": STUDY.proof_hash(evaluations),
         "scope": "Use ordered outcomes for down and paid, down without a funded win, flat, up without a funded win, and up "
                  "and paid. Compare an earlier-fitted cost control with the same ordered adjustment trained on price boundaries "
                  "alone or on all four boundaries. Keep side selection tied to physical probabilities. A funding-only or "
                  "opposite-direction win does not change the physical training label and is included in evaluation cashflows. "
-                 "Fit only matured 2025 observations before 2026. Keep the added range holds disjoint, and replay review with "
+                 "Fit only matured 2025 observations before 2026. Keep the added range and up holds disjoint from the main "
+                 "sample and in their original nomination universes. The up archive only quotes original high-score shorts. Replay review with "
                  "only outcomes already settled at each six-hour cutoff."})
     for method, result in evaluations["comparisons"]["all"].items():
         observed = result["at_55"]["funded"]
-        extra_paid = evaluations["range_transfer"]["comparisons"]["range/SHORT"][method]["at_55"]["funded"]
+        transferred = {regime: evaluations[f"{regime}_transfer"]["comparisons"][f"{regime}/SHORT"][method]["at_55"]["funded"]
+                       for regime in TRANSFER_ARCHIVES}
         print(method, result["directions"]["hits"], "price hits;", observed["wins"], "/", observed["n"],
-              "paid at 55;", round(observed["sum_net_pct"], 2), "pp; range transfer", extra_paid["wins"], "/", extra_paid["n"], flush=True)
+              "paid at 55;", round(observed["sum_net_pct"], 2), "pp; separate wins/trades",
+              {regime: (paid["wins"], paid["n"]) for regime, paid in transferred.items()}, flush=True)
 
 
 if __name__ == "__main__":
