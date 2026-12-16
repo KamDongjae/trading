@@ -194,8 +194,8 @@ def entry_comparison(rows, side):
     return result
 
 
-def entry_results(entries, observed, ready_lag, score, net):
-    reserved = policy.disjoint_entries([row for row in entries if row[score] is not None and row[score] >= TARGET])
+def entry_results(entries, observed, ready_lag, score, net, *, cut=TARGET):
+    reserved = policy.disjoint_entries([row for row in entries if row[score] is not None and row[score] >= cut])
     due = [row for row in reserved if pd.Timestamp(row["complete_at"]) + ready_lag <= observed]
     paid = observed_target(pd.Series([row[net] for row in due if row[net] is not None], dtype=float))
     return {"reserved": len(reserved), "awaiting_four_hours": len(reserved) - len(due),

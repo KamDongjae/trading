@@ -169,32 +169,44 @@ def forecast_pairs(db, fixed, trial, book, funding, signal, state, meta):
     output = {}
     for index, offer in fixed.iterrows():
         other = trial.loc[index]
-        adaptive = paired.policy.admission(db, paired.context_key(meta, other.verdict), signal, state, float(other.probability))
+        if meta.get("observational_only"):
+            adaptive = {"status": "observational_only", "eligible": False}
+        else:
+            adaptive = paired.policy.admission(db, paired.context_key(meta, other.verdict), signal, state, float(other.probability))
         output[book.at[index, "contract"]] = {"revision": meta["revision"], "funding": funding[index],
             "fixed": arm(offer), "trial": {**arm(other), "adaptive_entry": adaptive}}
     return output
 
 
-def observe(db, plan, rated, forecasts, signal, state, *, expanded=None, fetch=fetch_events):
+def observe(db, plan, rated, forecasts, signal, state, *, expanded=None, funded_outcome=None, fetch=fetch_events):
     meta = plan["metadata"]
     if not pd.Timestamp(meta["registered_at_kst"]) < signal or state not in paired.policy.REGIMES:
-        return {}, None
+        return {}, {}
     book = paired.nominee_inputs(rated, forecasts, state, RAW_FLOOR)
     if book.empty:
-        return {}, None
+        return {}, {}
     fill = signal + pd.Timedelta(minutes=meta["entry_delay_minutes"])
     close = fill + pd.Timedelta(minutes=meta["hold_minutes"])
     funding = {index: projected_funding(contract, signal, fill, close, fetch) for index, contract in book.contract.items()}
     book = book.join(pd.DataFrame.from_dict(funding, orient="index"))
     fixed, trial = scores(plan, book)
     result = {KEY: forecast_pairs(db, fixed, trial, book, funding, signal, state, meta)}
+    issues = {}
     if expanded is not None and pd.Timestamp(expanded["metadata"]["registered_at_kst"]) < signal:
         try:
             updated = scores(expanded, book)[1]
             result[EXPANDED_KEY] = forecast_pairs(db, trial, updated, book, funding, signal, state, expanded["metadata"])
         except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
-            return result, str(error)
-    return result, None
+            issues[EXPANDED_KEY] = str(error)
+    if funded_outcome is not None and pd.Timestamp(funded_outcome["metadata"]["registered_at_kst"]) < signal:
+        import score_entry_binance_candle_funded_outcome_offsets_paper as observer
+
+        try:
+            updated = observer.score(funded_outcome, plan, trial, book)
+            result[observer.KEY] = forecast_pairs(db, trial, updated, book, funding, signal, state, funded_outcome["metadata"])
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            issues[observer.KEY] = str(error)
+    return result, issues
 
 
 def rate(db, plan, rated, forecasts, signal, state, *, fetch=fetch_events):

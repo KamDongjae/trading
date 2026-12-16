@@ -1790,15 +1790,19 @@ def paired_forecast_snapshot(path, report, study):
                 or plan["parent_revision"] != report["revision"] or plan["mode"] != "paper_only"
                 or plan["latest_training_settlement_kst"] >= plan["registered_at_kst"]):
             return {"status": "source_mismatch"}
-        if study in ("break_even", "expanded_training"):
+        if study in ("break_even", "expanded_training", "funded_outcome"):
             if not plan["latest_training_settlement_kst"] < plan["fit_before_kst"] < plan["registered_at_kst"]:
                 return {"status": "source_mismatch"}
             keys += ("raw_support_floor", "training_contracts", "fit_before_kst")
-        if study == "expanded_training":
+        if study in ("expanded_training", "funded_outcome"):
             baseline = paired_forecast_snapshot(path, report, "break_even") or {}
             if plan["baseline_revision"] != baseline.get("revision") or plan["training_contracts"] <= baseline.get("training_contracts", 0):
                 return {"status": "source_mismatch"}
             keys += ("baseline_revision",)
+        if study == "funded_outcome":
+            if plan["observational_only"] is not True:
+                return {"status": "source_mismatch"}
+            keys += ("observational_only",)
         if trial is None:
             return {**{key: plan[key] for key in keys}, "status": "awaiting_first_poll",
                     "published_candidates": 0}
@@ -1825,7 +1829,7 @@ def cross_section_forward_snapshot(root, slot):
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         specialist = regime_specialist_forward_snapshot(root, report)
         raw_short = raw_short_forward_snapshot(path, report)
-        paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training")
+        paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training", "funded_outcome")
                   if (snapshot := paired_forecast_snapshot(path, report, study)) is not None}
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",

@@ -1,9 +1,11 @@
 import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
+import score_entry_binance_candle_break_even_paper as break_even
 import score_entry_binance_candle_raw_direction_policy as policy
 
 
@@ -27,6 +29,21 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(policy.SCHEMA)
+
+    def test_observational_forecast_cannot_use_an_entry_rule(self):
+        fixed = pd.DataFrame([{"verdict": "SHORT", "prefill_price_up": .3, "prefill_price_down": .7,
+                              "signed_strength": -.4, "probability": .64}])
+        trial = pd.DataFrame([{"verdict": "LONG", "prefill_price_up": .69, "prefill_price_down": .31,
+                              "signed_strength": .38, "probability": .60}])
+        book = pd.DataFrame([{"contract": "TESTUSDT"}])
+        signal = pd.Timestamp("2026-06-01T09:00:00")
+        meta = {"revision": "test-observer", "observational_only": True}
+        with patch.object(policy, "admission", return_value={"eligible": True}) as admission:
+            result = break_even.forecast_pairs(self.db, fixed, trial, book, {0: {}}, signal, "up", meta)
+        admission.assert_not_called()
+        observed = result["TESTUSDT"]["trial"]
+        self.assertEqual(observed["score"], .60)
+        self.assertFalse(observed["adaptive_entry"]["eligible"])
 
     def test_cutoff_requires_separate_future_settlements_and_is_sealed_before_use(self):
         training = observations(("2026-01", "2026-02", "2026-03"), True)

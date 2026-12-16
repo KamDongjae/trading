@@ -452,11 +452,11 @@ def refresh_hour(observers):
     report["cross_section_paper"] = {key: cross_section[key] for key in (
         "status", "detail", "scan", "observed_at_kst", "published_clocks", "independent_contract_receipts",
         "settlement_followup") if key in cross_section}
-    for name in ("move_size_trial", "break_even_trial", "expanded_training_trial"):
+    for name in ("move_size_trial", "break_even_trial", "expanded_training_trial", "funded_outcome_trial"):
         if paired := cross_section.get(name):
             report["cross_section_paper"][name] = {key: paired[key] for key in (
                 "status", "revision", "published_candidates", "missing_forecasts", "invalid_pairs", "raw_support_floor",
-                "training_contracts", "baseline_revision") if key in paired}
+                "training_contracts", "baseline_revision", "observational_only") if key in paired}
     write_json(REPORT, report)
     if cached is not None:
         try:

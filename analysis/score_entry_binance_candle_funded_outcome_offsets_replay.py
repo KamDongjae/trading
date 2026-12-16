@@ -93,7 +93,7 @@ def fit(rows, prior):
     return result.x.reshape(shape)
 
 
-def quote(book, joint, *, retain_price):
+def forecast_fields(book, joint, *, retain_price):
     price = joint.sum(axis=2)
     if retain_price:
         fixed = book[["prefill_price_down", "original_flat", "prefill_price_up"]].to_numpy(dtype=float)
@@ -104,9 +104,14 @@ def quote(book, joint, *, retain_price):
     score = np.where(long, joint[:, 2, 1], joint[:, 0, 2])
     if not ((0. <= score) & (score <= np.maximum(up, down) + 1.e-10) & np.isfinite(score)).all():
         raise ValueError("The selected score must represent a matching price direction and paid outcome")
-    return book.assign(verdict=np.where(long, "LONG", "SHORT"), probability=score, prefill_price_up=up, prefill_price_down=down,
-                       original_flat=flat, signed_strength=up - down, direction_hit=book.price_sign.eq(np.where(long, 1, -1)),
-                       net_pct=book.long_net_pct.where(long, book.short_net_pct))
+    return {"verdict": np.where(long, "LONG", "SHORT"), "probability": score, "prefill_price_up": up, "prefill_price_down": down,
+            "original_flat": flat, "signed_strength": up - down}
+
+
+def quote(book, joint, *, retain_price):
+    scored = book.assign(**forecast_fields(book, joint, retain_price=retain_price))
+    long = scored.verdict.eq("LONG")
+    return scored.assign(direction_hit=book.price_sign.eq(np.where(long, 1, -1)), net_pct=book.long_net_pct.where(long, book.short_net_pct))
 
 
 def earlier_base(year, terms):
@@ -223,6 +228,7 @@ def run():
     adaptive = ARCHIVE.observe(frames, LATER, cross_calendar=False)
     evidence = {"frozen_at_kst": REF.START.isoformat(), "latest_prior_settlement_kst": (source.complete_at.max() + STUDY.AUDIT.SETTLEMENT_LAG).isoformat(),
                 "earlier_paired_forecasts": len(source), "training": chronology, "parent_chronology": parent_chronology,
+                "frozen_coefficients": coefficients.tolist(),
                 "joint_training_label_counts": np.bincount(labels(source), minlength=9).reshape(3, 3).tolist(),
                 "joint_brier": {cohort: triple[2] for cohort, triple in held.items()},
                 "comparisons": {cohort: triple[1] for cohort, triple in held.items()}, "adaptive_six_hours": adaptive,
