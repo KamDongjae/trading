@@ -79,7 +79,8 @@ def matched_trade_outcomes(rows, trial_cut=TARGET):
 
 def proof(rows, cut):
     admitted = disjoint_entries([row for row in rows if row["probability"] >= cut])
-    verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None]
+    verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None
+                and row.get("fixed_price_sign", row["price_sign"]) is not None]
     net = pd.Series([row["trial_net"] for row in verified], dtype=float)
     months = {row["signal_at"][:7] for row in verified}
     matched = matched_trade_outcomes(rows, cut)
@@ -90,9 +91,9 @@ def proof(rows, cut):
     trimmed = observed_target(net.drop(net.idxmax())) if len(net) else paid
     entry_months = pd.Series([row["signal_at"][:7] for row in verified], dtype=str)
     omitted = {month: observed_target(net.loc[entry_months.ne(month)]) for month in sorted(months)}
-    price_gain = sum(int((row["price_sign"] > 0) == (row["verdict"] == "LONG"))
-                     - int((row["price_sign"] > 0) == (row["fixed_side"] == "LONG"))
-                     for row in verified if row["price_sign"] != 0)
+    price_gain = sum(int(row["price_sign"] == (1 if row["verdict"] == "LONG" else -1))
+                     - int(row.get("fixed_price_sign", row["price_sign"]) == (1 if row["fixed_side"] == "LONG" else -1))
+                     for row in verified)
     score_cohort = disjoint_entries([row for row in rows if row.get("score_valid", True)])
     realized_scores = pd.DataFrame([row for row in score_cohort if row["trial_net"] is not None],
                                    columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})

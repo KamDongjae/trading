@@ -66,6 +66,17 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertEqual(compared["missing_matched_funding_clocks_by_month"], {"2026-04": 1})
         self.assertEqual(compared["positions_per_arm"], 8)
 
+    def test_same_side_alternatives_use_each_contracts_traded_price_direction(self):
+        sample = observations(("2026-04",), True)[:2]
+        for row in sample:
+            row.update(fixed_side="LONG", fixed_price_sign=-1)
+        self.assertEqual(policy.proof(sample, .55)["extra_correct_price_directions_on_same_clocks"], 2)
+        for row in sample:
+            row.update(price_sign=-1, fixed_price_sign=1)
+        self.assertEqual(policy.proof(sample, .55)["extra_correct_price_directions_on_same_clocks"], -2)
+        sample[0]["fixed_price_sign"] = None
+        self.assertEqual(policy.proof(sample, .55)["verified_clocks"], 1)
+
     def test_confirmation_must_survive_leaving_out_a_month(self):
         rows = observations(("2026-01", "2026-02", "2026-03"), True)
         rows = [row for row in rows if row["probability"] >= .55]
