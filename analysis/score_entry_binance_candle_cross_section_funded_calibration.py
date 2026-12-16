@@ -109,10 +109,12 @@ def design(rows, with_volatility):
                             np.tanh(sign * rows.relative4 / 4.), np.tanh(rows.log_turnover / 2.)])
 
 
-def regularized_adjustment(rows, label, anchor, with_volatility, *, design_matrix=design):
+def regularized_adjustment(rows, label, anchor, with_volatility, *, design_matrix=design, sample_weights=None, bounds=None):
     inputs = design_matrix(rows, with_volatility)
     prior = logit(rows[anchor].to_numpy().clip(1.e-4, 1 - 1.e-4))
-    weights = weighted_windows(rows).to_numpy()
+    weights = weighted_windows(rows).to_numpy() if sample_weights is None else np.asarray(sample_weights, dtype=float)
+    if weights.shape != (len(rows),) or not np.isfinite(weights).all() or not (weights > 0.).all():
+        raise ValueError("Expected one finite positive weight per settled row")
     y = label.to_numpy(dtype=float)
     penalty = 12.
 
@@ -122,7 +124,7 @@ def regularized_adjustment(rows, label, anchor, with_volatility, *, design_matri
         gradient = inputs.T @ (weights * (expit(linear) - y)) + penalty * coefficients
         return loss, gradient
 
-    fitted = minimize(objective, np.zeros(inputs.shape[1]), method="L-BFGS-B", jac=True, options={"maxiter": 500})
+    fitted = minimize(objective, np.zeros(inputs.shape[1]), method="L-BFGS-B", jac=True, bounds=bounds, options={"maxiter": 500})
     if not fitted.success or not np.isfinite(fitted.x).all():
         raise ValueError(f"Cannot fit a stable correction to the prior exact-funded score: {fitted.message}")
     return fitted.x
