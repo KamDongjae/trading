@@ -124,6 +124,7 @@ RETURN_REVIEW_FOCUS = (
     "six_hour_settlement_confirmation은 과거 정산을 시간순으로 공개하며 후보 기준을 별도 확인하는 절차를 검증합니다. "
     "move_size_replay에서는 수수료·슬리피지 경계를 기준으로 작은 움직임과 큰 움직임의 방향을 나눠 시험합니다. "
     "closed_taker_direction_replay에서는 닫힌 봉의 공격적 매수·매도 체결 비중이 가격 적중과 비용 차감 후 승률을 개선했는지 확인하세요. "
+    "btc_positioning_direction_replay에서는 신호 전에 확인할 수 있었던 BTC 미결제약정과 포지션 자료를 15분과 30분 지연으로 각각 검증합니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2112,7 +2113,7 @@ def funded_study_snapshot(root, paper, study):
                     "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
                     **{key: report[key] for key in ("policy_admissions_by_calendar", "hourly_prior", "direction_prevalence_before_2026",
                                                     "gross_move_barrier_log_pct", "observations_by_gross_size",
-                                                    "fit_with_earlier_taker_hours") if key in report}}
+                                                    "fit_with_earlier_taker_hours", "metrics_fit_coverage") if key in report}}
         if study == "raw_direction_admission_attribution":
             snapshot["admission_replacements_by_calendar"] = {calendar: {
                 state: {"different_side_clocks": sample["different_side_clocks"],
@@ -2186,7 +2187,7 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
         else:
             report_key = {"hourly_price_prior": "earlier_hourly_report_sha256", "joint_price_and_win": "earlier_joint_report_sha256",
                           "ex_contract_breadth": "earlier_breadth_report_sha256", "move_size": "earlier_move_size_sha256",
-                          "closed_taker_direction": "earlier_closed_taker_sha256"}[study]
+                          "closed_taker_direction": "earlier_closed_taker_sha256", "btc_positioning_direction": "earlier_btc_positioning_sha256"}[study]
             paths[report_key] = directory / f"score_entry_binance_candle_funded_{study}.json"
         if (any(report[key] != paper[key] for key in fields)
                 or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
@@ -2207,7 +2208,8 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
         confirmed = {calendar: {state: proof["passes"] for state, proof in groups.items()}
                      for calendar, groups in report.get("earlier_rule_confirmation", {}).items()}
         return {"source": source, "status": report["status"], "by_calendar": result, "earlier_rule_confirmation": confirmed,
-                **{key: report[key] for key in ("hourly_proxy_agreement", "training_coverage", "model_updates_by_month") if key in report}}
+                **{key: report[key] for key in ("hourly_proxy_agreement", "training_coverage", "model_updates_by_month",
+                                                "positioning_coverage", "full_admission_stability_by_regime") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2751,6 +2753,8 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "move_size_replay": joint_price_and_win_replay_snapshot(root, report, study="move_size"),
                 "closed_taker_direction": funded_study_snapshot(root, report, "closed_taker_direction"),
                 "closed_taker_direction_replay": joint_price_and_win_replay_snapshot(root, report, study="closed_taker_direction"),
+                "btc_positioning_direction": funded_study_snapshot(root, report, "btc_positioning_direction"),
+                "btc_positioning_direction_replay": joint_price_and_win_replay_snapshot(root, report, study="btc_positioning_direction"),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),
