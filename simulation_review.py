@@ -587,6 +587,9 @@ def direction_research_evidence(calibrated):
         pair_rank = cross.get("pair_rank", {})
         if pair_rank.get("status") in {"settled", "incomplete_pricing"}:
             section["pair_rank"] = pair_rank
+        nominee_direction = cross.get("nominee_direction", {})
+        if nominee_direction.get("status") == "historical_validation":
+            section["nominee_direction"] = nominee_direction
         result["cross_section_direction"] = section
     return result
 
@@ -736,6 +739,8 @@ def compact_paper_decision(paper):
                             for cohort, sides in pair_rank.get("independent", {}).items()},
             "passed_regimes": {cohort: {side: [state for state, row in states.items() if state != "all" and row["passes"]]
                                         for side, states in sides.items()} for cohort, sides in pair_rank.get("independent", {}).items()}}
+    if nominee_direction := cross.get("nominee_direction"):
+        cross_summary["nominee_direction"] = nominee_direction
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2934,6 +2939,46 @@ def pair_rank_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def nominee_direction_snapshot(root, parent, ranking):
+    path = root / "results" / "score_entry_binance_candle_nominee_direction_replay.json"
+    source = path.relative_to(root).as_posix()
+    if ranking.get("status") != "settled":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        report = read_json(path)
+        ranking_source = (root / ranking["source"]).read_bytes()
+        prior = json.loads(ranking_source)
+        proof = report["proof"]
+        expected = {**prior["sources"], "pair_rank_sha256": sha256(ranking_source).hexdigest()}
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        calibration, adaptive = proof["calibration"], proof["adaptive_replay"]
+        fit_end = calibration["calibration_first_signal_kst"]
+        if (report["status"] != "historical_validation" or report["sources"] != expected
+                or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["proof_sha256"]
+                or not fit_end <= calibration["calibration_last_settlement_kst"] < calibration["test_first_signal_kst"]
+                or any(row["last_proxy_end_kst"] >= fit_end for row in proof["training"].values())
+                or any(row["latest_known_settlement_kst"] is not None and row["latest_known_settlement_kst"] >= row["review_at_kst"]
+                       for row in adaptive["decisions"])):
+            return {"source": source, "status": "source_mismatch"}
+        policies = {}
+        for method, groups in proof["independent"].items():
+            policies[method] = {}
+            for calendar, row in groups.items():
+                policies[method][calendar] = {"price_direction": {state: {"count": stats["same_instrument_signals"],
+                    "fixed_hits": stats["reference"]["gross_direction_hits"], "trial_hits": stats["trial"]["gross_direction_hits"],
+                    "net_delta_pct_points": stats["net_delta_pct_points"], "brier_nonflat": stats["brier_nonflat"],
+                    "score_strength_agreement": stats["score_strength_agreement"]}
+                    for state, stats in row["paired_price_direction"].items() if stats["same_instrument_signals"]},
+                    "at_55": {side: {"fixed_funded": states["all"]["fixed_at_55"]["funded"], "trial_funded": states["all"]["trial_at_55"]["funded"],
+                                     "passed_regimes": [state for state, item in states.items() if state != "all" and item["passes"]]}
+                              for side, states in row["trade_policy_at_55"].items()}}
+        return {"source": source, "status": report["status"], "training": proof["training"], "calibration": calibration,
+                "independent": policies, "adaptive_replay": {key: adaptive[key] for key in ("cadence_hours", "cut_choices", "calendars")}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3159,6 +3204,7 @@ def cross_section_direction_snapshot(root, paper):
             return {"source": source, "status": "source_mismatch"}
         digest = sha256(material).hexdigest()
         analog = context_analog_snapshot(root, report, digest)
+        rank = pair_rank_snapshot(root, report, digest)
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
@@ -3175,7 +3221,7 @@ def cross_section_direction_snapshot(root, paper):
                                                                ("funding_coverage", "calibration_diagnostic"), digest_field="seal_sha256"),
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
-                "pair_rank": pair_rank_snapshot(root, report, digest),
+                "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
