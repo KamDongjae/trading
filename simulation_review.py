@@ -634,7 +634,8 @@ def direction_research_evidence(calibrated):
         early_minutes = cross.get("two_minute_direction", {})
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
-        for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift"):
+        for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
+                    "factorized_probability_blend"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -801,7 +802,8 @@ def compact_paper_decision(paper):
     if admission_walk := cross.get("admission_walk"):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("severity_direction", "range_short_transfer", "two_minute_direction",
-                                     "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift")))
+                                     "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
+                                     "factorized_probability_blend")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3519,8 +3521,8 @@ def direction_overlay_snapshot(root, parent, severity, study, *, metadata=None):
         return {"source": source, "status": "not_available"}
 
 
-def regime_input_drift_snapshot(root, parent, reference):
-    path = root / "results" / "score_entry_binance_candle_regime_input_drift_replay.json"
+def break_even_followup_snapshot(root, parent, reference, study):
+    path = root / "results" / f"score_entry_binance_candle_{study}_replay.json"
     source = path.relative_to(root).as_posix()
     if reference.get("status") != "historical_validation":
         return {"source": source, "status": "parent_unavailable"}
@@ -3536,26 +3538,29 @@ def regime_input_drift_snapshot(root, parent, reference):
         if (report["status"] != "historical_validation" or report["sources"] != expected
                 or any(report[key] != parent[key] for key in settings)
                 or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
-                or proof["latest_prior_settlement_kst"] >= proof["fit_at_kst"]
+                or proof["latest_prior_settlement_kst"] >= proof.get("fit_at_kst", proof.get("frozen_at_kst"))
                 or any(row["latest_prior_settlement_kst"] >= row["frozen_at_kst"] for row in proof["training"])
                 or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
                 or any(row["latest_prior_settlement_kst"] is not None and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
                        for row in adaptive["transitions"])
                 or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])):
             return {"source": source, "status": "source_mismatch"}
-        methods = {}
-        for name, tested in proof["comparisons"].items():
+        def summarize(tested):
             matched = tested["at_55_equal_month_regime_side_count"]
-            methods[name] = {"at_55_equal_counts": {key: matched["all"][key] for key in
-                             ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
-                             "months_that_remove_improvement": [month for month, row in matched["all"]["omit_each_month"].items()
-                                                                if row["net_delta_pct_points"] <= 0. or row["losses_avoided"] <= 0],
-                             "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
-        return {"source": source, "status": report["status"], "support_settings": report["support_settings"],
-                "methods": methods, "down_short_60_readback": proof["down_short_60_readback"],
+            return {"direction_same_contract": tested["direction_same_contract"],
+                    "at_55_equal_counts": {key: matched["all"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
+                    "months_that_remove_improvement": [month for month, row in matched["all"]["omit_each_month"].items()
+                                                       if row["net_delta_pct_points"] <= 0. or row["losses_avoided"] <= 0],
+                    "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
+        return {"source": source, "status": report["status"], "methods": {name: summarize(tested) for name, tested in proof["comparisons"].items()},
+                **({"support_settings": report["support_settings"]} if "support_settings" in report else {}),
+                **({"vs_unblended_cost_curve": {name: summarize(tested) for name, tested in proof["vs_unblended_cost_curve"].items()}}
+                   if "vs_unblended_cost_curve" in proof else {}),
+                **{key: proof[key] for key in ("down_short_60_readback", "score_coverage", "joint_funded_brier", "blend_fit_contracts")
+                   if key in proof},
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
-                                       "pending_confirmations": proof["pending_confirmations"]}}
+                                       **({"pending_confirmations": proof["pending_confirmations"]} if "pending_confirmations" in proof else {})}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -3816,7 +3821,8 @@ def cross_section_direction_snapshot(root, paper):
                 "closed_minute_path": direction_overlay_snapshot(root, report, severity, "closed_path",
                                                                  metadata={"input_minutes": 60, "bin_minutes": 5}),
                 "funded_break_even_curve": break_even,
-                "regime_input_drift": regime_input_drift_snapshot(root, report, break_even),
+                "regime_input_drift": break_even_followup_snapshot(root, report, break_even, "regime_input_drift"),
+                "factorized_probability_blend": break_even_followup_snapshot(root, report, break_even, "factorized_probability_blend"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
