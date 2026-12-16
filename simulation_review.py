@@ -642,7 +642,8 @@ def direction_research_evidence(calibrated):
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                    "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer"):
+                    "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
+                    "direction_confidence"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -810,7 +811,8 @@ def compact_paper_decision(paper):
         cross_summary["admission_walk"] = admission_walk
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer")))
+                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
+                                     "direction_confidence")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4298,6 +4300,33 @@ def vintage_rank_transfer_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def direction_confidence_snapshot(directory, parent):
+    name = "score_entry_binance_candle_direction_confidence.json"
+    source = f"results/{name}"
+    refs = ("cross_section_2025_exact", "cross_section_funded_calibration", "admission_walk", "cross_section_pair_rank",
+            "followthrough_extension")
+    try:
+        report = read_json(directory / name)
+        proof = report["evidence"]
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        filenames = tuple(f"score_entry_binance_candle_{ref}.json" for ref in refs)
+        if (report["status"] != "historical_validation" or any(report[key] != parent[key] for key in fields)
+                or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in filenames}
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or not proof["training"]["latest_receipt_kst"] < proof["training"]["calendar_cutoff_kst"]):
+            return {"source": source, "status": "source_mismatch"}
+        measures = ("nominees", "actual_direction_hits", "changed_directions_vs_registered", "price_brier_nonflat",
+                    "admitted_at_55", "price_hits_at_55", "same_registered_entries")
+        matched = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
+        summary = {cohort: {name: {**{key: row[key] for key in measures}, "matched_at_55": {
+                       key: row["matched_at_55_vs_fixed_slope"][key] for key in matched}} for name, row in variants.items()}
+                   for cohort, variants in proof["independent"].items() if "/original_" not in cohort}
+        return {"source": source, "status": report["status"], "training": proof["training"],
+                "fitted_log_odds_slopes": proof["fitted_log_odds_slopes"], "independent": summary}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -4352,6 +4381,7 @@ def cross_section_direction_snapshot(root, paper):
                 "expanded_exact_training": break_even_followup_snapshot(root, report, break_even, "expanded_exact_training"),
                 "post_funding_event": post_funding_event_snapshot(directory, report),
                 "vintage_rank_transfer": vintage_rank_transfer_snapshot(directory, report),
+                "direction_confidence": direction_confidence_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
@@ -5184,8 +5214,4 @@ def main():
             try:
                 export_summary(ROOT, now)
             except (OSError, ValueError, KeyError, TypeError) as error:
-                print(f"Summary export failed: {error}", file=sys.stderr, flush=True)
-
-
-if __name__ == "__main__":
-    main()
+                print(f"Summary export failed: {error}", file=sys.stderr, flush=Tru

@@ -465,7 +465,10 @@ def specialist_comparison(db, meta, parent_book, trial_book, observed):
 def price_direction_verification(clocks, snapshots, exact, due, untraded=()):
     """Check every paper nomination against independently settled prices."""
     labels = ("correct", "opposite", "flat", "awaiting_four_hours", "missing_receipt", "untraded_endpoint")
+    paid_labels = ("wins", "losses_or_break_even", "correct_direction_losses_or_break_even",
+                   "opposite_direction_losses_or_break_even", "correct_direction_lost_after_funding")
     totals = Counter(dict.fromkeys(labels, 0))
+    paid = Counter(dict.fromkeys(paid_labels, 0))
     by_regime = {}
     recent_opposite = deque(maxlen=5)
     for item in clocks:
@@ -481,6 +484,12 @@ def price_direction_verification(clocks, snapshots, exact, due, untraded=()):
                 change = actual["price_change_pct"]
                 correct = (side == "LONG" and change > 0.) or (side == "SHORT" and change < 0.)
                 result = "flat" if change == 0. else "correct" if correct else "opposite"
+                won = actual["all_in_net_pct"] > 0.
+                paid["wins" if won else "losses_or_break_even"] += 1
+                if not won and result != "flat":
+                    paid[f"{result}_direction_losses_or_break_even"] += 1
+                    if correct and actual["net_before_funding_pct"] > 0.:
+                        paid["correct_direction_lost_after_funding"] += 1
                 if result == "opposite":
                     recent_opposite.append({"signal_at": signal, "contract": row["contract"], "verdict": side,
                         "market_regime": item["market_regime"], "price_up_probability": row["price_up_probability"],
@@ -494,6 +503,7 @@ def price_direction_verification(clocks, snapshots, exact, due, untraded=()):
     return {"scope": "Every sealed nomination, including below-entry candidates and overlapping four-hour windows.",
             "basis": "The signal side compared with the actual price change from the paper fill to the four-hour exit.",
             "settled": settled, "accuracy_pct": 100. * totals["correct"] / settled if settled else None, "outcomes": dict(totals),
+            "after_costs_and_funding": dict(paid),
             "by_regime_and_side": {state: {side: {label: counts[label] for label in labels} for side, counts in groups.items()}
                                    for state, groups in by_regime.items()},
             "latest_opposite": list(recent_opposite)}
@@ -619,11 +629,12 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
         for state in ("all", *STATES):
             chosen = entries if state == "all" else [row for row in entries if row["market_regime"] == state]
             checked = [row for row in directions if row["actual"] and (state == "all" or row["market_regime"] == state)]
-            hits = sum((row["actual"]["price_change_pct"] > 0 and row["verdict"] == "LONG") or
-                       (row["actual"]["price_change_pct"] < 0 and row["verdict"] == "SHORT") for row in checked)
-            paid = observed_target(pd.Series([row["actual"]["all_in_net_pct"] for row in chosen if row["actual"]], dtype=float))
+            priced_entries = [row for row in chosen if row["actual"]]
+            hits, entry_hits = (sum((1 if row["verdict"] == "LONG" else -1) * row["actual"]["price_change_pct"] > 0.
+                                    for row in sample) for sample in (checked, priced_entries))
+            paid = observed_target(pd.Series([row["actual"]["all_in_net_pct"] for row in priced_entries], dtype=float))
             results[state] = {"admitted_at_55": len(chosen), "funded_at_55": paid, "disjoint_direction_checks": len(checked),
-                              "actual_price_direction_hits": hits}
+                              "actual_price_direction_hits": hits, "actual_price_direction_hits_at_55": entry_hits}
         sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results,
                         "latest": directions[-1] if directions else None,
                         "fixed_55_by_context": fixed_score_by_context(clocks, snapshots, exact, due, field)}
@@ -634,7 +645,8 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
                                     "due_nominations_without_exact_receipts": verification["outcomes"]["missing_receipt"] + verification["outcomes"]["untraded_endpoint"],
                                     "due_nominations_without_traded_endpoints": verification["outcomes"]["untraded_endpoint"]},
             "sealed_score_direction_alignment": {"nominations": len(nominations), "aligned": aligned,
-                "basis": "The signal side compared with the larger of the pre-fill up and down probabilities."},
+                "basis": "Internal forecast consistency only. The signal side agrees with the larger pre-fill model probability. "
+                         "Realized accuracy and after-cost wins are measured independently below."},
             "price_direction_verification": verification,
             "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
     if report_adaptive:
