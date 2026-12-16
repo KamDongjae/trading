@@ -3736,16 +3736,31 @@ def expanded_selection_snapshot(training_path, training, parent, study):
                     or not 0 < proof["training_contracts"] <= registration["training_contracts"]):
                 return {"source": source, "status": "source_mismatch"}
             direction_fields = ("all_directions", "fixed_directions", "trial_directions", "affected")
-            comparisons = {calendar: {method: {**{key: tested[key] for key in direction_fields if key in tested},
-                           "at_cut": {cut: {**{key: groups["all"][key] for key in ("fixed", "trial", "added_price_hits", "net_delta_pct_points")},
-                                            "passed_contexts": [key for key, row in groups.items() if row["passes"]]}
-                                      for cut, groups in tested["equal_count_and_cost"].items()}}
-                           for method, tested in models.items()} for calendar, models in proof["independent"].items()}
+
+            def package(evidence):
+                comparisons = {calendar: {method: {**{key: tested[key] for key in direction_fields if key in tested},
+                               "at_cut": {cut: {**{key: groups["all"][key] for key in ("fixed", "trial", "added_price_hits", "net_delta_pct_points")},
+                                                "passed_contexts": [key for key, row in groups.items() if row["passes"]]}
+                                          for cut, groups in tested["equal_count_and_cost"].items()}}
+                               for method, tested in models.items()} for calendar, models in evidence["independent"].items()}
+                walk = evidence["adaptive_six_hours"]
+                return {"comparisons": comparisons, "adaptive_six_hours": {**walk["positions"], "opportunity_clocks": walk["opportunity_clocks"],
+                        "confirmed_rules": sum(row["status"] == "confirmed" for row in walk["transitions"])}}
+
+            summary = package(proof)
+            if admission := proof.get("admission_only"):
+                walk = admission["adaptive_six_hours"]
+                if (any(row["latest_prior_settlement_kst"] >= row["frozen_at_kst"] for row in admission["training"])
+                        or any(row["latest_prior_settlement_kst"] is not None and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                               for row in walk["transitions"])
+                        or len(walk["actions"]) != walk["positions"]["paid"]["n"]
+                        or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"]
+                               or row["verdict"] != row["fixed_side"] or row["trial_net"] != row["fixed_net"] for row in walk["actions"])
+                        or any(model["fixed_directions"] != model["trial_directions"] for cohort in admission["independent"].values() for model in cohort.values())):
+                    return {"source": source, "status": "source_mismatch"}
+                summary["admission_only"] = {"fit": admission["fit"], **package(admission)}
             return {"source": source, "status": report["status"], "training_contracts": proof["training_contracts"],
-                    **{key: proof[key] for key in ("frozen_rebound_adjustments", "coverage") if key in proof},
-                    "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
-                    "opportunity_clocks": adaptive["opportunity_clocks"],
-                    "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+                    **{key: proof[key] for key in ("frozen_rebound_adjustments", "coverage") if key in proof}, **summary}
 
         def summarize(comparison):
             matched = comparison["outcomes"]["at_55_equal_month_regime_side_count"]
