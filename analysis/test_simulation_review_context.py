@@ -1,0 +1,51 @@
+"""Regression coverage for accumulated paper evidence in scheduled reviews."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+import simulation_review as review
+
+
+class ReviewContextTest(unittest.TestCase):
+    def test_historical_details_stay_in_the_artifact(self):
+        outcomes = {"outcomes": {"correct": 4, "opposite": 14}}
+        thresholds = {"admissions": {"down": {"admitted": 0}}}
+        old_study = {"source": "results/older_price_model.json", "status": "historical_validation",
+                     "historical_rows": "x" * 2_000_000}
+        paper = {"full_results_file": "results/2026-12-17.json",
+                 "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
+                 "calibrated_liquid_universe": {"direction_research_evidence": {"cross_section_direction": {"older": old_study}}}}
+        result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
+        payload = {"result": result, "auto_entry_losses": {}}
+        full = review.proposal_review_evidence(payload)
+        short = review.proposal_review_evidence(payload, short=True)
+        reduced = full["result"]["binance_funded_four_hour_paper"]
+        forward = reduced["cross_section_forward_paper"]
+        cross = reduced["calibrated_liquid_universe"]["direction_research_evidence"]["cross_section_direction"]
+        self.assertEqual(forward["price_direction_verification"], outcomes)
+        self.assertEqual(forward["adaptive_thresholds"], thresholds)
+        self.assertEqual(reduced["full_results_file"], paper["full_results_file"])
+        self.assertEqual(cross["study_index"]["older"], {"source": old_study["source"], "status": old_study["status"]})
+        self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
+        self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
+        self.assertLess(len(json.dumps(full)), 10_000)
+
+    def test_context_limit_retries_without_masking_other_runtime_errors(self):
+        full = {"result": {"run_id": "2026-12-17T06:00+09:00"}, "samples": [1, 2]}
+        short = {"result": full["result"], "samples": [1]}
+        fields = {"loss_review": "string"}
+        answer = {"loss_review": "Reviewed"}
+        with patch.object(review, "ask", side_effect=[RuntimeError("claude failed: Prompt is too long"), answer]) as ask:
+            result = review.ask_review_stage("claude", "Proposal", "Review", full, short, fields, timeout=1, retry_timeout=1)
+            self.assertEqual(result, answer)
+            self.assertEqual(ask.call_count, 2)
+            self.assertIs(ask.call_args.args[2], short)
+        with patch.object(review, "ask", side_effect=RuntimeError("Invalid credentials")) as ask:
+            with self.assertRaisesRegex(RuntimeError, "Invalid credentials"):
+                review.ask_review_stage("claude", "Proposal", "Review", full, short, fields, timeout=1, retry_timeout=1)
+            self.assertEqual(ask.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
