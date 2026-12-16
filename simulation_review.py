@@ -1678,6 +1678,8 @@ def regime_specialist_forward_snapshot(root, report):
                                                "settlement_coverage", "sealed_score_direction_alignment", "latest_forecasts")},
                 "funded_score_by_regime": trial["by_score"]["funded_score"]["by_regime"],
                 **{key: trial[key] for key in ("adaptive_thresholds", "price_direction_verification") if key in trial}}
+        if "fixed_55_by_context" in trial["by_score"]["funded_score"]:
+            snapshot["funded_score_by_regime_and_side"] = trial["by_score"]["funded_score"]["fixed_55_by_context"]
         paired = trial.get("paired_comparison")
         if paired is not None:
             snapshot["paired_comparison"] = {**{key: paired[key] for key in (

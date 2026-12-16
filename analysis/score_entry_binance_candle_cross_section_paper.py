@@ -420,6 +420,35 @@ def price_direction_verification(clocks, snapshots, exact, due):
             "latest_opposite": list(recent_opposite)}
 
 
+def fixed_score_by_context(clocks, snapshots, exact, due, field):
+    """Reserve each regime and side's fixed-cut entries before looking up outcomes."""
+    candidates = {}
+    for item in clocks:
+        signal = item["signal_at"]
+        offered = sorted((row for row in snapshots[signal] if row[field] is not None and row[field] >= TARGET),
+                         key=lambda row: (-row[field], row["contract"]))
+        leaders = {}
+        for row in offered:
+            leaders.setdefault(row["verdict"], row)
+        for side, row in leaders.items():
+            scope = candidates.setdefault(item["market_regime"], {}).setdefault(side, [])
+            scope.append({"signal_at": signal, "fill_at": item["fill_at"], "complete_at": item["complete_at"],
+                          "contract": row["contract"]})
+    results = {}
+    for state, sides in candidates.items():
+        for side, offers in sides.items():
+            reserved = entry_policy.disjoint_entries(offers)
+            receipts = [exact.get((row["signal_at"], row["contract"])) for row in reserved if row["signal_at"] in due]
+            settled = [row for row in receipts if row is not None]
+            funds = observed_target(pd.Series([row["all_in_net_pct"] for row in settled], dtype=float))
+            direction = 1 if side == "LONG" else -1
+            results.setdefault(state, {})[side] = {"reserved": len(reserved), "awaiting_four_hours": len(reserved) - len(receipts),
+                "missing_receipts": len(receipts) - len(settled), "funded": funds,
+                "price_direction_hits": sum(direction * row["price_change_pct"] > 0. for row in settled)}
+    return {"scope": "Independent paper portfolios per regime and side; positions can overlap across portfolios.",
+            "by_regime_and_side": results}
+
+
 def audit(db, meta, observed, *, report_adaptive=True, book=None):
     clocks, snapshots, exact = read_book(db, meta["revision"], observed) if book is None else book
     nominations = [offer for offers in snapshots.values() for offer in offers]
@@ -454,7 +483,9 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
             paid = observed_target(pd.Series([row["actual"]["all_in_net_pct"] for row in chosen if row["actual"]], dtype=float))
             results[state] = {"admitted_at_55": len(chosen), "funded_at_55": paid, "disjoint_direction_checks": len(checked),
                               "actual_price_direction_hits": hits}
-        sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results, "latest": directions[-1] if directions else None}
+        sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results,
+                        "latest": directions[-1] if directions else None,
+                        "fixed_55_by_context": fixed_score_by_context(clocks, snapshots, exact, due, field)}
     result = {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
