@@ -63,15 +63,18 @@ def fit(early):
     return price, hurdle
 
 
-def offer(fitted, rows):
+def rate_candidates(fitted, rows):
     price, hurdle = fitted
     inputs = rows[list(FEATURES)].astype("float32")
     down, _, up = price.predict_proba(inputs).T
     verdict = np.where(up >= down, "LONG", "SHORT")
-    scored = rows.assign(verdict=verdict, price_up_probability=up, price_down_probability=down,
+    return rows.assign(verdict=verdict, price_up_probability=up, price_down_probability=down,
                          probability=np.where(up >= down, up * hurdle["LONG"].predict_proba(inputs)[:, 1],
                                               down * hurdle["SHORT"].predict_proba(inputs)[:, 1]))
-    quality = scored.sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
+
+
+def offer(fitted, rows):
+    quality = rate_candidates(fitted, rows).sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
     return {side: quality.loc[quality.verdict.eq(side)].drop_duplicates("signal_at") for side in SIDES}
 
 

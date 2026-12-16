@@ -68,7 +68,7 @@ def price_earlier(earlier, hashes, settings):
 
 
 def combined_books(earlier, later, quotes, leaders, year_2025, report, *, additional_later=None, extra_receipts=(),
-                   supplemental=None, extra_fields=()):
+                   supplemental=None, extra_fields=(), prepared_features=None):
     before = pd.concat(year_2025.values(), ignore_index=True)
     after = pd.concat([REF.PARSE(pd.DataFrame(choices["wide"])) for choices in later["plan"].values()], ignore_index=True)
     after = after.loc[after.probability.ge(FLOOR) & after.cohort.eq(REF.SEPARATE)]
@@ -78,7 +78,9 @@ def combined_books(earlier, later, quotes, leaders, year_2025, report, *, additi
     paid_2026 = cross.depth.leaders.receipt_rows([*(row for item in (quotes, leaders, later) for row in item["new_exact_receipts"]), *extra_receipts])
     # Load only the exact nominated historical contracts, and only fully closed candles available at their original signal time.
     identities = pd.concat([before, after], ignore_index=True)[[*REF.CLOCK, "contract", "ticker"]].drop_duplicates(REF.KEYS)
-    features = STUDY.FRESH.score_features(identities, identities.iloc[:0][REF.CLOCK], since=cross.VALIDATION, supplemental=supplemental)
+    features = prepared_features
+    if features is None:
+        features = STUDY.FRESH.score_features(identities, identities.iloc[:0][REF.CLOCK], since=cross.VALIDATION, supplemental=supplemental)
     fields = [*TECHNICAL, *extra_fields]
     inputs = features.set_index(REF.KEYS)[fields]
     books = []
@@ -107,8 +109,8 @@ def design(rows, with_volatility):
                             np.tanh(sign * rows.relative4 / 4.), np.tanh(rows.log_turnover / 2.)])
 
 
-def regularized_adjustment(rows, label, anchor, with_volatility):
-    inputs = design(rows, with_volatility)
+def regularized_adjustment(rows, label, anchor, with_volatility, *, design_matrix=design):
+    inputs = design_matrix(rows, with_volatility)
     prior = logit(rows[anchor].to_numpy().clip(1.e-4, 1 - 1.e-4))
     weights = weighted_windows(rows).to_numpy()
     y = label.to_numpy(dtype=float)

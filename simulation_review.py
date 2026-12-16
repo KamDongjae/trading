@@ -475,6 +475,23 @@ def direction_research_evidence(calibrated):
                     "risk_veto_at_55": {cut: loss_risk_result(row) for cut, row in item["risk_veto_with_55_floor"].items()}}
                     for state, item in states.items() if item["available"]} for side, states in sides.items()}
                     for cohort, sides in risk["independent"].items()}}
+        peers = cross.get("peer_direction", {})
+        if peers.get("status") == "historical_validation":
+            def peer_outcome(row):
+                return {"funded": paid(row["funded"]), "price_direction_hits": row["gross_direction_hits"]}
+
+            def peer_comparison(row):
+                matched = row["matched"]
+                return {"at_55": {"fixed": peer_outcome(row["fixed_at_55"]), "with_peers": peer_outcome(row["at_55"])},
+                        "same_trade_count": {"fixed": peer_outcome(matched["fixed"]), "with_peers": peer_outcome(matched["with_peers"]),
+                            "net_delta_pct_points": matched["net_delta_pct_points"], "losses_avoided": matched["losses_avoided"],
+                            "months_that_remove_improvement": [month for month, item in matched["omit_each_month"].items()
+                                if item["net_delta_pct_points"] <= 0. or item["losses_avoided"] <= 0]}}
+
+            section["peer_direction"] = {"source": peers["source"], "fit": peers["fit"], "universe": peers["universe"],
+                "independent": {cohort: {method: {side: {state: peer_comparison(row) for state, row in states.items() if row["offered"]}
+                    for side, states in study["comparisons"].items()} for method, study in methods.items()}
+                    for cohort, methods in peers["independent"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -566,6 +583,11 @@ def compact_paper_decision(paper):
     cross_summary["loss_risk"] = pick(risk, ("source", "large_loss_net_pct", "prior_rule_contexts")) | {
         "all_regimes_same_count": {cohort: {side: sides["all"]["at_original_trade_count"] for side, sides in methods.items()}
                                    for cohort, methods in risk.get("independent", {}).items()}}
+    peers = cross.get("peer_direction", {})
+    if peers:
+        cross_summary["peer_direction"] = pick(peers, ("source", "fit", "universe")) | {
+            "all_regimes": {cohort: {method: {side: states["all"] for side, states in sides.items() if "all" in states}
+                for method, sides in methods.items()} for cohort, methods in peers["independent"].items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2561,6 +2583,26 @@ def cross_section_loss_risk_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_peer_direction_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_cross_section_peer_direction.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        archives = {"funded_calibration_sha256": "score_entry_binance_candle_cross_section_funded_calibration.json",
+                    "cross_section_2025_exact_sha256": "score_entry_binance_candle_cross_section_2025_exact.json",
+                    "extreme_2026_sha256": "score_entry_binance_candle_cross_section_extreme_2026.json"}
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
+                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        score_digest = sha256(json.dumps(report["independent_scores"], sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if report["sources"] != expected or any(report[key] != parent[key] for key in fields) or score_digest != report["scores_sha256"]:
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "universe", "fit", "independent")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2582,6 +2624,7 @@ def cross_section_direction_snapshot(root, paper):
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
                 "extreme_2026": cross_section_extreme_snapshot(root, report, digest),
                 "loss_risk": cross_section_loss_risk_snapshot(root, report, digest),
+                "peer_direction": cross_section_peer_direction_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
