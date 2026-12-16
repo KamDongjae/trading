@@ -129,6 +129,8 @@ RETURN_REVIEW_FOCUS = (
     "candidate_menu_by_calendar의 방향별 최고점과 55점 충족 건수는 최종 종목 선택 전의 점수입니다. "
     "long_score_audit은 같은 계약의 롱·숏 정산을 비교하며 55점 미만은 진입 규칙으로 사용하지 않습니다. "
     "native_direction_replay에서는 롱·숏 원래 후보를 같은 비용과 시각에서 함께 학습한 점수와 따로 학습한 점수로 비교합니다. "
+    "cross_section_direction에서는 전체 유동성 충족 종목의 순위를 새로 매깁니다. 2025년 시간봉 결과는 후보 컷을 정하는 데만 쓰고, "
+    "진입 판단은 별도 시기의 분봉 체결가·펀딩으로 검증한 55점 이상 성과로 평가하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -372,6 +374,20 @@ def direction_research_evidence(calibrated):
         result["native_direction"] = {"source": native["source"], "historical": summarize_native(native["historical"]),
                                       "independent": summarize_native(native["by_calendar"]),
                                       "actual_earlier_price_profiles": native.get("actual_price_profiles", {}).get("earlier_fit", {})}
+    cross = calibrated.get("cross_section_direction", {})
+    if cross.get("status") == "settled":
+        def comparison(row):
+            return {**{key: row[key] for key in ("offered", "priced_pairs", "changed_contract", "new_price_direction_hits",
+                                                "old_price_direction_hits", "net_delta_pct_points", "losses_avoided", "passes")},
+                    "funded": paid(row["funded"]), "native_funded": paid(row["native_funded"]),
+                    **{key: paid(row[key]) for key in ("funded_without_best_trade", "funded_without_best_contract") if key in row}}
+        groups = {cohort: {side: {state: {"nomination_clocks": row["nomination_clocks"], "highest_score": row["highest_score"],
+                                          **{key: comparison(row[key]) for key in ("at_55", "diagnostic", "earlier_rule")
+                                             if row[key] is not None and (key != "diagnostic" or state in ("all", "up"))}}
+                                  for state, row in states.items()} for side, states in sides.items()}
+                  for cohort, sides in cross["by_calendar"].items()}
+        result["cross_section_direction"] = {**{key: cross[key] for key in ("source", "training", "earlier_rules", "funding_coverage")},
+                                             "independent": groups}
     return result
 
 
@@ -2258,6 +2274,26 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_direction_snapshot(root, paper):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_cross_section_direction.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        parents = {"reference_quotes_sha256": "score_entry_binance_candle_raw_direction_independent_calendar.json",
+                   "frozen_leaders_sha256": "score_entry_binance_candle_two_leader_replay.json"}
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in parents.items())
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
+                                                                  "funding_coverage", "by_calendar") if key in report}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def native_direction_replay_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_native_direction_replay.json"
@@ -2852,6 +2888,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "two_leader_replay": two_leader_replay_snapshot(root, report),
                 "candidate_depth_price_replay": candidate_depth_price_replay_snapshot(root, report),
                 "native_direction_replay": native_direction_replay_snapshot(root, report),
+                "cross_section_direction": cross_section_direction_snapshot(root, report),
                 "ex_contract_breadth": funded_study_snapshot(root, report, "ex_contract_breadth"),
                 "ex_contract_breadth_replay": joint_price_and_win_replay_snapshot(root, report, study="ex_contract_breadth"),
                 "monthly_price_refresh_replay": joint_price_and_win_replay_snapshot(root, report, study="monthly_price_refresh"),
