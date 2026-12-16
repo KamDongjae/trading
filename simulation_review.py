@@ -3616,7 +3616,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                 **{key: proof[key] for key in ("down_short_60_readback", "score_coverage", "joint_funded_brier", "blend_fit_contracts",
                                              "original_fit", "expanded_fit", "measured")
                    if key in proof},
-                **({"additional_2026_holdout": expanded_training_holdout_snapshot(path, report, parent)}
+                **({"additional_2026_holdout": expanded_training_holdout_snapshot(path, report, parent),
+                    "score_agreement": expanded_score_agreement_snapshot(path, report, parent)}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3651,6 +3652,45 @@ def expanded_training_holdout_snapshot(training_path, training, parent):
         fields = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
         return {**status, "direction_by_regime": evidence["direction_by_regime"], "switches_by_regime": evidence["switches_by_regime"],
                 "at_55_equal_counts": {scope: {key: row[key] for key in fields} for scope, row in matched.items()}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def expanded_score_agreement_snapshot(training_path, training, parent):
+    name = "score_entry_binance_candle_expanded_score_agreement_replay.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(training_path.with_name(name))
+        extra = training_path.with_name("score_entry_binance_candle_expanded_training_holdout.json")
+        expected = {**training["sources"], "expanded_training_sha256": sha256(training_path.read_bytes()).hexdigest(),
+                    "additional_holdout_sha256": sha256(extra.read_bytes()).hexdigest()}
+        proof = report["evidence"]
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        adaptive = proof["adaptive_six_hours"]
+        if (report["status"] != "historical_validation" or report["sources"] != expected
+                or any(report[key] != parent[key] for key in fields)
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or proof["latest_prior_settlement_kst"] >= proof["frozen_at_kst"]
+                or proof["frozen_at_kst"] != training["evidence"]["frozen_at_kst"]
+                or any(row["latest_prior_settlement_kst"] >= row["frozen_at_kst"]
+                       for row in [*proof["training"], *proof["parent_chronology"]])
+                or any(row["latest_prior_settlement_kst"] is not None and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                       for row in adaptive["transitions"])
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
+            return {"source": source, "status": "source_mismatch"}
+
+        def summarize(comparison):
+            matched = comparison["outcomes"]["at_55_equal_month_regime_side_count"]
+            return {"eligible_directions": comparison["eligible_directions"],
+                    "equal_counts_at_55": {key: matched["all"][key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
+                    "passed_contexts": [key for key, row in matched.items() if row["passes"]]}
+
+        return {"source": source, "status": report["status"], "earlier_paired_forecasts": proof["earlier_paired_forecasts"],
+                "comparisons": {cohort: {name: summarize(row) for name, row in methods.items()}
+                                for cohort, methods in proof["comparisons"].items()},
+                "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
+                                       "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 

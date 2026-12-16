@@ -92,7 +92,7 @@ def verify_plan(report, used):
     return nominees
 
 
-def assess(report, nominees, exact, terms):
+def settled_arms(report, nominees, exact, terms):
     settled = ARCHIVE.rank.nomination.settle_choices(nominees, exact)
     outcomes = ["price_sign", "long_net_pct", "short_net_pct", "long_funding_pct"]
     settled[outcomes] = settled[outcomes].apply(pd.to_numeric)
@@ -112,7 +112,11 @@ def assess(report, nominees, exact, terms):
             raise ValueError("Both pre-fill scores must agree with their price advantage and signed signal strength")
         arms.append(offers.assign(net_pct=offers.long_net_pct.where(long, offers.short_net_pct),
                                   direction_hit=offers.price_sign.eq(np.where(long, 1., -1.))))
-    fixed, trial = arms
+    return tuple(arms)
+
+
+def assess(report, nominees, exact, terms):
+    fixed, trial = arms = settled_arms(report, nominees, exact, terms)
     comparison = paper.curve.paired.compare(fixed, trial)
     regimes = {state: {name: SEVERITY.directions(rows.loc[rows.market_regime.eq(state)])
                        for name, rows in zip(ARMS, arms, strict=True)}
@@ -125,7 +129,7 @@ def assess(report, nominees, exact, terms):
                            "trial_correct": int(positions.direction_hit.sum()),
                            "net_delta_pct_points": float((positions.net_pct - control.net_pct).sum())}
     return {"price_coverage_by_regime": {state: {"nominated": int(nominees.market_regime.eq(state).sum()),
-                                                "exact": int(labels.market_regime.eq(state).sum())} for state in regimes},
+                                                "exact": int(fixed.market_regime.eq(state).sum())} for state in regimes},
             "direction_by_regime": regimes, "switches_by_regime": switches, "comparison": comparison}
 
 
