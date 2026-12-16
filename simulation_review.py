@@ -3273,6 +3273,8 @@ def range_short_transfer_snapshot(root, parent, extension):
                 or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
                 or any(row["last_training_settlement_kst"] >= row["locked_at_kst"]
                        for method in evidence["recalibrated"].values() for row in method["training"])
+                or any(row["latest_training_market_label_kst"] is not None and row["latest_training_market_label_kst"] >= row["month_kst"]
+                       for row in evidence["market_projection_training"])
                 or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
                 or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
                        for action in adaptive["actions"])

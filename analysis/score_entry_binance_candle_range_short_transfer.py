@@ -9,7 +9,8 @@ from scipy.special import expit, logit
 from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_admission_walk as admission
-from score_entry_net_policy_audit import MIN_CALIBRATION, TARGET, kst_now, observed_target
+import score_entry_binance_candle_funded_regime_transition_direction as transitions
+from score_entry_net_policy_audit import MIN_CALIBRATION, kst_now
 from simulation_review import write_json
 
 
@@ -19,7 +20,7 @@ OUT = cross.OUT.with_stem("score_entry_binance_candle_range_short_transfer")
 CACHE = OUT.parent / ".cache/binance_range_short_transfer_receipts.json"
 CUTS = (.45, .475, .50, .525, .55, .575, .60)
 MARKET_FIELDS = ("market_change_1h", "market_change_4h", "breadth_change_4h", "avg_atr")
-METHODS = ("contract_only", "with_market_pressure")
+TRANSITION_FIELDS = tuple(f"next_{state}" for state in transitions.STATES)
 
 
 def eligible(rows):
@@ -88,14 +89,22 @@ def pressure_inputs(rows, with_volatility):
                             rows.breadth_change_4h.clip(-1., 1.)])
 
 
-def recent_price_scores(fixed, offered, locked_at, method):
+def transition_inputs(rows, with_volatility):
+    pressure = pressure_inputs(rows, with_volatility)
+    balance = rows.next_down + rows.next_crash - rows.next_up - rows.next_surge
+    return np.column_stack([pressure, balance, rows.next_range])
+
+
+METHODS = {"contract_only": BASE.design, "with_market_pressure": pressure_inputs, "with_projected_regime": transition_inputs}
+
+
+def recent_price_scores(fixed, offered, locked_at, design):
     paid = fixed.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
     if (not paid.lt(locked_at).all() or not offered.signal_at.ge(locked_at).all()
             or len(fixed) < MIN_CALIBRATION or fixed.direction_hit.sum() < MIN_CALIBRATION):
         raise ValueError("A range-specific model needs earlier exact settlements and sufficient price hits")
     nonflat = fixed.loc[fixed.price_sign.ne(0.)]
     short_given_move = nonflat.price_down_probability / (nonflat.price_up_probability + nonflat.price_down_probability)
-    design = pressure_inputs if method == "with_market_pressure" else BASE.design
     price = BASE.regularized_adjustment(nonflat.assign(short_given_move=short_given_move), nonflat.price_sign.lt(0.),
                                          "short_given_move", True, design_matrix=design)
     down = nonflat.loc[nonflat.price_sign.lt(0.)]
@@ -114,15 +123,17 @@ def recent_price_scores(fixed, offered, locked_at, method):
                    "training_contracts": len(fixed)}
 
 
-def run_earlier(earlier, method):
+def run_earlier(earlier, design):
     scored, locks = [], []
     ready = earlier.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
     for month, offered in earlier.groupby("block_start"):
         train = earlier.loc[ready.lt(month)]
         if len(train) >= MIN_CALIBRATION and train.direction_hit.sum() >= MIN_CALIBRATION:
-            predicted, lock = recent_price_scores(train, offered, month, method)
+            predicted, lock = recent_price_scores(train, offered, month, design)
             scored.append(predicted)
             locks.append(lock)
+    if not scored:
+        raise ValueError("No 2025 month had enough previously settled range shorts for a forecast")
     return pd.concat(scored).sort_values("signal_at"), locks
 
 
@@ -166,22 +177,23 @@ def main():
     priced = priced.merge(features[[*REF.KEYS, *BASE.TECHNICAL]], on=REF.KEYS, validate="one_to_one", how="left")
     if not np.isfinite(priced[list(BASE.TECHNICAL)]).all(axis=None):
         raise ValueError("Calibration requires the original closed-candle inputs for every earlier trade")
-    market = STUDY.PAYOFF.funded.market_history(pd.Timestamp(kst_now()), start=cross.VALIDATION)
-    prior, held = (rows.join(market[["market_state", *MARKET_FIELDS]], on="signal_at", validate="many_to_one")
-                   for rows in (priced, later))
-    context = pd.concat([prior, held])
-    if not context.market_state.eq("range").all() or not np.isfinite(context[list(MARKET_FIELDS)]).all(axis=None):
+    market = transitions.market_history(pd.Timestamp(kst_now()), start=cross.START)
+    population = pd.concat([priced, later], ignore_index=True)
+    inputs, market_locks = transitions.transition_estimates(market, population)
+    fields = [*MARKET_FIELDS, *TRANSITION_FIELDS]
+    if not inputs.market_state.eq("range").all() or not np.isfinite(inputs[fields]).all(axis=None):
         raise ValueError("Use only the same closed market regime and breadth data available before the recorded signal")
+    prior, held = inputs.loc[inputs.signal_at.lt(REF.START)], inputs.loc[inputs.signal_at.ge(REF.START)]
     alternatives, reviews, rankings = {}, {}, []
     with threadpool_limits(limits=2):
-        for method in METHODS:
-            walked, locks = run_earlier(prior, method)
+        for method, design in METHODS.items():
+            walked, locks = run_earlier(prior, design)
             earlier_results = {f"{cut:.3f}": evaluate(walked, cut) for cut in CUTS}
             for floor, result in earlier_results.items():
                 if result["passes_comparison"]:
                     matched = result["equal_counts_by_month_vs_raw_55"]
                     rankings.append((matched["positions_per_arm"], matched["net_delta_pct_points"], method, floor))
-            frozen, lock = recent_price_scores(prior, held, REF.START, method)
+            frozen, lock = recent_price_scores(prior, held, REF.START, design)
             alternatives[method] = (walked, frozen)
             reviews[method] = {"walked_2025": earlier_results,
                                "frozen_2026_diagnostic_only": {f"{cut:.3f}": evaluate(frozen, cut) for cut in CUTS},
@@ -193,13 +205,15 @@ def main():
     if rankings:
         _, _, method, floor = max(rankings)
         candidate = {"method": method, "floor": float(floor), "confirmation": reviews[method]["frozen_2026_diagnostic_only"][floor]}
-    context_hash = STUDY.proof_hash(cross.RECORD(context.sort_values("signal_at"), [*REF.KEYS, *MARKET_FIELDS]))
+    context_hash = STUDY.proof_hash(cross.RECORD(inputs.sort_values("signal_at"), [*REF.KEYS, *fields]))
     evidence = {"raw_floors": raw, "recalibrated": reviews, "earlier_candidate": candidate,
-                "market_context_sha256": context_hash, "adaptive_2026": adaptive_replay(priced, later, alternatives)}
+                "market_context_sha256": context_hash, "market_projection_training": market_locks,
+                "adaptive_2026": adaptive_replay(priced, later, alternatives)}
     output = {**report, "status": "historical_validation", "evidence": evidence, "evidence_sha256": STUDY.proof_hash(evidence),
               "scope": "Range SHORT on the same raw contract selector and costs across separately matured years. Reconstruct the "
                        "direction and funded-cost score on earlier receipts only. Choose a candidate from the 2025 chronological walk "
-                       "before quoting its 2026 result. Check whether adding closed-hour breadth and market pressure helps. "
+                       "before quoting its 2026 result. Check closed-hour breadth, market pressure and prior-only estimates "
+                       "of transitioning out of a range. "
                        "Other 2026 floors are diagnostics. Compare by equal monthly trade counts and require profitability, real win "
                        "rate, month and trade omissions. Replay six-hour reviews using only prior exact outcomes and later confirmation."}
     write_json(OUT, output)
