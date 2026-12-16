@@ -1726,6 +1726,32 @@ def raw_short_forward_snapshot(path, report):
         return {"status": "unavailable"}
 
 
+def move_size_forward_snapshot(path, report):
+    trial = report.get("move_size_trial")
+    if trial and trial.get("status") == "unavailable":
+        return trial
+    try:
+        plan = read_json(path.with_name("score_entry_binance_candle_cross_section_move_size_paper_registration.json"))
+        proof = sha256(json.dumps({key: value for key, value in plan.items() if key != "revision"},
+                                  sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
+        costs = ("hold_minutes", "entry_delay_minutes", "fee_per_side", "slippage_per_side", "score_floor")
+        keys = ("revision", "mode", "parent_revision", "registered_at_kst", *costs)
+        if (proof != plan["revision"] or any(plan[key] != report[key] for key in costs)
+                or plan["parent_revision"] != report["revision"] or plan["mode"] != "paper_only"
+                or plan["latest_training_settlement_kst"] >= plan["registered_at_kst"]):
+            return {"status": "source_mismatch"}
+        if trial is None:
+            return {**{key: plan[key] for key in keys}, "status": "awaiting_first_poll",
+                    "published_candidates": 0}
+        if any(plan[key] != trial[key] for key in keys):
+            return {"status": "source_mismatch"}
+        return trial
+    except FileNotFoundError:
+        return None if trial is None else {"status": "not_available"}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"status": "not_available"}
+
+
 def cross_section_forward_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_cross_section_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1740,12 +1766,14 @@ def cross_section_forward_snapshot(root, slot):
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         specialist = regime_specialist_forward_snapshot(root, report)
         raw_short = raw_short_forward_snapshot(path, report)
+        move_size = move_size_forward_snapshot(path, report)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
                 **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification",
                                                "settlement_followup") if key in report},
-                **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {})}
+                **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {}),
+                **({"move_size_trial": move_size} if move_size else {})}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 

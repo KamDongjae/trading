@@ -77,7 +77,7 @@ def fit(known, method, *, feature_design=design):
     return direction, costs
 
 
-def score(offered, fitted, method, *, feature_design=design):
+def predict(offered, fitted, method, *, feature_design=design):
     price_fit, costs = fitted
     inputs = feature_design(offered, method)
     log_odds = lambda values: logit(values.clip(1.e-4, 1. - 1.e-4))
@@ -94,8 +94,15 @@ def score(offered, fitted, method, *, feature_design=design):
     verdict = np.where(long, "LONG", "SHORT")
     if not (score.le(p_up.where(long, p_down)) & np.isfinite(score)).all():
         raise ValueError("A funded-side probability cannot exceed the chance of that price direction")
+    return {"verdict": verdict, "probability": score, "prefill_price_up": p_up, "prefill_price_down": p_down,
+            "signed_strength": strength}
+
+
+def score(offered, fitted, method, *, feature_design=design):
+    prediction = predict(offered, fitted, method, feature_design=feature_design)
+    long = prediction["verdict"] == "LONG"
     return offered.assign(incumbent_side=offered.verdict, incumbent_net=offered.net_pct, incumbent_price_hit=offered.direction_hit,
-                          verdict=verdict, probability=score, prefill_price_up=p_up, prefill_price_down=p_down, signed_strength=strength,
+                          **prediction,
                           net_pct=offered.long_net_pct.where(long, offered.short_net_pct), direction_hit=offered.price_sign.eq(np.where(long, 1, -1)))
 
 

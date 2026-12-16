@@ -40,7 +40,7 @@ def direction_inputs(rows, _):
     return paid.design(rows, "hourly")
 
 
-def compare_forecasts(known, offered):
+def fit_forecasts(known):
     price, costs = paid.fit(known, "hourly")
     binary = known.loc[known.price_sign.ne(0.)]
     prior = (binary.large_move.sum() + 1.) / (len(binary) + 2.)
@@ -54,12 +54,26 @@ def compare_forecasts(known, offered):
         support["large" if large else "ordinary"] = {"up": up, "down": down, "uses_pooled_direction": pooled}
         fits[large] = price if pooled else paid.BASE.regularized_adjustment(
             subset, subset.price_sign.gt(0.), "original_up_nonflat", True, design_matrix=direction_inputs)
+    return {"pooled": price, "costs": costs, "prior": float(prior), "magnitude": magnitude,
+            "ordinary": fits[False], "large": fits[True]}, support
+
+
+def conditional_up(offered, fitted):
     matrix = direction_inputs(offered, True)
     anchor = logit(offered.original_up_nonflat.clip(1.e-4, 1. - 1.e-4))
-    large_probability = expit(logit(prior) + matrix @ magnitude)
-    up = (1. - large_probability) * expit(anchor + matrix @ fits[False]) + large_probability * expit(anchor + matrix @ fits[True])
-    fixed = paid.score(offered, (price, costs), "hourly")
-    trial = paid.score(offered.assign(original_up_nonflat=up), (np.zeros_like(price), costs), "hourly")
+    large_probability = expit(logit(fitted["prior"]) + matrix @ fitted["magnitude"])
+    return ((1. - large_probability) * expit(anchor + matrix @ fitted["ordinary"])
+            + large_probability * expit(anchor + matrix @ fitted["large"]))
+
+
+def forecast_inputs(offered, fitted):
+    pooled, costs = fitted["pooled"], fitted["costs"]
+    return (offered, (pooled, costs)), (offered.assign(original_up_nonflat=conditional_up(offered, fitted)), (np.zeros_like(pooled), costs))
+
+
+def compare_forecasts(known, offered):
+    fitted, support = fit_forecasts(known)
+    fixed, trial = (paid.score(rows, solution, "hourly") for rows, solution in forecast_inputs(offered, fitted))
     return fixed, trial, support
 
 

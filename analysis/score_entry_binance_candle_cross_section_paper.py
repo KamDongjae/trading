@@ -155,7 +155,7 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
     return rated, forecasts, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
 
 
-def publish(db, plan, source, now, clock, specialist=None):
+def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None):
     signal, catalog, warm, symbols = source
     revision = plan["metadata"]["revision"]
     if signal is None or symbols is None or not pd.Timestamp(plan["metadata"]["registered_at_kst"]) < signal <= now() < signal + DELAY:
@@ -169,6 +169,17 @@ def publish(db, plan, source, now, clock, specialist=None):
         return {"status": "no_liquid_candidate"}
     state = rated.market_regime.iat[0]
     variants = {revision: forecasts}
+    if move_size_plan is not None:
+        import score_entry_binance_candle_move_size_paper as move_size
+
+        try:
+            comparison = move_size.rate(db, move_size_plan, rated, forecasts, signal, state)
+            for choice in forecasts:
+                if choice["contract"] in comparison:
+                    choice[move_size.KEY] = comparison[choice["contract"]]
+            scan["move_size_trial_candidates"] = len(comparison)
+        except (KeyError, TypeError, ValueError) as error:
+            scan["move_size_trial_error"] = str(error)
     if specialist is not None and pd.Timestamp(specialist["metadata"]["registered_at_kst"]) < signal:
         try:
             shorts = regime_models.paper_shorts(specialist, plan, rated, forecasts)
@@ -204,13 +215,21 @@ def receipt(row, choice, checked, quote, payments):
     if not np.isfinite([entry, exit_price]).all() or min(entry, exit_price) <= 0. or not bars.volume.iloc[[0, -1]].gt(0.).all():
         raise ValueError("The exact entry and exit minutes require traded prices")
     items, events = payments(contract, signal - MAX_PRIOR_AGE, checked)
-    _, before = entry_returns(pd.Series([direction]), entry, exit_price)
-    info = SimpleNamespace(signal_at=signal, timestamp=start, complete_at=end, contract=contract, verdict=direction, net_pct=float(before.iat[0]))
-    funding = cashflows(info, entry, events)
+    def settled(side):
+        _, before = entry_returns(pd.Series([side]), entry, exit_price)
+        info = SimpleNamespace(signal_at=signal, timestamp=start, complete_at=end, contract=contract,
+                               verdict=side, net_pct=float(before.iat[0]))
+        return {"net_before_funding_pct": info.net_pct, **cashflows(info, entry, events)}
+
+    funding = settled(direction)
+    alternate = {}
+    if "move_size_trial" in choice:
+        opposite = "LONG" if direction == "SHORT" else "SHORT"
+        alternate = {"net_by_side": {direction: funding["all_in_net_pct"], opposite: settled(opposite)["all_in_net_pct"]}}
     held = events.loc[(events.index > start) & (events.index < end)].sort_index()
     held_payments = [(stamp.isoformat(), float(event.rate), float(event.mark)) for stamp, event in held.iterrows()]
     return {"entry_open": entry, "exit_close": exit_price, "price_change_pct": 100. * (exit_price / entry - 1.),
-            "net_before_funding_pct": info.net_pct, **funding,
+            **funding, **alternate,
             "position_funding_sha256": sha256(json.dumps(held_payments, allow_nan=False).encode()).hexdigest(),
             "funding_events_sha256": sha256(json.dumps(items, sort_keys=True, allow_nan=False).encode()).hexdigest()}
 
@@ -529,7 +548,10 @@ def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, 
 
 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
-            model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False):
+            model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False,
+            move_size_path=None):
+    import score_entry_binance_candle_move_size_paper as move_size
+
     plan = registration.load(model_path)
     if plan is None:
         return {"status": "not_registered"}
@@ -539,12 +561,17 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
             specialist = regime_models.load_paper(plan["metadata"]["revision"], specialist_path)
     except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
         specialist_error = str(error)
+    move_size_plan, move_size_error = None, None
+    try:
+        move_size_plan = move_size.load(plan["metadata"], move_size.PLAN if move_size_path is None else move_size_path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+        move_size_error = str(error)
     journal.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(journal, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         try:
-            scan = publish(db, plan, source, now, clock, specialist)
+            scan = publish(db, plan, source, now, clock, specialist, move_size_plan)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
@@ -563,6 +590,13 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 result["raw_short_paper"] = raw_short
         except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
             result["raw_short_paper"] = {"status": "unavailable", "error": str(error)}
+        if move_size_plan is not None:
+            try:
+                result[move_size.KEY] = move_size.audit(db, move_size_plan["metadata"], parent_book, observed, READY_LAG)
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+                move_size_error = str(error)
+        if move_size_error is not None:
+            result[move_size.KEY] = {"status": "unavailable", "error": move_size_error}
         if specialist is not None:
             meta = specialist["metadata"]
             trial_issues = issues[meta["revision"]]

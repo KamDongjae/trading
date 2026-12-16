@@ -103,7 +103,7 @@ def proof(rows, cut):
             "matched_trade_count_and_cost": matched, "passes": bool(passes)}
 
 
-def next_state(rows, previous, checked):
+def next_state(rows, previous, checked, *, cuts=CUTS):
     cut = previous.get("cut")
     if cut is not None and previous["status"] != "confirmation_failed":
         expected = [row for row in rows if row["signal_at"] > previous["selected_at_kst"]]
@@ -113,7 +113,7 @@ def next_state(rows, previous, checked):
             status = "confirmed" if forward["passes"] else "confirmation_failed"
         return {**previous, "status": status, "forward": forward}
     recent = [row for row in rows if row["signal_at"] >= (checked - LOOKBACK).isoformat()]
-    training = [(cut, proof(recent, cut)) for cut in CUTS]
+    training = [(cut, proof(recent, cut)) for cut in cuts]
     candidates = [(min(item["net_delta_pct_points"] for item in evidence["matched_trade_count_and_cost"]["omit_each_month"].values()),
                    evidence["verified_clocks"], -cut, evidence) for cut, evidence in training if evidence["passes"]]
     if not candidates:
@@ -124,7 +124,7 @@ def next_state(rows, previous, checked):
     return {"status": "awaiting_confirmation", "cut": -negative_cut, "selected_at_kst": checked.isoformat(), "training": evidence}
 
 
-def review(db, revision, regimes, checked):
+def review(db, revision, regimes, checked, *, cuts=CUTS):
     block = checked.floor(f"{REVIEW_HOURS}h").isoformat()
     latest = db.execute("""SELECT block_at,sealed_at,rules FROM paper_raw_price_direction_policy_review
                            WHERE revision=? AND sealed_at<=? ORDER BY block_at DESC LIMIT 1""",
@@ -132,7 +132,7 @@ def review(db, revision, regimes, checked):
     if latest is None or latest["block_at"] != block:
         previous = {} if latest is None else json.loads(latest["rules"])
         rules = {state: next_state([row for row in regimes[state] if pd.Timestamp(row["complete_at"]) + READY_LAG <= checked],
-                                   previous.get(state, {}), checked) for state in REGIMES}
+                                   previous.get(state, {}), checked, cuts=cuts) for state in REGIMES}
         with db:
             db.execute("INSERT OR IGNORE INTO paper_raw_price_direction_policy_review VALUES (?,?,?,?)",
                        (revision, block, checked.isoformat(), json.dumps(rules, allow_nan=False)))
