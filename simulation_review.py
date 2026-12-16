@@ -649,7 +649,7 @@ def direction_research_evidence(calibrated):
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk"):
+                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -825,7 +825,7 @@ def compact_paper_decision(paper):
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
                                      "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                                      "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk")))
+                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -5167,6 +5167,53 @@ def replacement_loss_risk_snapshot(directory, parent, expanded):
         return {"source": source, "status": "not_available"}
 
 
+def quarterly_refit_snapshot(directory, parent, expanded):
+    name = "score_entry_binance_candle_quarterly_refit.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        previous_path = directory / "score_entry_binance_candle_refitted_candidate_pool.json"
+        previous = previous_path.read_bytes()
+        vintage = read_json(directory / "score_entry_binance_candle_vintage_cost_calibration.json")
+        refs = {**vintage["sources"], previous_path.name: sha256(previous).hexdigest()}
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                  "hold_minutes", "score_floor")
+        evidence, plan, training = report["evidence"], report["plan"], report["training"]
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        original = plan["registered"]
+        held = [{"timestamp": row["timestamp"], "complete_at": row["complete_at"]} for row in original]
+        clocks = [(row["signal_at"], row["contract"]) for row in original]
+        operating = evidence["chronological_six_hour_review"]
+        if (expanded["status"] != "historical_validation" or report["sources"] != refs
+                or any(report[key] != parent[key] for key in fields) or report["model_sha256"] != json.loads(previous)["model_sha256"]
+                or digest(evidence) != report["evidence_sha256"] or digest(plan) != report["seal_sha256"]
+                or digest(held) != report["held_windows_sha256"] or evidence["independent_clocks"] != len(clocks)
+                or any([(row["signal_at"], row["contract"]) for row in rows] != clocks for rows in plan.values())
+                or any(not row["start_kst"] <= row["latest_label_end_kst"] < cutoff or row["fit_before_kst"] != cutoff
+                       for cutoff, row in training.items())
+                or set(training) != {f"2026-{month:02d}-01T00:00:00" for month in (1, 4, 7, 10)}
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] for row in operating["actions"])
+                or any(row["latest_prior_settlement_kst"] and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                       for row in operating["transitions"])):
+            return {"source": source, "status": "source_mismatch"}
+        fields = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "fixed_direction_hits", "trial_direction_hits", "passes")
+        pairs = ("same_original_55_clocks", "same_original_55_clocks_vs_frozen_year", "equal_count_month_regime_side_at_55")
+        results = {scope: {mode: {**{key: row[key] for key in ("directions_and_actual_win_rate", "at_55")},
+                       **{pair: {key: row[pair][key] for key in (*fields, "direction_changes", "corrected", "broken")
+                                if key in row[pair]} for pair in pairs}}
+                   for mode, row in arms.items()} for scope, arms in evidence["comparisons"].items()}
+        transitions = [{**{key: row[key] for key in ("regime", "side", "status", "review_at_kst")},
+                        "model": row["rule"]["model"], "cut": row["rule"]["cut"]}
+                       for row in operating["transitions"] if row["rule"]]
+        return {"source": source, "status": report["status"], "independent_clocks": len(clocks),
+                "fit_chronology": training, "six_hour_admission": operating["positions"],
+                "six_hour_candidate_transitions": transitions, "results": results}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5339,6 +5386,7 @@ def cross_section_direction_snapshot(root, paper):
                 "vintage_contract_selection": vintage_contracts,
                 "refitted_candidate_pool": refitted_pool,
                 "replacement_loss_risk": replacement_loss_risk_snapshot(directory, report, refitted_pool),
+                "quarterly_refit": quarterly_refit_snapshot(directory, report, refitted_pool),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
