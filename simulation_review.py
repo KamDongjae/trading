@@ -330,10 +330,12 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
                        "--output-last-message", str(output_path), "-"]
         stdout_path = Path(scratch, "stdout.log")
         stderr_path = Path(scratch, "stderr.log")
-        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        prompt_path = Path(scratch, "prompt.txt")
+        prompt_path.write_text(prompt, encoding="utf-8")
+        # A file avoids blocking the caller while a Windows child starts reading a large prompt.
+        with prompt_path.open("rb") as stdin, stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             process = subprocess.run(
-                command, input=prompt, stdout=stdout, stderr=stderr,
-                encoding="utf-8", cwd=edit_directory or scratch, timeout=timeout,
+                command, stdin=stdin, stdout=stdout, stderr=stderr, cwd=edit_directory or scratch, timeout=timeout,
             )
         stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
