@@ -647,7 +647,7 @@ def direction_research_evidence(calibrated):
                     "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
                     "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage",
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
-                    "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay"):
+                    "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -821,7 +821,7 @@ def compact_paper_decision(paper):
                                      "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds",
                                      "cross_section_long_coverage", "absolute_cut_walk", "conditional_tail_walk",
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
-                                     "price_first_up_short_confirmation", "entry_boundary_replay")))
+                                     "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4820,6 +4820,54 @@ def entry_boundary_replay_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def direction_refit_snapshot(directory, parent):
+    name = "score_entry_binance_candle_direction_refit.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        proof, training, plan = report["evidence"], report["training"], report["plan"]
+        routes = report["routes_sealed_from_2025"]
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side",
+                  "entry_delay_minutes", "hold_minutes", "score_floor")
+        refs = (*DIRECTION_TRAINING_REFERENCES, "cross_section_fresh_holds", "cross_section_paper_registration")
+        files = tuple(f"score_entry_binance_candle_{key}.json" for key in refs)
+        hashes = {key: sha256((directory / key).read_bytes()).hexdigest() for key in files}
+        registration = read_json(directory / files[-1])
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        scopes = proof["independent_2026"]
+        aggregate = scopes["all"]
+        if (any(report[key] != parent[key] for key in fields) or report["sources"] != hashes
+                or report["model_revision"] != registration["revision"] or registration["parent_revision"] != parent["revision"]
+                or digest(plan) != report["plan_sha256"] or digest(proof) != report["evidence_sha256"]
+                or set(training) != {"2025-07-01T00:00:00", "2026-01-01T00:00:00"}
+                or any(not row["start_kst"] <= row["latest_label_end_kst"] < before or row["fit_before_kst"] != before
+                       for before, fits in training.items() for row in fits.values())
+                or any(len(records) != proof["prior_cases"] + proof["held_cases"] for records in plan.values())
+                or any(row["all_fixed_contracts"]["priced"] != proof["held_cases"]
+                       or row["all_fixed_contracts"]["score_strength_aligned"] != proof["held_cases"]
+                       for row in aggregate.values())
+                or any(mode not in plan or (mode != "registered_2024"
+                       and not proof["earlier_2025_by_context"][context][mode]["same_original_55_entries"]["passes"])
+                       for context, mode in routes.items())):
+            return {"source": source, "status": "source_mismatch"}
+        fields = ("net_delta_pct_points", "direction_changes", "corrected", "broken",
+                  "fixed_direction_hits", "trial_direction_hits", "passes")
+        compact = {}
+        for label, arms in scopes.items():
+            compact[label] = {}
+            for mode, result in arms.items():
+                same = result["same_original_55_entries"]
+                compact[label][mode] = {"price_direction": result["all_fixed_contracts"], "trial_at_55": result["trial_at_55"],
+                    "same_original_55_entries": {"fixed": same["fixed"], "trial": same["trial"], **{key: same[key] for key in fields}},
+                    "matched_at_55_passes": result["matched_at_55"]["passes"]}
+        return {"source": source, "status": report["status"], "training": training, "prior_cases": proof["prior_cases"],
+                "held_cases": proof["held_cases"], "routes_sealed_from_2025": routes, "independent_2026": compact}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -4978,6 +5026,7 @@ def cross_section_direction_snapshot(root, paper):
                 "cross_section_price_first": extreme_candidate_depth_snapshot(directory, report, all_regimes=True),
                 "price_first_up_short_confirmation": price_first_up_short_confirmation_snapshot(directory, report),
                 "entry_boundary_replay": entry_boundary_replay_snapshot(directory, report),
+                "direction_refit": direction_refit_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
