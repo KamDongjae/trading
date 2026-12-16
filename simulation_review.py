@@ -1833,6 +1833,14 @@ def cross_section_forward_snapshot(root, slot):
         observed = observed.replace(tzinfo=KST) if observed.tzinfo is None else observed.astimezone(KST)
         specialist = regime_specialist_forward_snapshot(root, report)
         raw_short = raw_short_forward_snapshot(path, report)
+        rank_observation = report.get("contract_rank_observation")
+        if rank_observation and rank_observation.get("status") != "unavailable":
+            recipe = "second_raw_contract_same_side_per_regime_4h_v1"
+            revision = sha256(f"{report['revision']}/{recipe}".encode()).hexdigest()[:24]
+            if (rank_observation.get("parent_revision") != report["revision"] or rank_observation.get("revision") != revision
+                    or rank_observation.get("recipe") != recipe or rank_observation.get("observational_only") is not True
+                    or rank_observation.get("mode") != "paper_only" or rank_observation.get("primary_published_clock_slots") != report["published_clocks"]):
+                rank_observation = {"status": "source_mismatch"}
         paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training", "funded_outcome")
                   if (snapshot := paired_forecast_snapshot(path, report, study)) is not None}
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
@@ -1841,6 +1849,7 @@ def cross_section_forward_snapshot(root, slot):
                 **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification",
                                                "settlement_followup") if key in report},
                 **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {}),
+                **({"contract_rank_observation": rank_observation} if rank_observation else {}),
                 **paired}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}

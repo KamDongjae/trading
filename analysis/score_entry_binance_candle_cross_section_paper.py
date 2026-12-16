@@ -39,6 +39,7 @@ THREAD = local()
 MAX_SETTLEMENTS_PER_POLL = 12
 MAX_SETTLEMENT_WAIT = pd.Timedelta(minutes=7)
 UNTRADED_ENDPOINT = "untraded_endpoint: "
+RANK_OBSERVER_RECIPE = "second_raw_contract_same_side_per_regime_4h_v1"
 FIELDS = ["contract", "ticker", "verdict", "probability", "price_up_probability", "price_down_probability"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cross_section_clock (
@@ -130,7 +131,10 @@ def feature_matrix(members, frames, signal):
 
 def candidates(plan, rows):
     raw = cross.offer(plan["raw_models"], rows)
-    nominated = pd.concat(raw.values(), ignore_index=True)
+    return score_nominations(plan, pd.concat(raw.values(), ignore_index=True))
+
+
+def score_nominations(plan, nominated):
     long = nominated.verdict.eq("LONG")
     direction = nominated.price_up_probability.where(long, nominated.price_down_probability)
     anchored = nominated.assign(original_direction=direction, original_hurdle=nominated.probability.div(direction))
@@ -138,6 +142,18 @@ def candidates(plan, rows):
     scored = BASE.apply_adjustments(plan["funded_adjustment"], eligible, registration.METHOD) if len(eligible) else eligible
     scores = {row.contract: float(row.probability) if row.direction_probability >= .5 else None for row in scored.itertuples()}
     return [{**row, "funded_score": scores.get(row["contract"])} for row in nominated[FIELDS].to_dict("records")]
+
+
+def rank_observer_revision(parent_revision):
+    return sha256(f"{parent_revision}/{RANK_OBSERVER_RECIPE}".encode()).hexdigest()[:24]
+
+
+def ranked_nominations(plan, rated):
+    raw = cross.rate_candidates(plan["raw_models"], rated).sort_values(["signal_at", "probability", "contract"], ascending=[True, False, True])
+    depth = raw.groupby(["signal_at", "verdict"]).cumcount()
+    primary = pd.concat([raw.loc[depth.eq(0) & raw.verdict.eq(side)] for side in cross.SIDES], ignore_index=True)
+    secondary = raw.loc[depth.eq(1)].reset_index(drop=True)
+    return score_nominations(plan, primary), score_nominations(plan, secondary)
 
 
 def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
@@ -153,11 +169,11 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
     if failures:
         state = {"status": "incomplete_universe", "expected_contracts": len(members), "missing_contracts": len(failures),
                  "errors": dict(list(failures.items())[:6])}
-        return None, [], state
+        return None, [], [], state
     with threadpool_limits(limits=2):
         rated = feature_matrix(members, {ticker: bars for ticker, bars, _ in data}, signal)
-        forecasts = candidates(plan, rated)
-    return rated, forecasts, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
+        forecasts, alternatives = ranked_nominations(plan, rated)
+    return rated, forecasts, alternatives, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
 
 
 def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, break_even_plan=None,
@@ -168,7 +184,7 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
         return {"status": "outside_publication_window"}
     if db.execute("SELECT 1 FROM cross_section_clock WHERE revision=? AND signal_at=?", (revision, signal.isoformat())).fetchone():
         return {"status": "already_sealed"}
-    rated, forecasts, scan = rank_universe(plan, signal, catalog, warm, symbols, deadline=signal + DELAY)
+    rated, forecasts, alternatives, scan = rank_universe(plan, signal, catalog, warm, symbols, deadline=signal + DELAY)
     if rated is None:
         return scan
     if not forecasts:
@@ -217,6 +233,16 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
             context = f"{key}/{choice['verdict']}"
             choice["adaptive_entry"] = ({"status": "outside_funded_score_support", "eligible": False} if score is None else
                                         entry_policy.admission(db, context, signal, state, score))
+    comparison = rank_observer_revision(revision)
+    recent = db.execute("SELECT MAX(complete_at) FROM cross_section_clock WHERE revision=? AND market_regime=? AND signal_at<?",
+                        (comparison, state, signal.isoformat())).fetchone()[0]
+    scan["contract_rank_observation"] = "no_second_contract"
+    if alternatives and (recent is None or pd.Timestamp(recent) <= signal + DELAY):
+        variants[comparison] = [{**choice, "adaptive_entry": {"status": "observational_only", "eligible": False}}
+                                for choice in alternatives]
+        scan["contract_rank_observation"] = "candidate_scored"
+    elif alternatives:
+        scan["contract_rank_observation"] = "regime_observation_still_open"
     sealed = max(now(), clock())
     if not signal <= sealed < signal + DELAY:
         return {**scan, "status": "missed_publication"}
@@ -226,6 +252,8 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
             state, len(rated), json.dumps(choices, allow_nan=False)) for key, choices in variants.items()])
     if scan.get("regime_specialist_status") == "candidate_scored":
         scan["regime_specialist_status"] = "sealed_before_fill"
+    if scan["contract_rank_observation"] == "candidate_scored":
+        scan["contract_rank_observation"] = "sealed_before_fill"
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -500,6 +528,65 @@ def fixed_score_by_context(clocks, snapshots, exact, due, field):
             "by_regime_and_side": results}
 
 
+def contract_rank_audit(parent_revision, primary_book, secondary_book, observed):
+    parent_clocks, parent_forecasts, parent_receipts = primary_book
+    clocks, forecasts, receipts = secondary_book
+    by_clock = {row["signal_at"]: row for row in parent_clocks}
+    contexts = {state: {side: {"published_pairs": 0, "awaiting_four_hours": 0, "due_without_both_receipts": 0,
+                               "traded": [], "both_at_funded_55": []} for side in cross.SIDES} for state in entry_policy.REGIMES}
+    bad = 0
+    for clock in clocks:
+        signal, state = clock["signal_at"], clock["market_regime"]
+        old = by_clock.get(signal)
+        matching = ("sealed_at", "fill_at", "complete_at", "market_regime")
+        if state not in contexts or old is None or any(clock[key] != old[key] for key in matching):
+            bad += 1
+            continue
+        for alternate in forecasts[signal]:
+            side = alternate["verdict"]
+            if side not in contexts[state]:
+                bad += 1
+                continue
+            fixed = next((row for row in parent_forecasts[signal] if row["verdict"] == side), None)
+            if (fixed is None or fixed["contract"] == alternate["contract"] or fixed["probability"] < alternate["probability"]
+                    or ("LONG" if alternate["price_up_probability"] >= alternate["price_down_probability"] else "SHORT") != side
+                    or alternate.get("adaptive_entry") != {"status": "observational_only", "eligible": False}):
+                bad += 1
+                continue
+            cell = contexts[state][side]
+            cell["published_pairs"] += 1
+            if pd.Timestamp(clock["complete_at"]) + READY_LAG > observed:
+                cell["awaiting_four_hours"] += 1
+                continue
+            left = parent_receipts.get((signal, fixed["contract"]))
+            right = receipts.get((signal, alternate["contract"]))
+            if left is None or right is None:
+                cell["due_without_both_receipts"] += 1
+                continue
+            pair = (left, right)
+            cell["traded"].append(pair)
+            if all(row["funded_score"] is not None and row["funded_score"] >= TARGET for row in (fixed, alternate)):
+                cell["both_at_funded_55"].append(pair)
+
+    def summarize(pairs, side):
+        direction = 1. if side == "LONG" else -1.
+        return {name: {"actual_price_hits": sum(direction * item["price_change_pct"] > 0. for item in outcomes),
+                       "funded": observed_target(pd.Series([item["all_in_net_pct"] for item in outcomes], dtype=float))}
+                for name, outcomes in zip(("top_rank", "second_rank"), zip(*pairs, strict=True) if pairs else ((), ()), strict=True)}
+
+    by_context = {state: {side: {**{key: value for key, value in cell.items() if isinstance(value, int)},
+                                 "all_exact": summarize(cell["traded"], side),
+                                 "both_at_funded_55": summarize(cell["both_at_funded_55"], side)} for side, cell in arms.items()}
+                  for state, arms in contexts.items()}
+    observed_hours = pd.DatetimeIndex([pd.Timestamp(row["signal_at"]) for row in parent_clocks]).sort_values()
+    expected = len(pd.date_range(observed_hours[0], observed_hours[-1], freq="h")) if len(observed_hours) else 0
+    return {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "observational_only": True,
+            "parent_revision": parent_revision, "revision": rank_observer_revision(parent_revision), "recipe": RANK_OBSERVER_RECIPE,
+            "primary_elapsed_clock_slots": expected, "primary_published_clock_slots": len(parent_clocks),
+            "primary_clocks_by_regime": {state: sum(row["market_regime"] == state for row in parent_clocks) for state in entry_policy.REGIMES},
+            "secondary_published_clocks": len(clocks), "invalid_pairs": bad, "by_regime_and_side": by_context}
+
+
 def audit(db, meta, observed, *, report_adaptive=True, book=None):
     clocks, snapshots, exact = read_book(db, meta["revision"], observed) if book is None else book
     nominations = [offer for offers in snapshots.values() for offer in offers]
@@ -630,6 +717,7 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
         revision = plan["metadata"]["revision"]
+        rank_revision = rank_observer_revision(revision)
         revisions = [revision] if specialist is None else [revision, specialist["metadata"]["revision"]]
         observed, issues, followup = settle_after_maturity(db, revisions, observed, now, clock, quote, payments,
                                                            sleep if wait_for_maturing else None)
@@ -683,5 +771,19 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 "parent_revision": meta["parent_revision"], "settlement_error_count": len(trial_issues), "latest_settlement_errors": trial_issues[:4]}
         elif specialist_error is not None:
             result["regime_specialist_paper"] = {"status": "unavailable", "error": specialist_error}
+        try:
+            rank_book = read_book(db, rank_revision, observed)
+            result["contract_rank_observation"] = contract_rank_audit(revision, parent_book, rank_book, observed)
+            clocks, forecasts, exact = rank_book
+            pending = any((clock["signal_at"], choice["contract"]) not in exact for clock in clocks
+                          if pd.Timestamp(clock["complete_at"]) + READY_LAG <= observed for choice in forecasts[clock["signal_at"]])
+            if pending:
+                # The six-hour review can read the primary snapshot while optional quotes settle.
+                write_json(output, result)
+                rank_issues = settle(db, rank_revision, observed, quote, payments)
+                result["contract_rank_observation"] = {**contract_rank_audit(revision, parent_book, read_book(db, rank_revision, observed), observed),
+                                                       "settlement_error_count": len(rank_issues)}
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as error:
+            result["contract_rank_observation"] = {"status": "unavailable", "error": str(error)}
     write_json(output, result)
     return result
