@@ -105,6 +105,7 @@ RETURN_REVIEW_FOCUS = (
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
+    "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2543,6 +2544,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_lag": funded_study_snapshot(root, report, "direction_lag"),
                 "raw_price_direction": funded_study_snapshot(root, report, "raw_price_direction"),
                 "capped_price_expectancy": funded_study_snapshot(root, report, "capped_price_expectancy"),
+                "raw_direction_regime_interactions": funded_study_snapshot(root, report, "raw_direction_regime_interactions"),
                 "raw_direction_candidate_selection": funded_study_snapshot(root, report, "raw_direction_candidate_selection"),
                 "return_regime_phase": funded_study_snapshot(root, report, "return_regime_phase"),
                 "return_tail_veto": funded_study_snapshot(root, report, "return_tail_veto"),

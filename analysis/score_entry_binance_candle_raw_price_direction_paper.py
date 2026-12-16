@@ -138,7 +138,7 @@ def matched_trade_outcomes(rows):
     for row in rows:
         months.setdefault(row["signal_at"][:7], []).append(row)
     arms = {"trial": [], "fixed": []}
-    by_month = {}
+    reserved, by_month, pending = {}, {}, {}
     for month, group in sorted(months.items()):
         ranked = {}
         for arm, score in (("trial", "probability"), ("fixed", "fixed_score")):
@@ -147,8 +147,14 @@ def matched_trade_outcomes(rows):
         count = min(map(len, ranked.values()))
         if not count:
             continue
-        for arm, eligible in ranked.items():
-            arms[arm].extend((month, row[f"{arm}_net"]) for row in eligible[:count])
+        reserved[month] = count
+        selected = {arm: eligible[:count] for arm, eligible in ranked.items()}
+        missing = {row["signal_at"] for arm, eligible in selected.items() for row in eligible if row[f"{arm}_net"] is None}
+        if missing:
+            pending[month] = len(missing)
+            continue
+        for arm, eligible in selected.items():
+            arms[arm].extend((month, row[f"{arm}_net"]) for row in eligible)
         by_month[month] = count
 
     def results(omit=None):
@@ -161,8 +167,12 @@ def matched_trade_outcomes(rows):
                 "net_delta_pct_points": trial["sum_net_pct"] - fixed["sum_net_pct"] if trial["n"] else None,
                 "losses_avoided": fixed["losses"] - trial["losses"] if trial["n"] else None}
 
-    return {**results(), "matched_positions_by_month": by_month,
-            "omit_each_month": {month: results(month) for month in by_month}}
+    omissions = {}
+    for month in by_month:
+        result = results(month)
+        omissions[month] = {key: result[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")}
+    return {**results(), "reserved_positions_by_month": reserved, "matched_positions_by_month": by_month,
+            "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
 
 
 def cohort_metrics(rows):
@@ -194,7 +204,7 @@ def cohort_metrics(rows):
     fixed_admitted = [row for row in paid if row["fixed_score"] >= TARGET]
     return {"verified_clocks": len(paid), "price_verified_clocks": len(priced),
             "direction_changes": sum(row["verdict"] != row["fixed_side"] for row in paid), **shown,
-            "same_count_and_cost_at_55": matched_trade_outcomes(paid),
+            "same_count_and_cost_at_55": matched_trade_outcomes(rows),
             "same_fixed_admission_clocks": {arm: observed_target(pd.Series([row[f"{arm}_net"] for row in fixed_admitted], dtype=float))
                                             for arm in ("trial", "fixed")}}
 
@@ -224,6 +234,17 @@ def summarize(db, candidate, parent, offers, observed, checked):
         raise ValueError("Every observed raw price score must be sealed before its original paper fill")
     context = offers.set_index("signal_at", verify_integrity=True)
     states = {row["signal_at"]: context.at[pd.Timestamp(row["signal_at"]), "market_regime"] for row in history}
+    actions = {row["signal_at"]: json.loads(row["forecast"]) for row in history}
+    alignment = {"published_clocks": len(actions), "aligned_direction_and_strength": 0,
+                 "admitted_at_55": 0, "admitted_with_opposite_score_higher": 0}
+    for action in actions.values():
+        side = "LONG" if action["price_up_probability"] >= action["price_down_probability"] else "SHORT"
+        price_aligned = action["verdict"] == side
+        side_score = action[f"calibrated_{action['verdict'].lower()}"]
+        alignment["aligned_direction_and_strength"] += int(price_aligned and np.isclose(action["probability"], side_score, rtol=0., atol=1.e-12))
+        if action["probability"] >= TARGET:
+            alignment["admitted_at_55"] += 1
+            alignment["admitted_with_opposite_score_higher"] += int(side_score < max(action["calibrated_long"], action["calibrated_short"]))
     due = {row["signal_at"] for row in history if pd.Timestamp(row["fill_at"]) + hold <= observed}
     settled = {}
     for row in history:
@@ -233,7 +254,7 @@ def summarize(db, candidate, parent, offers, observed, checked):
         role = row["leader_role"]
         if current[f"{role}_contract"] != row["contract"]:
             raise ValueError("The funded outcome does not match the reserved contract")
-        action = json.loads(row["forecast"])
+        action = actions[row["signal_at"]]
         sign = None
         if row["native_price_only"] is not None:
             ratio = quote_ratio(row["native_price_only"], role, meta["fee_per_side"], meta["slippage_per_side"])
@@ -260,8 +281,8 @@ def summarize(db, candidate, parent, offers, observed, checked):
 
     return {"status": "observing" if history else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_before_fill": len(history),
-            **coverage, "overall": cohort_metrics(global_outcomes),
+            **coverage, "sealed_score_direction_alignment": alignment, "overall": cohort_metrics(global_outcomes),
             "by_regime": {state: cohort_metrics([row for row in global_outcomes if row["market_regime"] == state]) for state in STATES},
             "separate_regime_cohorts": separate,
-            "same_count_scope": "Within each month, compare the highest sealed scores from each arm at or above 55, using the smaller eligible count. The same-fixed-admission output forces both choices on identical fixed-55 clocks.",
+            "same_count_scope": "Within each month, rank mature reserved scores at or above 55 and use the smaller arm count. Wait for all selected funding receipts before comparing the month. The same-fixed-admission output forces both choices on identical fixed-55 clocks.",
             "separate_cohort_scope": "Each regime reserves non-overlapping four-hour windows. Different regimes can overlap and are not aggregated."}

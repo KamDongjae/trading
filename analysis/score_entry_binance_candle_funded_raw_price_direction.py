@@ -75,14 +75,14 @@ def fit(earlier):
     return price, costs, flat_rate, state_rate, flat_paid.to_numpy()
 
 
-def forecast(fitted, offered, method):
+def forecast(fitted, offered, method, *, price_design=price_features):
     models, cost_models, flat_rate, state_rate, flat_paid = fitted
     anchored = cost_anchors(offered)
     branches = {sign: CAL.apply_adjustment(anchored, coeff, lag.RETURNS.REGIME_MODE, design_matrix=cost_features)[HEADS].to_numpy()
                 for sign, coeff in cost_models.items()}
     p_flat = offered.market_regime.map(state_rate).fillna(flat_rate).to_numpy()
     with_lag = method == "price_with_lag"
-    up_given_move = models[method].predict_proba(price_features(offered, with_lag))[:, 1]
+    up_given_move = models[method].predict_proba(price_design(offered, with_lag))[:, 1]
     p_up = (1. - p_flat) * up_given_move
     p_down = (1. - p_flat) * (1. - up_given_move)
     funded = p_up[:, None] * branches[1.] + p_down[:, None] * branches[-1.] + p_flat[:, None] * flat_paid
@@ -194,7 +194,7 @@ def diagnose(dataset):
     return report
 
 
-def train_walk(earlier):
+def train_walk(earlier, *, predictor=predict):
     history, panels, fits = [], [], []
     for month, batch, return_proof in lag.admission.fixed_snapshots(earlier):
         current = price_targets(lag.nominate(batch))
@@ -202,14 +202,14 @@ def train_walk(earlier):
             past = AUDIT.recent(pd.concat(history, ignore_index=True), month)
             sizes = past.price_sign.value_counts()
             if min(sizes.get(1., 0), sizes.get(-1., 0)) >= MIN_CALIBRATION:
-                panels.append(predict(past, current))
+                panels.append(predictor(past, current))
                 fits.append({"nomination": return_proof, "price_and_funding": SCORE.fit_receipt(past, month),
                              "price_up": int(sizes.get(1., 0)), "price_down": int(sizes.get(-1., 0))})
         history.append(current)
     if not panels:
         raise ValueError("Earlier settled price windows are required to freeze a directional rule")
     return pd.concat(history, ignore_index=True), {name: pd.concat([panel[name] for panel in panels], ignore_index=True)
-                                                  for name in ("fixed", *METHODS)}, fits
+                                                  for name in panels[0]}, fits
 
 
 def run(dataset=None):
