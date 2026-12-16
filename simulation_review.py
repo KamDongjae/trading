@@ -131,6 +131,7 @@ RETURN_REVIEW_FOCUS = (
     "native_direction_replay에서는 롱·숏 원래 후보를 같은 비용과 시각에서 함께 학습한 점수와 따로 학습한 점수로 비교합니다. "
     "cross_section_direction에서는 전체 유동성 충족 종목의 순위를 새로 매깁니다. 2025년 시간봉 결과는 후보 컷을 정하는 데만 쓰고, "
     "진입 판단은 별도 시기의 분봉 체결가·펀딩으로 검증한 55점 이상 성과로 평가하세요. "
+    "같은 모델의 exact_2025는 분봉 체결가와 펀딩으로 다시 검증한 결과입니다. 2025년 실제 정산으로 정한 컷은 2026년 성과와 월별 민감도를 함께 확인하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -386,8 +387,19 @@ def direction_research_evidence(calibrated):
                                              if row[key] is not None and (key != "diagnostic" or state in ("all", "up"))}}
                                   for state, row in states.items()} for side, states in sides.items()}
                   for cohort, sides in cross["by_calendar"].items()}
-        result["cross_section_direction"] = {**{key: cross[key] for key in ("source", "training", "earlier_rules", "funding_coverage")},
-                                             "independent": groups}
+        section = {**{key: cross[key] for key in ("source", "training", "earlier_rules", "funding_coverage")}, "independent": groups}
+        exact = cross.get("exact_history", {})
+        if exact.get("status") == "settled":
+            def settled(row):
+                return {**{key: row[key] for key in ("offered", "direction_hits", "passes")},
+                        **{key: paid(row[key]) for key in ("funded", "without_best_trade", "without_best_contract")}}
+            section["exact_2025"] = {"source": exact["source"], "training": exact["training"], "funding_coverage": exact["funding_coverage"],
+                "at_55_by_side_and_regime": {side: {state: settled(floors["0.550"]) for state, floors in by_regime.items()}
+                                            for side, by_regime in exact["exact_2025"].items()},
+                "transferred_rules": {key: {"cutoff": row["cutoff"], "independent_passes": row["independent_passes"],
+                                             "earlier": settled(row["earlier"]), "later": settled(row["later"])}
+                                      for key, row in exact["transferred_rules"].items()}}
+        result["cross_section_direction"] = section
     return result
 
 
@@ -2274,12 +2286,29 @@ def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False, stud
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_exact_history_snapshot(root, parent, parent_digest):
+    path = root / "results" / "score_entry_binance_candle_cross_section_2025_exact.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest}
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["sources"] != expected or any(report[key] != parent[key] for key in fields)
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "training", "funding_coverage", "exact_2025",
+                                                                  "independent_2026", "transferred_rules") if key in report}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
     source = path.relative_to(root).as_posix()
     try:
-        report = read_json(path)
+        material = path.read_bytes()
+        report = json.loads(material)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
         parents = {"reference_quotes_sha256": "score_entry_binance_candle_raw_direction_independent_calendar.json",
                    "frozen_leaders_sha256": "score_entry_binance_candle_two_leader_replay.json"}
@@ -2288,7 +2317,8 @@ def cross_section_direction_snapshot(root, paper):
                 or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in parents.items())
                 or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
             return {"source": source, "status": "source_mismatch"}
-        return {"source": source, **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
+        return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, sha256(material).hexdigest()),
+                **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
