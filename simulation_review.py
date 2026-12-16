@@ -643,7 +643,7 @@ def direction_research_evidence(calibrated):
             section["two_minute_direction"] = early_minutes
         for key in ("funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                    "direction_confidence", "pair_score_history", "cost_headroom"):
+                    "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -812,7 +812,7 @@ def compact_paper_decision(paper):
     cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
                                      "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
                                      "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                                     "direction_confidence", "pair_score_history", "cost_headroom")))
+                                     "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4379,16 +4379,18 @@ def cost_headroom_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+DIRECTION_TRAINING_REFERENCES = ("cross_section_2025_exact", "cross_section_funded_calibration", "admission_walk",
+                                 "cross_section_pair_rank", "followthrough_extension")
+
+
 def direction_confidence_snapshot(directory, parent):
     name = "score_entry_binance_candle_direction_confidence.json"
     source = f"results/{name}"
-    refs = ("cross_section_2025_exact", "cross_section_funded_calibration", "admission_walk", "cross_section_pair_rank",
-            "followthrough_extension")
     try:
         report = read_json(directory / name)
         proof = report["evidence"]
         fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
-        filenames = tuple(f"score_entry_binance_candle_{ref}.json" for ref in refs)
+        filenames = tuple(f"score_entry_binance_candle_{ref}.json" for ref in DIRECTION_TRAINING_REFERENCES)
         if (report["status"] != "historical_validation" or any(report[key] != parent[key] for key in fields)
                 or report["sources"] != {ref: sha256((directory / ref).read_bytes()).hexdigest() for ref in filenames}
                 or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
@@ -4403,6 +4405,43 @@ def direction_confidence_snapshot(directory, parent):
         return {"source": source, "status": report["status"], "training": proof["training"],
                 "fitted_log_odds_slopes": proof["fitted_log_odds_slopes"], "independent": summary}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def major_market_direction_snapshot(directory, parent):
+    name = "score_entry_binance_candle_major_market_direction.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        proof = report["evidence"]
+        fits, adaptive = proof["fit_timing"], proof["adaptive_six_hours"]
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        files = tuple(f"score_entry_binance_candle_{ref}.json" for ref in DIRECTION_TRAINING_REFERENCES)
+        if (report["status"] != "historical_validation" or report["major_contracts"] != ["ETH", "SOL", "BNB"]
+                or any(report[key] != parent[key] for key in fields)
+                or any(report["sources"][ref] != sha256((directory / ref).read_bytes()).hexdigest() for ref in files)
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or fits[-1]["fit_before_kst"] != "2026-01-01T00:00:00"
+                or any(row["latest_receipt_kst"] >= row["fit_before_kst"] for row in fits)
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]
+                or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
+                       for action in adaptive["actions"])):
+            return {"source": source, "status": "source_mismatch"}
+        measures = ("nominees", "actual_direction_hits", "price_brier_nonflat", "admitted_at_55", "price_hits_at_55", "same_registered_entries")
+        matched = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "price_hit_difference", "passes")
+        outcomes = {key: {name: {**{field: row[field] for field in measures}, "matched_at_55_vs_btc": {
+            field: row["matched_at_55_vs_btc"][field] for field in matched}} for name, row in models.items()}
+                    for key, models in proof["independent"].items() if key.count("/") < 2}
+        veto = proof["registered_direction_veto"]
+        veto_outcomes = {key: {gate: {**{field: row[field] for field in ("raw_at_55", "gated_at_55", "raw_entries_vetoed")},
+                                     "same_count_at_55": {field: row["same_count_at_55"][field] for field in matched}}
+                               for gate, row in variants.items()} for key, variants in veto["independent"].items() if "/" not in key}
+        return {"source": source, "status": report["status"], "major_contracts": report["major_contracts"], "fit": fits[-1],
+                "coverage": proof["coverage"], "independent": outcomes, "passes_across_2026_calendars": proof["passes_across_2026_calendars"],
+                "registered_direction_veto": {"cuts_frozen_before_2026": veto["cuts_frozen_before_2026"], "independent": veto_outcomes},
+                "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
+                                       "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
+    except (OSError, IndexError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
 
@@ -4463,6 +4502,7 @@ def cross_section_direction_snapshot(root, paper):
                 "vintage_rank_transfer": vintage_rank_transfer_snapshot(directory, report),
                 "direction_confidence": direction_confidence_snapshot(directory, report),
                 "cost_headroom": cost_headroom_snapshot(directory, report),
+                "major_market_direction": major_market_direction_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

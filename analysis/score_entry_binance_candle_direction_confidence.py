@@ -37,8 +37,10 @@ def training_book():
     if (rows[["long_net_pct", "short_net_pct", "price_sign"]].isna().any(axis=None) or not available.lt(REF.START).all()
             or not rows.signal_at.dt.year.eq(2025).all()):
         raise ValueError("Fit only from verified 2025 positions settled before the independent calendar")
-    direction = rows.price_up_probability.where(rows.verdict.eq("LONG"), rows.price_down_probability)
-    rows = replay.attach_prior(rows.assign(original_hurdle=rows.probability.div(direction)))
+    long = rows.verdict.eq("LONG")
+    direction = rows.price_up_probability.where(long, rows.price_down_probability)
+    rows = replay.attach_prior(rows.assign(original_hurdle=rows.probability.div(direction),
+        net_pct=rows.long_net_pct.where(long, rows.short_net_pct), direction_hit=rows.price_sign.eq(np.where(long, 1, -1))))
     return rows, {BASE.OUT.name: sha256(raw).hexdigest(), BASE.history.OUT.name: hashes["cross_section_2025_exact_sha256"]}
 
 
@@ -53,10 +55,7 @@ def direction_design(rows, method):
     return np.column_stack(features)
 
 
-def fit(known):
-    nonflat = known.loc[known.price_sign.ne(0.)]
-    direction = {name: BASE.regularized_adjustment(nonflat, nonflat.price_sign.gt(0.), "original_up_nonflat", False,
-                 design_matrix=lambda rows, _: direction_design(rows, name)) for name in VARIANTS}
+def fit_costs(nonflat):
     costs = {}
     for side, sign in (("LONG", 1), ("SHORT", -1)):
         correct = nonflat.loc[nonflat.price_sign.eq(sign)]
@@ -64,10 +63,17 @@ def fit(known):
         prior = float((won.sum() + 1.) / (len(won) + 2.))
         costs[side] = (BASE.regularized_adjustment(PAID.hurdle_inputs(correct, side, prior), won, "original_cost_clear", False,
                        design_matrix=lambda rows, _: direction_design(rows, "fixed_slope")), prior)
-    return direction, costs
+    return costs
 
 
-def rate(held, fitted):
+def fit(known):
+    nonflat = known.loc[known.price_sign.ne(0.)]
+    direction = {name: BASE.regularized_adjustment(nonflat, nonflat.price_sign.gt(0.), "original_up_nonflat", False,
+                 design_matrix=lambda rows, _: direction_design(rows, name)) for name in VARIANTS}
+    return direction, fit_costs(nonflat)
+
+
+def rate(held, fitted, *, price_design=direction_design):
     coefficients, costs = fitted
     amounts = direction_design(held, "fixed_slope")
     hurdle = {}
@@ -77,7 +83,7 @@ def rate(held, fitted):
     forecasts = {"registered": held}
     for name, fit_direction in coefficients.items():
         initial = logit(held.original_up_nonflat.clip(1.e-4, 1. - 1.e-4))
-        conditional_up = expit(initial + direction_design(held, name) @ fit_direction)
+        conditional_up = expit(initial + price_design(held, name) @ fit_direction)
         up = (1. - held.original_flat) * conditional_up
         down = (1. - held.original_flat) * (1. - conditional_up)
         long = up.ge(down)
@@ -88,7 +94,7 @@ def rate(held, fitted):
     return forecasts
 
 
-def summarize(scored, baseline, registered):
+def summarize(scored, baseline, registered, *, baseline_name="fixed_slope"):
     priced = scored.loc[scored.price_sign.ne(0.)]
     admitted = replay.entries(scored)
     control, trial = replay.matched_entries(baseline, scored, strata=replay.GROUPS)
@@ -96,11 +102,13 @@ def summarize(scored, baseline, registered):
     revised_entries = scored.loc[fixed_entries.index]
     same_trades = replay.outcome(fixed_entries, revised_entries)
     same_trades.update(fixed_price_hits=int(fixed_entries.direction_hit.sum()), trial_price_hits=int(revised_entries.direction_hit.sum()))
+    matched = replay.robust_comparison(control, trial)
+    matched["price_hit_difference"] = int(trial.direction_hit.sum() - control.direction_hit.sum())
     return {"nominees": len(scored), "actual_direction_hits": int(scored.direction_hit.sum()),
             "changed_directions_vs_registered": int(scored.verdict.ne(registered.verdict).sum()),
             "price_brier_nonflat": float((priced.original_up_nonflat - priced.price_sign.gt(0.)).pow(2).mean()) if len(priced) else None,
             "admitted_at_55": observed_target(admitted.net_pct), "price_hits_at_55": int(admitted.direction_hit.sum()),
-            "matched_at_55_vs_fixed_slope": replay.robust_comparison(control, trial),
+            f"matched_at_55_vs_{baseline_name}": matched,
             "same_registered_entries": same_trades}
 
 
