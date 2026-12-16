@@ -92,61 +92,17 @@ CODE_MAP = (
 )
 STRATEGY_FILE = "strategies/binance_v3_short.json"
 RETURN_REVIEW_FOCUS = (
-    "이번 검토의 우선순위는 수익률 개선입니다. 진입 기준·점수·필터 후보를 활성 전략과 같은 "
-    "데이터와 비용 조건에서 비교하고, 순손익·거래당 수익률·거래 수·낙폭이 어떻게 달라지는지 확인하세요. "
-    "binance_funded_four_hour_paper는 별도 바이낸스 4시간 모의 검증입니다. 관측 시각과 정산 건수를 함께 보고, "
-    "확인된 점수 순서와 장세별 실제 승률·비용 차감 순손익을 검토하세요. 장기 숏 백테스트와는 별도로 기록하세요. "
-    "calibrated_liquid_universe에는 55점 조건의 장세별 모의 결과와 진입 전에 저장한 점수 순서가 기록됩니다. "
-    "return_scale_observer의 같은 종목·시각 양방향 점수는 비용을 넘긴 방향의 점수 순서를 보여줍니다. "
-    "admission_recalibration_observer는 두 점수가 모두 진입 전에 저장된 시각부터 같은 정산으로 비교합니다. "
-    "policy_attribution에서는 기존 점수와 새 점수가 다르게 진입한 원인별로 정산 완료 순손익과 미정산 건수를 확인하세요. "
-    "return_settlement_audit에서 독립 대조된 개별 정산과 전체 4시간 승률 표본을 구분하세요. "
-    "paired_settlement_audit에서 같은 시각의 두 점수가 독립 가격과 펀딩 대조를 마쳤는지 확인하세요. "
-    "disjoint_four_hour_cohort의 서로 겹치지 않는 보유 구간으로 55점 정책과 점수 방향의 실현 결과를 비교하세요. "
-    "정산 전 관측 건수와 검증된 점수·승률 표본을 각각 확인하세요. "
-    "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
-    "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
-    "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
-    "2022년 direction_audit_at_55에서 점수와 강도의 방향 일치 건수와 실제 가격 방향 적중 건수를 따로 표기하세요. "
-    "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
-    "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
-    "raw_price_direction_observer.independent_settlement_audit에서는 실제 진입·종료 분봉과 펀딩을 대조한 증거를 확인하세요. "
-    "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
-    "새 가격 방향 모델의 장세별 진입 컷은 raw_price_direction_observer.adaptive_thresholds에서 확인하고, 컷을 고른 뒤 발생한 독립 정산으로 판정하세요. "
-    "raw_direction_independent_calendar에서는 기존 가격 모델의 검증 시점과 겹치지 않는 표본과 로컬 연구 기록 전체와 겹치지 않는 표본을 구분하세요. "
-    "joint_price_and_win에서는 가격 방향과 비용 차감 후 결과를 함께 학습한 후보의 롱·숏 정산을 각각 확인하세요. "
-    "joint_price_side_specialists는 롱·숏 각자 원래 선정한 계약에서 같은 비용으로 따로 검증한 결과입니다. "
-    "long_mid_atr_replay의 롱 40점과 중간 ATR 결과를 side_pressure_and_volatility의 사전 학습 결과와 함께 확인하세요. "
-    "hourly_price_prior에서는 가격 방향 학습에 쓴 2024년 시간봉과 2025년 비용 보정, 2026년 정산 결과를 구분하세요. "
-    "hourly_prior_nomination_calibration은 과거 가격 방향 보정에 두 후보 종목을 쓴 비교입니다. "
-    "two_leader_replay에서는 실제 가격으로 확인한 대체 종목의 수익 기회와 진입 전 점수로 다시 고른 결과를 구분하세요. "
-    "opportunities_allowing_overlap은 한 손실에 여러 대안이 흑자였을 때 각각 포함합니다. "
-    "ex_contract_breadth에서는 후보 종목을 뺀 시장 폭이 실제 가격 방향과 비용 차감 후 성과를 함께 개선했는지 확인하세요. "
-    "monthly_price_refresh_replay는 각 월 시작 전에 정산된 별도 거래로만 점수를 다시 학습한 과거 검증입니다. "
-    "월별 거래 수를 맞춘 결과와 55점 이상 전체 진입 결과를 각각 표시하세요. "
-    "prior_score_rate_replay는 월말의 사후 점수 순위를 다음 달 이전에 고정한 컷과 비교합니다. "
-    "six_hour_settlement_confirmation은 과거 정산을 시간순으로 공개하며 후보 기준을 별도 확인하는 절차를 검증합니다. "
-    "move_size_replay에서는 수수료·슬리피지 경계를 기준으로 작은 움직임과 큰 움직임의 방향을 나눠 시험합니다. "
-    "closed_taker_direction_replay에서는 닫힌 봉의 공격적 매수·매도 체결 비중이 가격 적중과 비용 차감 후 승률을 개선했는지 확인하세요. "
-    "btc_positioning_direction_replay에서는 신호 전에 확인할 수 있었던 BTC 미결제약정과 포지션 자료를 15분과 30분 지연으로 각각 검증합니다. "
-    "candidate_depth_price_replay에서는 같은 4시간 구간에서 롱·숏별 후보 수를 늘린 효과를 비교하세요. "
-    "candidate_menu_by_calendar의 방향별 최고점과 55점 충족 건수는 최종 종목 선택 전의 점수입니다. "
-    "long_score_audit은 같은 계약의 롱·숏 정산을 비교하며 55점 미만은 진입 규칙으로 사용하지 않습니다. "
-    "native_direction_replay에서는 롱·숏 원래 후보를 같은 비용과 시각에서 함께 학습한 점수와 따로 학습한 점수로 비교합니다. "
-    "cross_section_direction에서는 전체 유동성 충족 종목의 순위를 새로 매깁니다. 2025년 시간봉 결과는 후보 컷을 정하는 데만 쓰고, "
-    "진입 판단은 별도 시기의 분봉 체결가·펀딩으로 검증한 55점 이상 성과로 평가하세요. "
-    "같은 모델의 exact_2025는 분봉 체결가와 펀딩으로 다시 검증한 결과입니다. 2025년 실제 정산으로 정한 컷은 2026년 성과와 월별 민감도를 함께 확인하세요. "
-    "funded_calibration에서는 가격 방향과 비용을 넘길 확률을 2025년 정산으로 각각 보정합니다. 2026년 원래 컷 성과와 같은 거래 수 비교를 구분하세요. "
-    "monthly_funded에서는 매월 초까지 끝난 정산만으로 점수를 보정합니다. 과거 월에 확정한 컷의 실제 진입 수와 단순 55점 성과를 구분하세요. "
-    "extreme_2026은 기존 교차 검증과 겹치지 않는 급등·급락 4시간 구간입니다. 55점 미만의 후보 전체 결과는 진단에만 사용하세요. "
-    "loss_risk에서는 비용 차감 후 6% 이상 손실 위험을 진입 전 자료로 예측합니다. 같은 거래 수 비교와 55점 컷을 유지한 결과를 구분하세요. "
-    "cross_section_forward_paper는 새로 발행한 전체 종목 모의 신호입니다. 진입 전 방향 일치, 4시간 가격 적중, 55점 이상 순승률과 "
-    "롱·숏별 장세 컷의 별도 정산 상태를 각각 확인하세요. "
-    "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
-    "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
-    "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
-    "포지션 정리는 사용자가 직접 처리합니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 "
-    "이번 자동 개선이나 재시도 대상으로 제안하지 마세요. "
+    "제공된 이번 회차 JSON의 수치로 판단하세요. 같은 데이터와 비용에서 활성 전략과 후보의 순손익, 건당 수익률, "
+    "거래 수, 최대 낙폭을 비교하고 결정에 영향을 준 근거를 적으세요. "
+    "장기 숏 백테스트와 binance_funded_four_hour_paper의 4시간 모의 검증을 별도로 다루세요. "
+    "4시간 검증은 관측 시각, 진입 전 점수와 강도의 방향 일치, 실제 가격 방향 적중, 비용 차감 후 순승률을 각각 확인하세요. "
+    "현행 55점 이상 결과와 월·장세·방향별 거래 수를 맞춘 진단을 구분하고 순손익, 손실 건수, 월별 민감도를 확인하세요. "
+    "과거 재생, 진입 전 저장된 모의 신호, 정산 대기 건수, 분봉·펀딩 대조를 마친 정산을 구분하세요. "
+    "거래 구간이 겹치는 장세별 표본은 합산하지 마세요. "
+    "상승·하락·횡보·급등·급락의 롱·숏 기준은 적용 전에 고정한 컷, 독립 정산 건수와 월 수, "
+    "비용 차감 후 승률 55%와 순손익으로 판단하세요. 새 모의 관측이 없으면 기록만 하고 후보 검증 상태를 유지하세요. "
+    "가격과 펀딩으로 독립 대조하지 못한 결과나 55점 미만 진단으로 새 기준을 승인하지 마세요. "
+    "포지션 정리는 사용자 담당입니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 자동 변경 대상에서 제외하세요. "
 )
 
 
@@ -299,7 +255,7 @@ def executable(name):
     return command
 
 
-def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
+def ask(name, instruction, payload, fields, edit_directory=None, timeout=240, *, reasoning_effort=None):
     instruction = (
         f"이 검토는 한국시간 기준 {INTERVAL_HOURS}시간마다 진행됩니다. "
         + instruction
@@ -325,7 +281,10 @@ def ask(name, instruction, payload, fields, edit_directory=None, timeout=240):
             output_path = Path(scratch, "answer.json")
             write_json(schema_path, schema)
             # 편집 작업이면 작업 폴더(임시 사본)에만 쓸 수 있게 workspace-write, 그 외는 읽기 전용
-            command = [executable(name), "exec", "--sandbox", "workspace-write" if edit_directory else "read-only",
+            command = [executable(name), "exec"]
+            if reasoning_effort is not None:
+                command += ["--config", f"model_reasoning_effort={json.dumps(reasoning_effort)}"]
+            command += ["--sandbox", "workspace-write" if edit_directory else "read-only",
                        "--ephemeral",
                        "--skip-git-repo-check", "--output-schema", str(schema_path),
                        "--output-last-message", str(output_path), "-"]
@@ -492,6 +451,24 @@ def direction_research_evidence(calibrated):
                 "independent": {cohort: {method: {side: {state: peer_comparison(row) for state, row in states.items() if row["offered"]}
                     for side, states in study["comparisons"].items()} for method, study in methods.items()}
                     for cohort, methods in peers["independent"].items()}}
+        payoff = cross.get("payoff", {})
+        if payoff.get("status") == "historical_validation":
+            def payoff_outcome(row):
+                return {**paid(row["funded"]), "price_direction_hits": row["gross_direction_hits"]}
+
+            def payoff_result(row):
+                direction = row["methods"]["expected_net_by_price_direction"]
+                count = direction["same_original_count"]
+                return {"nominees": row["nominees"], "fixed_at_55": payoff_outcome(row["fixed_at_55"]),
+                        "positive_payoff_at_55": payoff_outcome(direction["positive_payoff_at_55"]),
+                        "same_trade_count": {"fixed": payoff_outcome(count["fixed"]), "payoff": payoff_outcome(count["payoff"]),
+                            "net_delta_pct_points": count["net_delta_pct_points"], "losses_avoided": count["losses_avoided"],
+                            "passes": count["passes"]}}
+
+            section["payoff"] = {"source": payoff["source"], "fit_2025_nominees": payoff["fit_2025_nominees"],
+                "prior_rules_at_55": payoff["prior_rules_at_55"], "independent": {cohort: {side: {
+                    state: payoff_result(row) for state, row in states.items() if row["nominees"]}
+                    for side, states in sides.items()} for cohort, sides in payoff["independent"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -588,6 +565,11 @@ def compact_paper_decision(paper):
         cross_summary["peer_direction"] = pick(peers, ("source", "fit", "universe")) | {
             "all_regimes": {cohort: {method: {side: states["all"] for side, states in sides.items() if "all" in states}
                 for method, sides in methods.items()} for cohort, methods in peers["independent"].items()}}
+    payoff = cross.get("payoff", {})
+    if payoff:
+        cross_summary["payoff"] = pick(payoff, ("source", "fit_2025_nominees", "prior_rules_at_55")) | {
+            "all_regimes": {cohort: {side: states["all"] for side, states in sides.items() if "all" in states}
+                for cohort, sides in payoff["independent"].items()}}
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -676,13 +658,17 @@ class ReviewAgentTimeout(RuntimeError):
 
 
 def ask_review_stage(name, stage, instruction, full, shortened, fields, *, timeout, retry_timeout):
+    # These timed decisions use a frozen evidence package. Keep the desktop session's editing settings separate.
+    effort = {"reasoning_effort": "high"} if name == "codex" else {}
     try:
-        return ask(name, instruction, full, fields, timeout=timeout)
+        return ask(name, instruction, full, fields, timeout=timeout, **effort)
     except subprocess.TimeoutExpired:
         run_id = full["result"]["run_id"]
         print(f"{stage} timed out for {run_id}; retrying with the decision evidence", flush=True)
+        retry_effort = {"reasoning_effort": "medium"} if name == "codex" else {}
         try:
-            return ask(name, instruction + " 각 항목의 결정과 수치 근거를 간결하게 적으세요.", shortened, fields, timeout=retry_timeout)
+            return ask(name, instruction + " 각 항목의 결정과 수치 근거를 간결하게 적으세요.", shortened, fields,
+                       timeout=retry_timeout, **retry_effort)
         except subprocess.TimeoutExpired as error:
             raise ReviewAgentTimeout(f"{stage} for {run_id} timed out twice") from error
 
@@ -2563,9 +2549,9 @@ def cross_section_extreme_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
-def cross_section_loss_risk_snapshot(root, parent, parent_digest):
+def cross_section_scored_snapshot(root, parent, parent_digest, study, score_field, fields):
     directory = root / "results"
-    path = directory / "score_entry_binance_candle_cross_section_loss_risk.json"
+    path = directory / f"score_entry_binance_candle_cross_section_{study}.json"
     source = path.relative_to(root).as_posix()
     try:
         report = read_json(path)
@@ -2574,31 +2560,11 @@ def cross_section_loss_risk_snapshot(root, parent, parent_digest):
                     "extreme_2026_sha256": "score_entry_binance_candle_cross_section_extreme_2026.json"}
         expected = {**parent["sources"], "cross_section_sha256": parent_digest,
                     **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
-        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
-        score_digest = sha256(json.dumps(report["sealed_scores_2026"], sort_keys=True, allow_nan=False).encode()).hexdigest()
-        if report["sources"] != expected or any(report[key] != parent[key] for key in fields) or score_digest != report["scores_sha256"]:
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        score_digest = sha256(json.dumps(report[score_field], sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if report["sources"] != expected or any(report[key] != parent[key] for key in settings) or score_digest != report["scores_sha256"]:
             return {"source": source, "status": "source_mismatch"}
-        return {"source": source, **{key: report[key] for key in ("status", "large_loss_net_pct", "independent", "candidate_rules")}}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {"source": source, "status": "not_available"}
-
-
-def cross_section_peer_direction_snapshot(root, parent, parent_digest):
-    directory = root / "results"
-    path = directory / "score_entry_binance_candle_cross_section_peer_direction.json"
-    source = path.relative_to(root).as_posix()
-    try:
-        report = read_json(path)
-        archives = {"funded_calibration_sha256": "score_entry_binance_candle_cross_section_funded_calibration.json",
-                    "cross_section_2025_exact_sha256": "score_entry_binance_candle_cross_section_2025_exact.json",
-                    "extreme_2026_sha256": "score_entry_binance_candle_cross_section_extreme_2026.json"}
-        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
-                    **{key: sha256((directory / name).read_bytes()).hexdigest() for key, name in archives.items()}}
-        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
-        score_digest = sha256(json.dumps(report["independent_scores"], sort_keys=True, allow_nan=False).encode()).hexdigest()
-        if report["sources"] != expected or any(report[key] != parent[key] for key in fields) or score_digest != report["scores_sha256"]:
-            return {"source": source, "status": "source_mismatch"}
-        return {"source": source, **{key: report[key] for key in ("status", "universe", "fit", "independent")}}
+        return {"source": source, **{key: report[key] for key in ("status", "independent", *fields)}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2623,8 +2589,10 @@ def cross_section_direction_snapshot(root, paper):
                 "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 "monthly_funded": cross_section_monthly_funded_snapshot(root, report, digest),
                 "extreme_2026": cross_section_extreme_snapshot(root, report, digest),
-                "loss_risk": cross_section_loss_risk_snapshot(root, report, digest),
-                "peer_direction": cross_section_peer_direction_snapshot(root, report, digest),
+                "loss_risk": cross_section_scored_snapshot(root, report, digest, "loss_risk", "sealed_scores_2026",
+                                                           ("large_loss_net_pct", "candidate_rules")),
+                "peer_direction": cross_section_scored_snapshot(root, report, digest, "peer_direction", "independent_scores", ("universe", "fit")),
+                "payoff": cross_section_scored_snapshot(root, report, digest, "payoff", "independent_scores", ("fit_2025_nominees", "prior_rules_at_55")),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

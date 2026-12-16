@@ -1,8 +1,5 @@
 """Test large-loss forecasts on broad Binance candidates at equal funded trade counts."""
 
-from hashlib import sha256
-import json
-
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -136,21 +133,7 @@ def walk(earlier, later):
 
 
 def main():
-    earlier, later, reference, leaders, hashes, settings = BASE.sources()
-    calibration_bytes, extreme_bytes = (path.read_bytes() for path in (BASE.OUT, extremes.OUT))
-    calibration, tail = map(json.loads, (calibration_bytes, extreme_bytes))
-    calibration_sha = sha256(calibration_bytes).hexdigest()
-    if (calibration["status"] != "historical_validation" or calibration["sources"] != hashes or tail["status"] != "settled"
-            or tail["sources"] != {**hashes, "funded_calibration_sha256": calibration_sha}
-            or STUDY.proof_hash({key: tail[key] for key in ("clocks", "plan")}) != tail["seal_sha256"]):
-        raise ValueError("Use the exact earlier quotes and the originally sealed, disjoint 2026 regimes")
-    pinned = BASE.history.check_plan(earlier)
-    books = {side: rows.loc[rows.probability.ge(BASE.FLOOR)] for side, rows in pinned.items()}
-    added = REF.PARSE(pd.DataFrame(tail["plan"][extremes.METHODS[0]]))
-    fit, held = BASE.combined_books(earlier, later, reference, leaders, books, calibration, additional_later=added,
-                                   extra_receipts=tail["new_exact_receipts"], supplemental=closed_paths, extra_fields=PATHS)
-    if not extremes.monthly.position_boundary(fit, REF.START).all() or held.signal_at.min() < REF.START:
-        raise ValueError("Fit and holdout must use different calendar years and mature exact funding receipts")
+    fit, held, _, sources, settings = extremes.funded_books(supplemental=closed_paths, extra_fields=PATHS)
     study = walk(fit, held)
     for cohort, scores in study["independent"].items():
         print(cohort, {side: {rank: (item["selected"]["funded"]["n"], item["selected"]["funded"]["wins"],
@@ -158,7 +141,7 @@ def main():
                               for rank, item in states["all"]["original_55_monthly_trade_count"].items()}
                        for side, states in scores.items()}, flush=True)
     write_json(OUT, {**settings, **study, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(),
-                     "sources": {**hashes, "funded_calibration_sha256": calibration_sha, "extreme_2026_sha256": sha256(extreme_bytes).hexdigest()},
+                     "sources": sources,
                      "large_loss_net_pct": LARGE_LOSS, "scope": "Fit a 4h loss-tail probability only on earlier funded outcomes, using the "
                                 "original candidate and prices known before its signal. Compare probability ranking and a loss-tail "
                                 "penalty at the same monthly counts. The separate veto path keeps the original calibrated 55% score "

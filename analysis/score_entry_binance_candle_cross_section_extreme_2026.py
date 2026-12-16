@@ -21,6 +21,27 @@ COHORT = "separate_extreme_2026"
 METHODS = ("raw_2024", "fixed_exact_2025", "six_month_recalibration")
 
 
+def funded_books(*, supplemental=None, extra_fields=()):
+    """Load the frozen 2025 fit and both separately reserved 2026 books."""
+    earlier, later, reference, leaders, hashes, settings = BASE.sources()
+    calibration_bytes, extreme_bytes = (path.read_bytes() for path in (BASE.OUT, OUT))
+    calibration, tail = map(json.loads, (calibration_bytes, extreme_bytes))
+    funded_hashes = {**hashes, "funded_calibration_sha256": sha256(calibration_bytes).hexdigest()}
+    if (calibration["status"] != "historical_validation" or calibration["sources"] != hashes or tail["status"] != "settled"
+            or tail["sources"] != funded_hashes
+            or STUDY.proof_hash({key: tail[key] for key in ("clocks", "plan")}) != tail["seal_sha256"]):
+        raise ValueError("Use the exact earlier quotes and the originally sealed 2026 regimes")
+    pinned = BASE.history.check_plan(earlier)
+    books = {side: rows.loc[rows.probability.ge(BASE.FLOOR)] for side, rows in pinned.items()}
+    added = REF.PARSE(pd.DataFrame(tail["plan"][METHODS[0]]))
+    fit, held = BASE.combined_books(earlier, later, reference, leaders, books, calibration, additional_later=added,
+                                  extra_receipts=tail["new_exact_receipts"], supplemental=supplemental, extra_fields=extra_fields)
+    if not monthly.position_boundary(fit, REF.START).all() or held.signal_at.min() < REF.START:
+        raise ValueError("Fit and holdout must use different calendar years and mature exact funding receipts")
+    sources = {**funded_hashes, "extreme_2026_sha256": sha256(extreme_bytes).hexdigest()}
+    return fit, held, calibration, sources, settings
+
+
 def reserve(states, book, observed):
     limit = observed.normalize()
     extremes = states.loc[REF.START:limit, "market_state"].rename("market_regime").rename_axis("signal_at").reset_index()
