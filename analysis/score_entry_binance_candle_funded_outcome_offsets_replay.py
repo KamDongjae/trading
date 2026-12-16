@@ -71,8 +71,9 @@ def distribution(log_prior, inputs, coefficients):
     return np.exp(logits - logsumexp(logits, axis=1, keepdims=True)).reshape(len(inputs), 3, 3)
 
 
-def fit(rows, prior):
-    inputs = design(rows)
+def fit(rows, prior, *, inputs=None):
+    if inputs is None:
+        inputs = design(rows)
     weight = weighted_windows(rows).to_numpy()
     observed = np.eye(9)[labels(rows)]
     shape = (inputs.shape[1], CLASS_EFFECTS.shape[1])
