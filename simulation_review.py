@@ -1092,9 +1092,10 @@ def auto_log_migration_evidence(candidate):
         command += ["-c", "features.prefer_mxc=true"]
     result = subprocess.run([*command, "sandbox", "--include-managed-config", "--permission-profile", ":workspace", "--",
                               sys.executable, "-I", "-c", AUTO_LOG_MIGRATION_PROBE, str(candidate)],
-                            cwd=candidate.parent, capture_output=True, text=True, check=False, timeout=90)
+                            cwd=candidate.parent, capture_output=True, check=False, timeout=90)
     if result.returncode:
-        raise ValueError(f"The isolated CSV migration check could not run: {_clip(result.stderr, 600)}")
+        diagnostic = result.stderr.decode("utf-8", errors="replace")
+        raise ValueError(f"The isolated CSV migration check could not run: {_clip(diagnostic, 600)}")
     evidence = json.loads(result.stdout)
     if set(evidence) != {"ordinary_migration_preserved_rows", "legacy_append_injected", "both_rows_preserved"}:
         raise ValueError("The isolated CSV migration check did not report all outcomes")
