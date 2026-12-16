@@ -647,7 +647,7 @@ def direction_research_evidence(calibrated):
                     "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
                     "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage",
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
-                    "cross_section_price_first", "price_first_up_short_confirmation"):
+                    "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -821,7 +821,7 @@ def compact_paper_decision(paper):
                                      "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds",
                                      "cross_section_long_coverage", "absolute_cut_walk", "conditional_tail_walk",
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
-                                     "price_first_up_short_confirmation")))
+                                     "price_first_up_short_confirmation", "entry_boundary_replay")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4782,6 +4782,44 @@ def price_first_up_short_confirmation_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def entry_boundary_replay_snapshot(directory, parent):
+    name = "score_entry_binance_candle_entry_boundary_replay.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        plan, proof = report["plan"], report["evidence"]
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                  "hold_minutes", "score_floor")
+        refs = (*DIRECTION_TRAINING_REFERENCES, "absolute_cut_walk", "cross_section_fresh_holds", "cross_section_confirmed_exits")
+        files = tuple(f"score_entry_binance_candle_{key}.json" for key in refs)
+        hashes = {key: sha256((directory / key).read_bytes()).hexdigest() for key in files}
+        events = "binance_cross_section_confirmed_exit_events.json"
+        hashes[events] = sha256((directory / ".cache" / events).read_bytes()).hexdigest()
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        positions = {(row["signal_at"], row["contract"], row["verdict"]) for row in plan}
+        if (any(report[key] != parent[key] for key in fields) or report["sources"] != hashes
+                or digest(plan) != report["seal_sha256"] or digest(proof) != report["evidence_sha256"] or report["funding_errors"]
+                or len(positions) != len(plan) or len(plan) != proof["sealed_positions"]
+                or proof["latest_possible_training_receipt_kst"] >= "2026-01-01T00:00:00"
+                or any(not parent["entry_delay_minutes"] <= row["latest_delay"] <= 15 for row in plan)):
+            return {"source": source, "status": "source_mismatch"}
+        outcomes = {}
+        measures = ("scheduled", "unverified", "fixed", "trial", "net_delta_pct_points", "losses_avoided", "direction_hits",
+                    "original_direction_hits", "later_fills", "direction_and_cost", "return_components_pct_points", "passes")
+        for scope, modes in proof["independent"].items():
+            if any(abs(sum(row["return_components_pct_points"].values()) - row["net_delta_pct_points"]) > 1.e-8
+                   or row["trial"]["n"] + row["unverified"] != row["scheduled"] for row in modes.values()):
+                return {"source": source, "status": "source_mismatch"}
+            outcomes[scope] = {mode: {key: row[key] for key in measures} for mode, row in modes.items()}
+        return {"source": source, "status": report["status"], "scope": report["scope"],
+                "training_positions": proof["training_positions"], "held_positions": proof["held_positions"],
+                "frozen_by_context": proof["frozen_by_context"], "independent": outcomes}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -4939,6 +4977,7 @@ def cross_section_direction_snapshot(root, paper):
                 "extreme_candidate_depth": extreme_candidate_depth_snapshot(directory, report),
                 "cross_section_price_first": extreme_candidate_depth_snapshot(directory, report, all_regimes=True),
                 "price_first_up_short_confirmation": price_first_up_short_confirmation_snapshot(directory, report),
+                "entry_boundary_replay": entry_boundary_replay_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
