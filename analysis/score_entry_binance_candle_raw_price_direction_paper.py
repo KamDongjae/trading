@@ -133,6 +133,72 @@ def quote_ratio(price_only, direction, fee, slip):
     return (1. + sign * (price_only / 100. + fee)) / (1. - sign * fee) * (1. + sign * slip) / (1. - sign * slip)
 
 
+def matched_trade_outcomes(rows):
+    months = {}
+    for row in rows:
+        months.setdefault(row["signal_at"][:7], []).append(row)
+    arms = {"trial": [], "fixed": []}
+    by_month = {}
+    for month, group in sorted(months.items()):
+        ranked = {}
+        for arm, score in (("trial", "probability"), ("fixed", "fixed_score")):
+            ranked[arm] = sorted((row for row in group if row[score] >= TARGET),
+                                 key=lambda row: (-row[score], row["signal_at"]))
+        count = min(map(len, ranked.values()))
+        if not count:
+            continue
+        for arm, eligible in ranked.items():
+            arms[arm].extend((month, row[f"{arm}_net"]) for row in eligible[:count])
+        by_month[month] = count
+
+    def results(omit=None):
+        reports = {}
+        for arm, positions in arms.items():
+            net = pd.Series([value for month, value in positions if month != omit], dtype=float)
+            reports[arm] = {**observed_target(net), "losses": int(net.le(0.).sum())}
+        trial, fixed = reports["trial"], reports["fixed"]
+        return {**reports, "positions_per_arm": trial["n"],
+                "net_delta_pct_points": trial["sum_net_pct"] - fixed["sum_net_pct"] if trial["n"] else None,
+                "losses_avoided": fixed["losses"] - trial["losses"] if trial["n"] else None}
+
+    return {**results(), "matched_positions_by_month": by_month,
+            "omit_each_month": {month: results(month) for month in by_month}}
+
+
+def cohort_metrics(rows):
+    priced = [row for row in rows if row["price_sign"] is not None]
+    nonflat = [row for row in priced if row["price_sign"] != 0]
+    paid = [row for row in rows if row["trial_net"] is not None]
+    shown = {}
+    for arm, side, probability in (("trial", "verdict", "probability"), ("fixed", "fixed_side", "fixed_score")):
+        right = sum((row["price_sign"] > 0) == (row[side] == "LONG") for row in nonflat)
+        admitted = [row for row in paid if row[probability] >= TARGET]
+        net = pd.Series([row[f"{arm}_net"] for row in admitted], dtype=float)
+        losses = {"wrong_price_direction": 0, "right_price_direction": 0, "flat_price": 0, "price_missing": 0}
+        for row in admitted:
+            if row[f"{arm}_net"] > 0.:
+                continue
+            sign = row["price_sign"]
+            if sign is None:
+                losses["price_missing"] += 1
+            elif sign == 0:
+                losses["flat_price"] += 1
+            elif (sign > 0) == (row[side] == "LONG"):
+                losses["right_price_direction"] += 1
+            else:
+                losses["wrong_price_direction"] += 1
+        shown[arm] = {"direction_correct": right, "nonflat_clocks": len(nonflat), "priced_clocks": len(priced),
+                      "actual_price_accuracy_pct": 100. * right / len(nonflat) if nonflat else None,
+                      "funded_at_55": {**observed_target(net), "losses": int(net.le(0.).sum())},
+                      "loss_reason_at_55": losses}
+    fixed_admitted = [row for row in paid if row["fixed_score"] >= TARGET]
+    return {"verified_clocks": len(paid), "price_verified_clocks": len(priced),
+            "direction_changes": sum(row["verdict"] != row["fixed_side"] for row in paid), **shown,
+            "same_count_and_cost_at_55": matched_trade_outcomes(paid),
+            "same_fixed_admission_clocks": {arm: observed_target(pd.Series([row[f"{arm}_net"] for row in fixed_admitted], dtype=float))
+                                            for arm in ("trial", "fixed")}}
+
+
 def summarize(db, candidate, parent, offers, observed, checked):
     from score_entry_binance_candle_return_settlement_audit import disjoint_signals
 
@@ -159,51 +225,43 @@ def summarize(db, candidate, parent, offers, observed, checked):
     context = offers.set_index("signal_at", verify_integrity=True)
     states = {row["signal_at"]: context.at[pd.Timestamp(row["signal_at"]), "market_regime"] for row in history}
     due = {row["signal_at"] for row in history if pd.Timestamp(row["fill_at"]) + hold <= observed}
-    funded = {}
+    settled = {}
     for row in history:
         if row["signal_at"] not in due:
-            continue
-        if row["verified_at"] is None or row["native_price_only"] is None:
             continue
         current = context.loc[pd.Timestamp(row["signal_at"])]
         role = row["leader_role"]
         if current[f"{role}_contract"] != row["contract"]:
             raise ValueError("The funded outcome does not match the reserved contract")
         action = json.loads(row["forecast"])
-        ratio = quote_ratio(row["native_price_only"], role, meta["fee_per_side"], meta["slippage_per_side"])
-        funded[row["signal_at"]] = {**action, "market_regime": current.market_regime,
-                                   "price_sign": 0 if abs(ratio - 1.) <= 1.e-12 else (1 if ratio > 1. else -1),
-                                   "trial_net": row[f"{role}_leader_{action['verdict'].lower()}_pct"],
-                                   "fixed_net": row[f"{role}_leader_{action['fixed_side'].lower()}_pct"]}
-
-    def metrics(rows):
-        shown = {}
-        for arm, side, probability in (("trial", "verdict", "probability"), ("fixed", "fixed_side", "fixed_score")):
-            decided = [row for row in rows if row["price_sign"] != 0]
-            right = sum((row["price_sign"] > 0) == (row[side] == "LONG") for row in decided)
-            net = pd.Series([row[f"{arm}_net"] for row in rows if row[probability] >= TARGET], dtype=float)
-            shown[arm] = {"direction_correct": right, "nonflat_clocks": len(decided),
-                           "actual_price_accuracy_pct": 100. * right / len(decided) if decided else None,
-                           "funded_at_55": observed_target(net)}
-        return {"verified_clocks": len(rows), "direction_changes": sum(row["verdict"] != row["fixed_side"] for row in rows), **shown}
+        sign = None
+        if row["native_price_only"] is not None:
+            ratio = quote_ratio(row["native_price_only"], role, meta["fee_per_side"], meta["slippage_per_side"])
+            if not np.isfinite(ratio) or ratio <= 0.:
+                raise ValueError("A raw price observation needs finite positive boundary prices")
+            sign = 0 if abs(ratio - 1.) <= 1.e-12 else (1 if ratio > 1. else -1)
+        settled[row["signal_at"]] = {**action, "signal_at": row["signal_at"], "market_regime": current.market_regime,
+                                    "price_sign": sign, "trial_net": row[f"{role}_leader_{action['verdict'].lower()}_pct"],
+                                    "fixed_net": row[f"{role}_leader_{action['fixed_side'].lower()}_pct"]}
 
     def observed_cohort(candidates):
         reserved = disjoint_signals(candidates, hold)
-        selected = [funded[signal] for signal in reserved if signal in funded]
-        matured = sum(signal in due for signal in reserved)
-        return selected, {"disjoint_reserved": len(reserved), "awaiting_four_hours": len(reserved) - matured,
-                          "due_without_funding": matured - len(selected)}
+        selected = [settled[signal] for signal in reserved if signal in settled]
+        return selected, {"disjoint_reserved": len(reserved), "awaiting_four_hours": len(reserved) - len(selected),
+                          "due_without_price": sum(row["price_sign"] is None for row in selected),
+                          "due_without_funding": sum(row["trial_net"] is None for row in selected)}
 
-    global_funded, coverage = observed_cohort(history)
+    global_outcomes, coverage = observed_cohort(history)
     separate = {}
     for state in STATES:
         candidates = [row for row in history if states[row["signal_at"]] == state]
-        state_funded, state_coverage = observed_cohort(candidates)
-        separate[state] = {"published_before_fill": len(candidates), **state_coverage, **metrics(state_funded)}
+        state_outcomes, state_coverage = observed_cohort(candidates)
+        separate[state] = {"published_before_fill": len(candidates), **state_coverage, **cohort_metrics(state_outcomes)}
 
     return {"status": "observing" if history else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_before_fill": len(history),
-            **coverage, "overall": metrics(global_funded),
-            "by_regime": {state: metrics([row for row in global_funded if row["market_regime"] == state]) for state in STATES},
+            **coverage, "overall": cohort_metrics(global_outcomes),
+            "by_regime": {state: cohort_metrics([row for row in global_outcomes if row["market_regime"] == state]) for state in STATES},
             "separate_regime_cohorts": separate,
+            "same_count_scope": "Within each month, compare the highest sealed scores from each arm at or above 55, using the smaller eligible count. The same-fixed-admission output forces both choices on identical fixed-55 clocks.",
             "separate_cohort_scope": "Each regime reserves non-overlapping four-hour windows. Different regimes can overlap and are not aggregated."}
