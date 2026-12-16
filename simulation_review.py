@@ -3656,7 +3656,8 @@ def break_even_followup_snapshot(root, parent, reference, study):
                     "score_agreement": expanded_selection_snapshot(path, report, parent, "expanded_score_agreement"),
                     "analog_net_gate": expanded_selection_snapshot(path, report, parent, "analog_net_gate"),
                     "relative_positioning": expanded_selection_snapshot(path, report, parent, "relative_positioning"),
-                    "funded_outcome_offsets": expanded_selection_snapshot(path, report, parent, "funded_outcome_offsets")}
+                    "funded_outcome_offsets": expanded_selection_snapshot(path, report, parent, "funded_outcome_offsets"),
+                    "joint_candidate_depth": joint_candidate_depth_snapshot(path, parent)}
                    if study == "expanded_exact_training" else {}),
                 "adaptive_six_hours": {**adaptive["positions"], "opportunity_clocks": adaptive["opportunity_clocks"],
                                        "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"]),
@@ -3781,6 +3782,46 @@ def range_positioning_confirmation_snapshot(training_path, positioning):
         matched = proof["matched_monthly"]
         return {**summary, "funded_at_55": proof["funded_at_55"], "matched_monthly": {key: matched[key] for key in
                 ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
+def joint_candidate_depth_snapshot(training_path, parent):
+    name = "score_entry_binance_candle_joint_candidate_depth_replay.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(training_path.with_name(name))
+        reg = read_json(training_path.with_name("score_entry_binance_candle_cross_section_funded_outcome_paper_registration.json"))
+        prior = {"additional_holdout_sha256": "score_entry_binance_candle_expanded_training_holdout.json",
+                 "range_positioning_confirmation_sha256": "score_entry_binance_candle_range_positioning_confirmation.json"}
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        plan = report["plan"]
+        if (report["observer_revision"] != reg["revision"] or report["sources"]["registered_outcome_sha256"] != reg["replay_sha256"]
+                or any(sha256(training_path.with_name(filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in prior.items())
+                or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        result = {"source": source, "status": report["status"], "reserved_clocks": len(plan["clocks"]),
+                  "funding_coverage": {key: report.get("funding_coverage", {})[key] for key in ("required_contract_clocks", "reused_exact", "missing_exact")
+                                       if key in report.get("funding_coverage", {})}}
+        if report["status"] != "historical_validation":
+            return result
+        proof = report["evidence"]
+        adaptive = proof["adaptive_six_hours"]
+        if (result["funding_coverage"]["missing_exact"] or proof["incomplete_clocks"]
+                or sha256(json.dumps(proof, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or not proof["latest_prior_settlement_kst"] < proof["frozen_at_kst"] == reg["fit_before_kst"]
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"] for row in adaptive["actions"])
+                or len(adaptive["actions"]) != adaptive["positions"]["paid"]["n"]):
+            return {"source": source, "status": "source_mismatch"}
+        comparisons = {cohort: {method: {"same_clock_switches": model["same_clock_switches"],
+                       "at_cut": {cut: {**{key: groups["all"][key] for key in ("fixed", "trial", "added_price_hits", "net_delta_pct_points")},
+                                         "passed_contexts": [key for key, row in groups.items() if row["passes"]]}
+                                  for cut, groups in model["same_count"].items()}} for method, model in methods.items()}
+                       for cohort, methods in proof["comparisons"].items()}
+        return {**result, "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
+                "opportunity_clocks": adaptive["opportunity_clocks"],
+                "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
