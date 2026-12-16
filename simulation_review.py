@@ -132,6 +132,7 @@ RETURN_REVIEW_FOCUS = (
     "cross_section_direction에서는 전체 유동성 충족 종목의 순위를 새로 매깁니다. 2025년 시간봉 결과는 후보 컷을 정하는 데만 쓰고, "
     "진입 판단은 별도 시기의 분봉 체결가·펀딩으로 검증한 55점 이상 성과로 평가하세요. "
     "같은 모델의 exact_2025는 분봉 체결가와 펀딩으로 다시 검증한 결과입니다. 2025년 실제 정산으로 정한 컷은 2026년 성과와 월별 민감도를 함께 확인하세요. "
+    "funded_calibration에서는 가격 방향과 비용을 넘길 확률을 2025년 정산으로 각각 보정합니다. 2026년 원래 컷 성과와 같은 거래 수 비교를 구분하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -399,6 +400,20 @@ def direction_research_evidence(calibrated):
                 "transferred_rules": {key: {"cutoff": row["cutoff"], "independent_passes": row["independent_passes"],
                                              "earlier": settled(row["earlier"]), "later": settled(row["later"])}
                                       for key, row in exact["transferred_rules"].items()}}
+        calibration = cross.get("funded_calibration", {})
+        if calibration.get("status") == "historical_validation":
+            def calibration_result(row):
+                return {"funded": paid(row["funded"]), "gross_direction_hits": row["gross_direction_hits"], "passes": row["passes"],
+                        "original_at_55": paid(row["offered_at_55_for_original"]["funded"]),
+                        "same_trade_count": {key: row["matched"][key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")}}
+            section["funded_calibration"] = {**{key: calibration[key] for key in ("source", "training_screen_floor", "funding_coverage",
+                     "independent_forecast_error", "training")}, "rules": calibration["rules"],
+                "independent_at_55": {method: {side: {state: calibration_result(floors["0.550"]) for state, floors in states.items()}
+                                    for side, states in sides.items()} for method, sides in calibration["independent_2026"].items()},
+                "fixed_original_55_budget": {method: {side: {state: {**{key: row[key] for key in (
+                    "positions_per_arm", "changed_positions", "net_delta_pct_points", "losses_avoided")},
+                    "funded": paid(row["calibrated_ranking"]["funded"])} for state, row in states.items() if row["positions_per_arm"]}
+                    for side, states in sides.items()} for method, sides in calibration.get("fixed_original_55_budget", {}).items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -2302,6 +2317,29 @@ def cross_section_exact_history_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
+def cross_section_funded_calibration_snapshot(root, parent, parent_digest):
+    directory = root / "results"
+    path = directory / "score_entry_binance_candle_cross_section_funded_calibration.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        earlier = directory / "score_entry_binance_candle_cross_section_2025_exact.json"
+        expected = {**parent["sources"], "cross_section_sha256": parent_digest,
+                    "cross_section_2025_exact_sha256": sha256(earlier.read_bytes()).hexdigest()}
+        fields = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if report["sources"] != expected or any(report[key] != parent[key] for key in fields):
+            return {"source": source, "status": "source_mismatch"}
+        if (report["status"] == "historical_validation"
+                and sha256(json.dumps(report["independent_forecasts"], sort_keys=True, allow_nan=False).encode()).hexdigest()
+                != report["independent_forecasts_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {"source": source, **{key: report[key] for key in ("status", "training_screen_floor", "funding_coverage", "training",
+                                                                  "independent_2026", "independent_forecast_error", "rules",
+                                                                  "fixed_original_55_budget") if key in report}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_direction_snapshot(root, paper):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_cross_section_direction.json"
@@ -2317,7 +2355,9 @@ def cross_section_direction_snapshot(root, paper):
                 or any(sha256((directory / filename).read_bytes()).hexdigest() != report["sources"][key] for key, filename in parents.items())
                 or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
             return {"source": source, "status": "source_mismatch"}
-        return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, sha256(material).hexdigest()),
+        digest = sha256(material).hexdigest()
+        return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
+                "funded_calibration": cross_section_funded_calibration_snapshot(root, report, digest),
                 **{key: report[key] for key in ("status", "training", "earlier_rules", "prior_proxy_checks",
                                                                   "funding_coverage", "by_calendar") if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
