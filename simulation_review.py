@@ -107,6 +107,7 @@ RETURN_REVIEW_FOCUS = (
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
     "55점 이상 거래의 월별 동일 건수 손익과 손실 건수는 same_count_and_cost_at_55에서 비교하세요. "
     "새 가격 방향 모델의 장세별 진입 컷은 raw_price_direction_observer.adaptive_thresholds에서 확인하고, 컷을 고른 뒤 발생한 독립 정산으로 판정하세요. "
+    "raw_direction_independent_calendar에서는 기존 가격 모델의 검증 시점과 겹치지 않는 표본과 로컬 연구 기록 전체와 겹치지 않는 표본을 구분하세요. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2119,6 +2120,31 @@ def funded_study_snapshot(root, paper, study):
         return {"source": source, "status": "not_available"}
 
 
+def independent_price_direction_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_raw_direction_independent_calendar.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        raw_observation = paper.get("calibrated_universe_paper", {}).get("joint_direction_shadow", {}).get("raw_price_direction_observer", {})
+        if (any(report[key] != paper[key] for key in fields)
+                or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
+                or report["raw_price_direction_revision"] != raw_observation.get("revision")
+                or sha256(json.dumps(report["plan"], sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]):
+            return {"source": source, "status": "source_mismatch"}
+        reserved = Counter(row["cohort"] for row in report["plan"]["clocks"])
+        settled = {}
+        for cohort, states in report.get("by_calendar", {}).items():
+            settled[cohort] = {state: {**{key: row[key] for key in ("scored_clocks", "priced_clocks", "trial_admitted", "fixed_admitted",
+                                                                   "missing_trial_admissions", "missing_fixed_admissions")},
+                                       **{arm: {key: row[arm][key] for key in ("funded_at_55", "actual_price_accuracy_pct")}
+                                          for arm in ("trial", "fixed")}}
+                               for state, row in states.items()}
+        return {"source": source, "status": report["status"], "reserved_by_cohort": dict(reserved), "funded_by_cohort": settled}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def universe_protective_exit_snapshot(root, paper):
     path = root / "results" / "score_entry_binance_candle_funded_universe_protective_exits.json"
     try:
@@ -2551,6 +2577,7 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "direction_analogs": funded_study_snapshot(root, report, "direction_analogs"),
                 "direction_lag": funded_study_snapshot(root, report, "direction_lag"),
                 "raw_price_direction": funded_study_snapshot(root, report, "raw_price_direction"),
+                "raw_direction_independent_calendar": independent_price_direction_snapshot(root, report),
                 "capped_price_expectancy": funded_study_snapshot(root, report, "capped_price_expectancy"),
                 "raw_direction_regime_interactions": funded_study_snapshot(root, report, "raw_direction_regime_interactions"),
                 "raw_direction_admission_attribution": funded_study_snapshot(root, report, "raw_direction_admission_attribution"),
