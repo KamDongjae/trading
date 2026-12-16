@@ -38,7 +38,7 @@ def disjoint_entries(rows):
 def matched_trade_outcomes(rows, trial_cut=TARGET):
     months = {}
     for arm, score, floor in (("trial", "probability", trial_cut), ("fixed", "fixed_score", TARGET)):
-        for row in disjoint_entries([row for row in rows if row[score] >= floor]):
+        for row in disjoint_entries([row for row in rows if row[score] is not None and row[score] >= floor]):
             months.setdefault(row["signal_at"][:7], {"trial": [], "fixed": []})[arm].append(row)
     arms = {"trial": [], "fixed": []}
     reserved, by_month, pending = {}, {}, {}

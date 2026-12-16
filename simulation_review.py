@@ -1355,9 +1355,19 @@ def regime_specialist_forward_snapshot(root, report):
         if (any(trial[key] != registration[key] for key in keys) or any(trial[key] != report[key] for key in costs)
                 or trial["parent_revision"] != report["revision"] or trial["side"] != "SHORT" or trial["mode"] != "paper_only"):
             return {"status": "source_mismatch"}
-        return {**{key: trial[key] for key in (*keys, "status", "side", "published_clocks", "independent_contract_receipts",
+        snapshot = {**{key: trial[key] for key in (*keys, "status", "side", "published_clocks", "independent_contract_receipts",
                                                "settlement_coverage", "sealed_score_direction_alignment", "latest_forecasts")},
-                "funded_score_by_regime": trial["by_score"]["funded_score"]["by_regime"]}
+                "funded_score_by_regime": trial["by_score"]["funded_score"]["by_regime"],
+                **({"adaptive_thresholds": trial["adaptive_thresholds"]} if "adaptive_thresholds" in trial else {})}
+        paired = trial.get("paired_comparison")
+        if paired is not None:
+            snapshot["paired_comparison"] = {**{key: paired[key] for key in (
+                "invalid_clock_pairs", "same_contract_receipt_mismatches", "latest_same_contract", "scope")},
+                "by_regime": {state: {"published_clocks": row["published_clocks"], "same_contract": row["same_contract"],
+                    "both_at_55_same_count": {key: row["both_at_55_same_count"][key] for key in (
+                        "positions_per_arm", "net_delta_pct_points", "losses_avoided", "missing_matched_funding_clocks_by_month", "omit_each_month")}}
+                    for state, row in paired["by_regime"].items() if state == "all" or row["published_clocks"]}}
+        return snapshot
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"status": "not_available"}
 

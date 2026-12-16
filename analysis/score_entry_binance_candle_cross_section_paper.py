@@ -164,26 +164,31 @@ def publish(db, plan, source, now, clock, specialist=None):
     if not forecasts:
         return {"status": "no_liquid_candidate"}
     state = rated.market_regime.iat[0]
-    for choice in forecasts:
-        score = choice["funded_score"]
-        context = f"{revision}/{choice['verdict']}"
-        choice["adaptive_entry"] = ({"status": "outside_funded_score_support", "eligible": False} if score is None else
-                                    entry_policy.admission(db, context, signal, state, score))
     variants = {revision: forecasts}
     if specialist is not None and pd.Timestamp(specialist["metadata"]["registered_at_kst"]) < signal:
         try:
             shorts = regime_models.paper_shorts(specialist, plan, rated, forecasts)
             if shorts:
                 variants[specialist["metadata"]["revision"]] = shorts
+            scan["regime_specialist_status"] = "candidate_scored" if shorts else "no_supported_short_nominee"
         except (KeyError, TypeError, ValueError) as error:
+            scan["regime_specialist_status"] = "scoring_error"
             scan["regime_specialist_error"] = str(error)
+    for key, choices in variants.items():
+        for choice in choices:
+            score = choice["funded_score"]
+            context = f"{key}/{choice['verdict']}"
+            choice["adaptive_entry"] = ({"status": "outside_funded_score_support", "eligible": False} if score is None else
+                                        entry_policy.admission(db, context, signal, state, score))
     sealed = max(now(), clock())
     if not signal <= sealed < signal + DELAY:
-        return {"status": "missed_publication", "ranked_contracts": len(rated)}
+        return {**scan, "status": "missed_publication"}
     with db:
         db.executemany("INSERT OR IGNORE INTO cross_section_clock VALUES (?,?,?,?,?,?,?,?)", [(
             key, signal.isoformat(), sealed.isoformat(), (signal + DELAY).isoformat(), (signal + DELAY + HOLD).isoformat(),
             state, len(rated), json.dumps(choices, allow_nan=False)) for key, choices in variants.items()])
+    if scan.get("regime_specialist_status") == "candidate_scored":
+        scan["regime_specialist_status"] = "sealed_before_fill"
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -198,8 +203,11 @@ def receipt(row, choice, checked, quote, payments):
     _, before = entry_returns(pd.Series([direction]), entry, exit_price)
     info = SimpleNamespace(signal_at=signal, timestamp=start, complete_at=end, contract=contract, verdict=direction, net_pct=float(before.iat[0]))
     funding = cashflows(info, entry, events)
+    held = events.loc[(events.index > start) & (events.index < end)].sort_index()
+    held_payments = [(stamp.isoformat(), float(event.rate), float(event.mark)) for stamp, event in held.iterrows()]
     return {"entry_open": entry, "exit_close": exit_price, "price_change_pct": 100. * (exit_price / entry - 1.),
             "net_before_funding_pct": info.net_pct, **funding,
+            "position_funding_sha256": sha256(json.dumps(held_payments, allow_nan=False).encode()).hexdigest(),
             "funding_events_sha256": sha256(json.dumps(items, sort_keys=True, allow_nan=False).encode()).hexdigest()}
 
 
@@ -254,7 +262,12 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
                                   "fixed_score": choice["probability"], "price_sign": int(np.sign(change)) if change is not None else None,
                                   "trial_net": funded, "fixed_net": funded, "verdict": side, "fixed_side": side})
         rules[side] = entry_policy.review(db, f"{revision}/{side}", inputs, observed)
+    return {"rules_by_side": rules, "comparison_scope": "Apply each arm's score cutoff before reserving non-overlapping four-hour "
+            "positions within each side and regime. Match monthly counts among those positions.",
+            "admissions": adaptive_admissions(clocks, snapshots, exact)}
 
+
+def adaptive_admissions(clocks, snapshots, exact):
     # One funded candidate per clock, and no second position while the first four-hour position remains open.
     admitted = {"all": [], **{state: [] for state in STATES}}
     available_at = pd.Timestamp.min
@@ -271,19 +284,107 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
         admitted["all"].append(net)
         admitted[item["market_regime"]].append(net)
         available_at = pd.Timestamp(item["complete_at"])
-    return {"rules_by_side": rules, "comparison_scope": "Apply each arm's score cutoff before reserving non-overlapping four-hour "
-            "positions within each side and regime. Match monthly counts among those positions.",
-            "admissions": {state: {"admitted": len(group),
-             "funded": observed_target(pd.Series([item for item in group if item is not None], dtype=float))}
-             for state, group in admitted.items()}}
+    return {state: {"admitted": len(group), "funded": observed_target(pd.Series([item for item in group if item is not None], dtype=float))}
+            for state, group in admitted.items()}
 
 
-def audit(db, meta, observed, *, report_adaptive=True):
+def read_book(db, revision, observed):
     clocks = db.execute("SELECT * FROM cross_section_clock WHERE revision=? AND sealed_at<=? ORDER BY signal_at",
-                        (meta["revision"], observed.isoformat())).fetchall()
+                        (revision, observed.isoformat())).fetchall()
     exact = {(row["signal_at"], row["contract"]): json.loads(row["evidence"]) for row in db.execute(
-        "SELECT * FROM cross_section_receipt WHERE revision=? AND verified_at<=?", (meta["revision"], observed.isoformat()))}
+        "SELECT * FROM cross_section_receipt WHERE revision=? AND verified_at<=?", (revision, observed.isoformat()))}
     snapshots = {row["signal_at"]: json.loads(row["forecasts"]) for row in clocks}
+    return clocks, snapshots, exact
+
+
+def same_contract_outcome(row, fixed, trial, fixed_actual, trial_actual, observed):
+    if fixed_actual is None or trial_actual is None:
+        status = "awaiting_four_hours" if pd.Timestamp(row["complete_at"]) + READY_LAG > observed else "missing_receipt"
+    else:
+        hash_key = ("position_funding_sha256" if "position_funding_sha256" in fixed_actual and "position_funding_sha256" in trial_actual
+                    else "funding_events_sha256")
+        shared = ("entry_open", "exit_close", "price_change_pct", hash_key)
+        status = "verified" if all(key in fixed_actual and fixed_actual[key] == trial_actual.get(key) for key in shared) else "receipt_mismatch"
+    note = {key: row[key] for key in ("signal_at", "fill_at", "complete_at", "market_regime")}
+    note.update(status=status, contract=trial["contract"], changed_direction=fixed["verdict"] != trial["verdict"])
+    for label, choice, actual in (("fixed", fixed, fixed_actual), ("trial", trial, trial_actual)):
+        note[label] = {key: choice[key] for key in ("verdict", "funded_score")}
+        if status == "verified":
+            sign = 1 if choice["verdict"] == "LONG" else -1
+            note[label].update(price_hit=sign * actual["price_change_pct"] > 0., net_pct=actual["all_in_net_pct"])
+    if status == "verified":
+        note["price_change_pct"] = trial_actual["price_change_pct"]
+    return note
+
+
+def specialist_comparison(db, meta, parent_book, trial_book, observed):
+    fixed_clocks, fixed_forecasts, fixed_receipts = parent_book
+    trial_clocks, trial_forecasts, trial_receipts = trial_book
+    joined = {row["signal_at"]: row for row in trial_clocks}
+    same_contract, choices, invalid = [], [], 0
+    for row in fixed_clocks:
+        signal = row["signal_at"]
+        if signal <= meta["registered_at_kst"]:
+            continue
+        recorded = joined.pop(signal, None)
+        old = fixed_forecasts[signal]
+        trial = next(iter(trial_forecasts.get(signal, ())), None)
+        mismatch = None
+        price_sign, fixed_side = None, "SHORT"
+        if recorded is not None:
+            fields = ("sealed_at", "fill_at", "complete_at", "market_regime")
+            fixed = next((choice for choice in old if trial is not None and choice["contract"] == trial["contract"]), None)
+            if (fixed is None or not all(row[key] == recorded[key] for key in fields)
+                    or trial["verdict"] != "SHORT" or trial.get("incumbent_verdict") != fixed["verdict"]):
+                invalid += 1
+                continue
+            key = (signal, trial["contract"])
+            pair = same_contract_outcome(row, fixed, trial, fixed_receipts.get(key), trial_receipts.get(key), observed)
+            same_contract.append(pair)
+            if pair["status"] == "receipt_mismatch":
+                mismatch = key
+            elif pair["status"] == "verified":
+                price_sign, fixed_side = int(np.sign(pair["price_change_pct"])), fixed["verdict"]
+        fixed_short = next((choice for choice in old if choice["verdict"] == "SHORT"), None)
+        comparison = {key: row[key] for key in ("signal_at", "fill_at", "complete_at", "market_regime")}
+        comparison.update(price_sign=price_sign, fixed_side=fixed_side, verdict="SHORT")
+        for arm, field, choice, receipts in (("fixed", "fixed_score", fixed_short, fixed_receipts), ("trial", "probability", trial, trial_receipts)):
+            key = (signal, choice["contract"]) if choice is not None else None
+            actual = receipts.get(key) if key != mismatch else None
+            comparison[field] = choice["funded_score"] if choice is not None else None
+            comparison[f"{arm}_net"] = actual["all_in_net_pct"] if actual is not None else None
+        comparison["score_valid"] = comparison["probability"] is not None
+        comparison["probability"] = comparison["probability"] if comparison["score_valid"] else 0.
+        if price_sign is None:
+            comparison["trial_net"] = None
+        choices.append(comparison)
+    comparisons = {}
+    for state in ("all", *entry_policy.REGIMES):
+        pairs = same_contract if state == "all" else [row for row in same_contract if row["market_regime"] == state]
+        clocks = choices if state == "all" else [row for row in choices if row["market_regime"] == state]
+        mature = [row for row in clocks if pd.Timestamp(row["complete_at"]) + READY_LAG <= observed]
+        reserved = entry_policy.disjoint_entries(pairs)
+        settled = [row for row in reserved if row["status"] == "verified"]
+        outcomes = {arm: {"price_direction_hits": sum(row[arm]["price_hit"] for row in settled),
+                           "funded": observed_target(pd.Series([row[arm]["net_pct"] for row in settled], dtype=float))}
+                    for arm in ("fixed", "trial")}
+        comparisons[state] = {"published_clocks": len(clocks), "clocks_awaiting_four_hours": len(clocks) - len(mature),
+                 "same_contract": {"published_pairs": len(pairs), "reserved_nonoverlapping_pairs": len(reserved),
+                     "pairs_settled": len(settled), "settled_direction_changes": sum(row["changed_direction"] for row in settled), **outcomes},
+                 "both_at_55_same_count": entry_policy.matched_trade_outcomes(mature)}
+    training = {state: [row for row in choices if row["market_regime"] == state] for state in entry_policy.REGIMES}
+    rules = entry_policy.review(db, f"{meta['revision']}/SHORT", training, observed)
+    adaptive = {"rules_by_side": {"SHORT": rules}, "admissions": adaptive_admissions(trial_clocks, trial_forecasts, trial_receipts)}
+    evidence = {"by_regime": comparisons, "invalid_clock_pairs": invalid + len(joined),
+            "latest_same_contract": same_contract[-1] if same_contract else None,
+            "same_contract_receipt_mismatches": sum(row["status"] == "receipt_mismatch" for row in same_contract),
+            "scope": "Use pre-fill forecasts after registration. The same-contract audit requires both receipts. "
+                     "The two short rankings use the 55-point cutoff and match monthly counts among non-overlapping four-hour positions."}
+    return evidence, adaptive
+
+
+def audit(db, meta, observed, *, report_adaptive=True, book=None):
+    clocks, snapshots, exact = read_book(db, meta["revision"], observed) if book is None else book
     nominations = [offer for offers in snapshots.values() for offer in offers]
     aligned = sum(row["verdict"] == ("LONG" if row["price_up_probability"] >= row["price_down_probability"] else "SHORT")
                   for row in nominations)
@@ -350,12 +451,16 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
         issues = settle(db, plan["metadata"]["revision"], observed, quote, payments)
-        result = {**audit(db, plan["metadata"], observed), "observed_at_kst": observed.isoformat(), "scan": scan,
+        parent_book = read_book(db, plan["metadata"]["revision"], observed)
+        result = {**audit(db, plan["metadata"], observed, book=parent_book), "observed_at_kst": observed.isoformat(), "scan": scan,
                   "latest_settlement_errors": issues[:8], "settlement_error_count": len(issues)}
         if specialist is not None:
             meta = specialist["metadata"]
             trial_issues = settle(db, meta["revision"], observed, quote, payments)
-            result["regime_specialist_paper"] = {**audit(db, meta, observed, report_adaptive=False), "side": "SHORT",
+            trial_book = read_book(db, meta["revision"], observed)
+            paired, adaptive = specialist_comparison(db, meta, parent_book, trial_book, observed)
+            result["regime_specialist_paper"] = {**audit(db, meta, observed, report_adaptive=False, book=trial_book), "side": "SHORT",
+                "paired_comparison": paired, "adaptive_thresholds": adaptive,
                 "parent_revision": meta["parent_revision"], "settlement_error_count": len(trial_issues), "latest_settlement_errors": trial_issues[:4]}
         elif specialist_error is not None:
             result["regime_specialist_paper"] = {"status": "unavailable", "error": specialist_error}
