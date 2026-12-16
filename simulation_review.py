@@ -614,6 +614,21 @@ def direction_research_evidence(calibrated):
         admission_walk = cross.get("admission_walk", {})
         if admission_walk.get("status") == "historical_validation":
             section["admission_walk"] = admission_walk
+        severity = cross.get("severity_direction", {})
+        if severity.get("status") == "historical_validation":
+            matched = severity["matched_by_month_regime_side_at_55"]
+            aggregate = matched["all"]
+            section["severity_direction"] = {**{key: severity[key] for key in ("source", "status", "fixed", "trial", "adaptive_replay")},
+                "matched_at_55": {**{key: paid(aggregate[key]) for key in ("fixed", "trial")},
+                                  **{key: aggregate[key] for key in ("net_delta_pct_points", "losses_avoided")}},
+                "passed_contexts": [context for context, row in matched.items() if row["passes"]]}
+        range_short = cross.get("range_short_transfer", {})
+        if range_short.get("status") == "historical_validation":
+            section["range_short_transfer"] = {
+                **{key: range_short[key] for key in ("source", "status", "earlier_candidate", "recalibrated", "adaptive_2026")},
+                "raw_floors": {year: {cut: {"funded": paid(row["funded"]), "without_best_trade": paid(row["without_best_trade"]),
+                                              "passes": row["passes"]} for cut, row in cuts.items()}
+                               for year, cuts in range_short["raw_floors"].items()}}
         result["cross_section_direction"] = section
     return result
 
@@ -771,6 +786,7 @@ def compact_paper_decision(paper):
         cross_summary["followthrough_extension"] = followthrough_extension
     if admission_walk := cross.get("admission_walk"):
         cross_summary["admission_walk"] = admission_walk
+    cross_summary.update(pick(cross, ("severity_direction", "range_short_transfer")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -3286,7 +3302,8 @@ def range_short_transfer_snapshot(root, parent, extension):
                           or selection["confirmation"] != evidence["recalibrated"][selection["method"]]["frozen_2026_diagnostic_only"][f"{selection['floor']:.3f}"]):
             return {"source": source, "status": "source_mismatch"}
         return {"source": source, "status": report["status"], "scope": report["scope"], "earlier_candidate": selection,
-                "raw_floors": {year: {cut: {"funded": row["funded"], "passes": row["passes"]} for cut, row in cuts.items()}
+                "raw_floors": {year: {cut: {key: row[key] for key in ("funded", "without_best_trade", "passes")}
+                                      for cut, row in cuts.items()}
                                for year, cuts in evidence["raw_floors"].items()},
                 "recalibrated": {name: {"direction_2026": values["direction_2026"],
                                          "funded_55_diagnostic": values["frozen_2026_diagnostic_only"]["0.550"]["funded"]}
