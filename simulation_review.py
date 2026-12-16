@@ -1054,8 +1054,9 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT, "manual_cleanup_edits": "excluded"},
                     report_fields, edit_directory=work, timeout=CODE_EDIT_TIMEOUT)
             else:
-                edited = ask(editor_name, note + f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. 작업 폴더의 지정 파일"
-                    "(이미 직전 수정이 들어 있음)을 그 fix대로 고쳐 거부 사유를 모두 해소하세요. 합의안의 목적은 유지하세요. "
+                rejection = ("직전 편집이 파일을 수정하지 않아 검토할 diff가 없습니다. " if feedback.get("empty_patch") else
+                             f"{reviewer}가 직전 수정안을 거부하면서 해결책을 제시했습니다. ")
+                edited = ask(editor_name, note + rejection + "작업 폴더의 지정 파일을 그 fix대로 고쳐 거부 사유를 해소하세요. 합의안의 목적은 유지하세요. "
                     + edit_rule + evidence_instruction,
                     {"file": target, "plan": plan, "changed_line_limit": CODE_LINE_LIMIT,
                      "review_reason": feedback["reason"], "review_fix": feedback["fix"], "manual_cleanup_edits": "excluded"},
@@ -1066,8 +1067,15 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
             diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
                                             fromfile=target, tofile=target, lineterm=""))
             changed_lines = sum(line.startswith(("+", "-")) for line in diff[2:])
-            if not 0 < changed_lines <= CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
-                raise ValueError(f"Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
+            if not changed_lines:
+                detail = _clip(edited.get("summary"), 700)
+                feedback = {"empty_patch": True, "reason": f"지정 파일에 변경이 없습니다. 작성자 보고: {detail}",
+                            "fix": "작업 폴더의 지정 파일에 합의안을 저장하고 실제 diff를 확인하세요. 합의 조건을 모두 지킬 수 없다면 충돌하는 조건을 구체적으로 보고하세요."}
+                if attempt < CODE_REVIEW_ROUNDS:
+                    continue
+                raise ValueError(f"The editor returned no source changes. {detail}")
+            if changed_lines > CODE_LINE_LIMIT:  # [2026-12-07 사용자 요청] 1000줄 제한, diff 크기 제한 없음
+                raise ValueError(f"Patch exceeds {CODE_LINE_LIMIT} changed lines ({changed_lines})")
             compile(after.lstrip("\ufeff"), target, "exec")
             if changes_manual_cleanup(before, after, diff):
                 raise ValueError("The candidate changes code reserved for manual position cleanup")
@@ -1458,13 +1466,15 @@ def retry_scope_rejection(root, run_id):
     discussion, prefix = root / "discussion", f"{slot:%Y-%m-%dT%H%M}"
     original, critique, final, rejected = (read_json(discussion / "archive" / f"{prefix}-{stage}.json") for stage in
                                            ("claude_to_gpt", "gpt_to_claude", "claude_final", "code_change"))
-    reason = "ValueError: Position cleanup is handled manually"
+    retryable = {"ValueError: Position cleanup is handled manually",
+                 f"ValueError: Patch is empty or exceeds {CODE_LINE_LIMIT} changed lines (0)"}
+    reason = rejected["error"]
     if (any(item["run_id"] != run_id for item in (original, critique, final, rejected))
             or original["author"] != "Claude" or critique["author"] != "GPT" or critique["independent_cross_review"] is not True
-            or rejected["status"] != "rejected" or rejected["error"] != reason or rejected["file"] != final["code_target"].strip()
+            or rejected["status"] != "rejected" or reason not in retryable or rejected["file"] != final["code_target"].strip()
             or rejected["plan"] != final["code_change"] or is_manual_cleanup_plan(rejected["plan"])
             or read_json(root / STRATEGY_FILE).get("source_run") != run_id):
-        raise ValueError("Only the current independently agreed plan rejected by the former scope check can be retried")
+        raise ValueError("Only the current independently agreed plan stopped by the earlier scope or empty-patch check can be retried")
     return record_code_change(root, run_id, rejected["file"], rejected["plan"], CODE_EDITOR, CODE_REVIEWER, previous_rejection=reason)
 
 
