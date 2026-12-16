@@ -36,18 +36,27 @@ def with_baseline_prior(rows, with_lag):
 DESIGNS = {"regime_interactions": interactions, "regime_interactions_with_baseline_prior": with_baseline_prior}
 
 
-def predict(earlier, offered, *, designs=DESIGNS):
+def fit_designs(earlier, designs):
     pooled, *cost_terms = raw.fit(earlier, methods=(POOLED,))
     known = earlier.loc[earlier.price_sign.ne(0.)]
     label = known.price_sign.gt(0.)
     weight = weighted_windows(known)
+    scores = {name: LogisticRegression(C=.10, max_iter=500).fit(design(known, False), label, sample_weight=weight)
+              for name, design in designs.items()}
+    return ({**pooled, **scores}, *cost_terms)
+
+
+def forecast_designs(fitted, offered, designs):
+    models, *cost_terms = fitted
     output = {"fixed": raw.FOUR.top(raw.CAL.actions(offered), ["probability"])}
     for name, design in ((POOLED, raw.price_features), *designs.items()):
-        model = (pooled[POOLED] if name == POOLED else
-                 LogisticRegression(C=.10, max_iter=500).fit(design(known, False), label, sample_weight=weight))
-        rows = raw.forecast(({POOLED: model}, *cost_terms), offered, POOLED, price_design=design)
+        rows = raw.forecast(({POOLED: models[name]}, *cost_terms), offered, POOLED, price_design=design)
         output[name] = rows.assign(net_pct=rows.long_net_pct.where(rows.verdict.eq("LONG"), rows.short_net_pct))
     return output
+
+
+def predict(earlier, offered, *, designs=DESIGNS):
+    return forecast_designs(fit_designs(earlier, designs), offered, designs)
 
 
 def evaluate(panel, name, floor):

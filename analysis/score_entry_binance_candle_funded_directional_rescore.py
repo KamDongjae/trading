@@ -56,13 +56,19 @@ def sealed_prices(source):
     return pd.concat(parts, ignore_index=True)
 
 
-def inputs(rows):
+def inputs(rows, *, extra_measurements=None, extra_fields=()):
     keys = ["signal_at", "contract"]
     features = rows[[*prior.TOP.CLOCK, "contract", "ticker"]].drop_duplicates(keys)
+
+    def supplemental(bars):
+        base = measurements(bars)
+        return base if extra_measurements is None else base.join(extra_measurements(bars), validate="one_to_one")
+
     features = STUDY.FRESH.score_features(features, features.iloc[:0][prior.TOP.CLOCK], since=SCORE.REPLAY.BEFORE_2025,
-                                        supplemental=measurements, include_turnover=True)
+                                        supplemental=supplemental, include_turnover=True)
     closed = rows.join(features.set_index(keys)[[*SCORE.expansion.FEATURES, "typical", "trend_efficiency4", "trend_efficiency24", "atr_pct",
-                                                 *liquidity.ADD_FIELDS, *(f"{side.lower()}_{field}" for side in prior.SIDES for field in liquidity.SIDE_FIELDS)]],
+                                                 *liquidity.ADD_FIELDS, *(f"{side.lower()}_{field}" for side in prior.SIDES for field in liquidity.SIDE_FIELDS),
+                                                 *extra_fields]],
                        on=keys, validate="many_to_one")
     if closed[list(SCORE.expansion.FEATURES)].isna().any(axis=None) or features.duplicated(keys).any():
         raise ValueError("Every funded leader needs its own closed feature vector")

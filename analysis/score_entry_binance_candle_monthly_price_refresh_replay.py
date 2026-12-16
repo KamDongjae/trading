@@ -55,11 +55,15 @@ def update_archive(earlier_report, holdout):
     return archive, {"prior_2025": len(first), "update_2026": len(eligible), "excluded_overlapping_holdout": len(update) - len(eligible)}, hashes
 
 
-def closed_holdout(identities, original, expanded, baseline, price):
+def closed_holdout(identities, original, expanded, baseline, price, *, extra_measurements=None):
     frozen = leaders.verified_plan(identities, original, identities["sources"])
     use = frozen[[*REF.CLOCK, "contract", "ticker", "cohort"]]
-    features = STUDY.FRESH.score_features(use, use.iloc[:0][REF.CLOCK], since=REF.START,
-                                         supplemental=lambda bars: REF.closed_inputs.measurements(bars)[["atr_pct"]])
+
+    def supplemental(bars):
+        base = REF.closed_inputs.measurements(bars)[["atr_pct"]]
+        return base if extra_measurements is None else base.join(extra_measurements(bars), validate="one_to_one")
+
+    features = STUDY.FRESH.score_features(use, use.iloc[:0][REF.CLOCK], since=REF.START, supplemental=supplemental)
     if (len(use) != len(features) or features.duplicated(REF.KEYS).any()
             or not pd.MultiIndex.from_frame(use[REF.KEYS]).isin(pd.MultiIndex.from_frame(features[REF.KEYS])).all()):
         raise ValueError("Rebuild exactly the two already sealed leaders without collecting future bars")

@@ -124,12 +124,12 @@ def evaluate(actions, trials, rules):
     return report
 
 
-def priced_books():
+def priced_books(*, feature_builder=None):
     source, supplement, hashes = returns.archive.sources()
     original = returns.archive.context.observations(source, supplement)
     rows = returns.calibration.contracts(original)
     rows = returns.paid_labels(rows, source["fee_per_side"], source["slippage_per_side"])
-    rows = returns.archive.context.RE.inputs(rows)
+    rows = (feature_builder or returns.archive.context.RE.inputs)(rows)
     if not np.isfinite(rows[["r4", "relative24", *VOLATILITY]]).all(axis=None) or rows[list(VOLATILITY)].lt(0.).any(axis=None):
         raise ValueError("The tail model requires verified closed-hour features for every priced contract")
     paired = side_rows(rows)
