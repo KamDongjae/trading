@@ -86,7 +86,7 @@ def reserve(observed, already_used, strictly_used):
     return pd.concat([strict, separate], ignore_index=True).sort_values("timestamp")
 
 
-def score(clocks, expanded, baseline, price):
+def frozen_nominations(clocks, expanded, baseline):
     features = STUDY.FRESH.score_features(clocks.iloc[:0].assign(contract=""), clocks[CLOCK], since=START,
                                          supplemental=lambda bars: closed_inputs.measurements(bars)[["atr_pct"]])
     fields = expanded["metadata"]["features"]
@@ -97,7 +97,12 @@ def score(clocks, expanded, baseline, price):
         leaders = paper.universe.top_directions(rated)
         offers = model.CAL.contracts(pd.concat(leaders.values(), ignore_index=True))
         returns = model.lag.RETURNS.forecast_return(offers, np.asarray(baseline["coefficients"]), baseline["mode"])
-        named = model.lag.nominate(returns)
+        return model.lag.nominate(returns)
+
+
+def score(clocks, expanded, baseline, price):
+    named = frozen_nominations(clocks, expanded, baseline)
+    with threadpool_limits(limits=1):
         fixed = model.FOUR.top(model.CAL.actions(named), ["probability"])[[*KEYS, "verdict", "probability"]]
         forecast = model.forecast(price["model"], named, paper.METHOD)
     fixed = fixed.rename(columns={"verdict": "fixed_side", "probability": "fixed_score"})

@@ -345,28 +345,43 @@ def admitted_loss_breakdown(report, bounds):
     price_only = {row["signal_at"]: row["net_pct"] for row in report["coverage_exact"]["funding_errors"] if row["verdict"] == "LONG"}
     fee, slip = report["fee_per_side"], report["slippage_per_side"]
     counts = {state: {"net_win": 0, "wrong_price_direction": 0, "right_price_direction_below_cost": 0,
-                      "unresolved": 0} for state in STATES}
+                      "flat_price_loss": 0, "unresolved": 0} for state in STATES}
+    direction_audit = {"score_and_strength_agree": 0, "price_aligned": 0, "price_opposed": 0, "flat": 0, "unpriced": 0}
+    price_opposed = []
     for row in report["orders"]:
         if row["probability"] < TARGET:
             continue
         entry = row["signal_at"]
         result = ranges[entry]
         low, high = result["trial_net_low_pct"], result["trial_net_high_pct"]
+        signed = funding.SIDE[row["verdict"]]
+        direction_audit["score_and_strength_agree"] += int(row["signed_strength"] * signed > 0.)
+        long_net = row["long_net_pct"]
+        long_price = long_net - row["long_funding_pct"] if long_net is not None else price_only.get(entry)
+        if long_price is None:
+            price_outcome = "unpriced"
+        else:
+            ratio = (1. + fee + long_price / 100.) / (1. - fee) * (1. + slip) / (1. - slip)
+            move = ratio - 1.
+            if abs(move) <= 1.e-12:
+                price_outcome = "flat"
+            else:
+                price_outcome = "price_aligned" if move * signed > 0. else "price_opposed"
+            if price_outcome == "price_opposed":
+                price_opposed.append({**{key: row[key] for key in ("signal_at", "contract", "market_regime", "verdict",
+                                                                   "probability", "signed_strength")},
+                                      "price_change_pct": 100. * move, "net_range_pct": [low, high]})
+        direction_audit[price_outcome] += 1
         if low is not None and low > 0.:
             category = "net_win"
         elif high is not None and high <= 0.:
-            long_net = row["long_net_pct"]
-            long_price = long_net - row["long_funding_pct"] if long_net is not None else price_only.get(entry)
-            if long_price is None:
-                category = "unresolved"
-            else:
-                ratio = (1. + fee + long_price / 100.) / (1. - fee) * (1. + slip) / (1. - slip)
-                desired_move = (ratio - 1.) * funding.SIDE[row["verdict"]]
-                category = "right_price_direction_below_cost" if desired_move > 0. else "wrong_price_direction"
+            category = {"price_aligned": "right_price_direction_below_cost", "price_opposed": "wrong_price_direction",
+                        "flat": "flat_price_loss", "unpriced": "unresolved"}[price_outcome]
         else:
             category = "unresolved"
         counts[row["market_regime"]][category] += 1
-    return {"by_regime": counts, "all": {key: sum(view[key] for view in counts.values()) for key in next(iter(counts.values()))}}
+    return {"by_regime": counts, "all": {key: sum(view[key] for view in counts.values()) for key in next(iter(counts.values()))},
+            "direction_audit_at_55": direction_audit, "price_opposed_at_55": price_opposed}
 
 
 def summarize_saved_bounds(report):
@@ -391,5 +406,5 @@ if __name__ == "__main__":
         current = settle(current)
     if current["status"] == "settled" and "funding_mark_bounds" not in current and "--prepare-only" not in sys.argv:
         bounded_funding(current)
-    elif "funding_mark_bounds" in current and "loss_breakdown_at_55" not in current["funding_mark_bounds"]:
+    elif "funding_mark_bounds" in current and "direction_audit_at_55" not in current["funding_mark_bounds"].get("loss_breakdown_at_55", {}):
         summarize_saved_bounds(current)

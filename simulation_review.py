@@ -103,6 +103,7 @@ RETURN_REVIEW_FOCUS = (
     "adaptive_thresholds의 장세별 확정 상태와 정산 표본 수·월 수를 함께 확인하세요. "
     "independent_holdout_inventory에서 기존 연구와 겹치지 않는 4시간 후보 수와 미확인 비교 구간을 확인하세요. "
     "historical_signed_direction은 과거 데이터 비교이며, 새 모의 거래의 정산 건수에 더하지 마세요. "
+    "2022년 direction_audit_at_55에서 점수와 강도의 방향 일치 건수와 실제 가격 방향 적중 건수를 따로 표기하세요. "
     "raw_price_direction의 4시간 가격 방향 정확도와 비용 차감 후 승률을 각각 검토하세요. "
     "raw_price_direction_observer에서는 같은 종목의 가격 방향 정확도와 55점 이상 정산 결과를 따로 확인하세요. "
     "raw_price_direction_observer.independent_settlement_audit에서는 실제 진입·종료 분봉과 펀딩을 대조한 증거를 확인하세요. "
@@ -112,6 +113,8 @@ RETURN_REVIEW_FOCUS = (
     "joint_price_and_win에서는 가격 방향과 비용 차감 후 결과를 함께 학습한 후보의 롱·숏 정산을 각각 확인하세요. "
     "joint_price_side_specialists는 롱·숏 각자 원래 선정한 계약에서 같은 비용으로 따로 검증한 결과입니다. "
     "long_mid_atr_replay의 롱 40점과 중간 ATR 결과를 side_pressure_and_volatility의 사전 학습 결과와 함께 확인하세요. "
+    "hourly_price_prior에서는 가격 방향 학습에 쓴 2024년 시간봉과 2025년 비용 보정, 2026년 정산 결과를 구분하세요. "
+    "hourly_prior_nomination_calibration은 과거 가격 방향 보정에 두 후보 종목을 쓴 비교입니다. "
     "separate_regime_cohorts는 장세별로만 구간 겹침을 제거하므로 장세 간 거래 수를 합산하지 마세요. "
     "market_observation_coverage에서는 장세가 관측되지 않은 시간과 판정·발행이 누락된 시간을 구분하세요. "
     "liquidity_comparison은 같은 시각과 같은 방향에서 최고점 종목과 거래대금 우선 종목의 대응 정산입니다. "
@@ -2098,7 +2101,7 @@ def funded_study_snapshot(root, paper, study):
                 return {"source": source, "status": "source_mismatch"}
         snapshot = {"source": source, "status": report["status"],
                     "passes_both_calendars_by_regime": report["passes_both_calendars_by_regime"],
-                    **{key: report[key] for key in ("policy_admissions_by_calendar",) if key in report}}
+                    **{key: report[key] for key in ("policy_admissions_by_calendar", "hourly_prior", "direction_prevalence_before_2026") if key in report}}
         if study == "raw_direction_admission_attribution":
             snapshot["admission_replacements_by_calendar"] = {calendar: {
                 state: {"different_side_clocks": sample["different_side_clocks"],
@@ -2157,14 +2160,16 @@ def independent_price_direction_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
-def joint_price_and_win_replay_snapshot(root, paper):
+def joint_price_and_win_replay_snapshot(root, paper, *, hourly_prior=False):
     directory = root / "results"
-    path = directory / "score_entry_binance_candle_joint_price_and_win_replay.json"
+    study = "hourly_price_prior" if hourly_prior else "joint_price_and_win"
+    path = directory / f"score_entry_binance_candle_{study}_replay.json"
     source = path.relative_to(root).as_posix()
     try:
         report = read_json(path)
         fields = ("revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
-        paths = {"earlier_joint_report_sha256": directory / "score_entry_binance_candle_funded_joint_price_and_win.json",
+        report_key = "earlier_hourly_report_sha256" if hourly_prior else "earlier_joint_report_sha256"
+        paths = {report_key: directory / f"score_entry_binance_candle_funded_{study}.json",
                  "reference_quotes_sha256": directory / "score_entry_binance_candle_raw_direction_independent_calendar.json"}
         if (any(report[key] != paper[key] for key in fields)
                 or report["expanded_revision"] != paper.get("expanded_exit_paper", {}).get("revision")
@@ -2181,7 +2186,8 @@ def joint_price_and_win_replay_snapshot(root, paper):
                 for name, item in variants.items()} for state, variants in groups.items()}
         confirmed = {calendar: {state: proof["passes"] for state, proof in groups.items()}
                      for calendar, groups in report.get("earlier_rule_confirmation", {}).items()}
-        return {"source": source, "status": report["status"], "by_calendar": result, "earlier_rule_confirmation": confirmed}
+        return {"source": source, "status": report["status"], "by_calendar": result, "earlier_rule_confirmation": confirmed,
+                **{key: report[key] for key in ("hourly_proxy_agreement",) if key in report}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -2650,6 +2656,9 @@ def calibrated_four_hour_snapshot(root, slot, outcome):
                 "raw_direction_admission_attribution": funded_study_snapshot(root, report, "raw_direction_admission_attribution"),
                 "joint_price_and_win": funded_study_snapshot(root, report, "joint_price_and_win"),
                 "joint_price_and_win_replay": joint_price_and_win_replay_snapshot(root, report),
+                "hourly_price_prior": funded_study_snapshot(root, report, "hourly_price_prior"),
+                "hourly_price_prior_replay": joint_price_and_win_replay_snapshot(root, report, hourly_prior=True),
+                "hourly_prior_nomination_calibration": funded_study_snapshot(root, report, "hourly_prior_nomination_calibration"),
                 "joint_price_side_specialists": funded_study_snapshot(root, report, "joint_price_side_specialists"),
                 "side_pressure_and_volatility": funded_study_snapshot(root, report, "side_pressure_and_volatility"),
                 "long_mid_atr_replay": long_mid_atr_replay_snapshot(root, report),

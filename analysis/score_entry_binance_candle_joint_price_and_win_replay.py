@@ -78,13 +78,14 @@ def verified_plan(report, quotes, labels):
     return scored
 
 
-def settle(report, scored, book):
+def settle(report, scored, book, *, output=OUT, receipts=RECEIPTS):
+    variants = tuple(report.get("variants", joint.VARIANTS))
     existing = pd.DataFrame(book["new_exact_receipts"])
     existing["signal_at"] = pd.to_datetime(existing.signal_at, format="ISO8601")
     unpriced = ~pd.MultiIndex.from_frame(scored[reference.KEYS]).isin(pd.MultiIndex.from_frame(existing[reference.KEYS]))
-    offered = scored.loc[unpriced & scored[[f"{name}_probability" for name in joint.VARIANTS]].max(axis=1).ge(TARGET)]
+    offered = scored.loc[unpriced & scored[[f"{name}_probability" for name in variants]].max(axis=1).ge(TARGET)]
     print("Reusing", len(existing), "original exact receipts and requesting", len(offered), "additional exact valuations", flush=True)
-    settled, coverage = STUDY.settlement.settle(offered.assign(net_pct=np.nan), pd.Timestamp(report["observed_at_kst"]), RECEIPTS)
+    settled, coverage = STUDY.settlement.settle(offered.assign(net_pct=np.nan), pd.Timestamp(report["observed_at_kst"]), receipts)
     exact = settled.loc[settled.long_net_pct.notna() & settled.short_net_pct.notna()]
     labeled = RAW.price_targets(RAW.lag.RETURNS.paid_labels(exact, report["fee_per_side"], report["slippage_per_side"]))
     full = pd.concat([existing, labeled[RECEIPT_FIELDS]], ignore_index=True)
@@ -96,7 +97,7 @@ def settle(report, scored, book):
             sample = group if state == "all" else group.loc[group.market_regime.eq(state)]
             state_report = reports[state] = {}
             rule = report["earlier_rules"].get(state)
-            for name in joint.VARIANTS:
+            for name in variants:
                 estimated = sample.assign(trial_side=sample[f"{name}_verdict"], trial_score=sample[f"{name}_probability"])
                 evaluated = estimated.loc[estimated.price_sign.notna()].copy()
                 evaluated["trial_net"] = evaluated.long_net_pct.where(evaluated.trial_side.eq("LONG"), evaluated.short_net_pct)
@@ -118,7 +119,7 @@ def settle(report, scored, book):
                     complete = int(estimated.trial_score.ge(cut).sum()) == proof["verified_clocks"]
                     qualified.setdefault(cohort, {})[state] = {**proof, "passes": bool(complete and proof["passes"])}
     status = "settled" if len(exact) == len(offered) else "incomplete_pricing"
-    write_json(OUT, {**report, "status": status, "reused_exact_receipts": len(existing), "funding_coverage": coverage,
+    write_json(output, {**report, "status": status, "reused_exact_receipts": len(existing), "funding_coverage": coverage,
                      "new_exact_receipts": STUDY.settlement.records(labeled, RECEIPT_FIELDS), "by_calendar": by_calendar,
                      "earlier_rule_confirmation": qualified})
     print(status, {cohort: {name: (item["admitted_by_side"], item["trial"]["funded_at_55"])

@@ -346,6 +346,8 @@ def raw_direction_settlement_audit(db, raw, fixed, recalibrated, observed, check
             "complete_at_kst": proof["complete_at_kst"], "market_regime": proof["market_regime"],
             "contracts": proof["contracts"], "fixed": benchmark,
             "raw": {"contract": row["contract"], "direction": direction, "probability": choice["probability"], "net_pct": net},
+            "raw_direction_probabilities": {key: choice[key] for key in ("price_up_probability", "price_down_probability",
+                                                                         "price_flat_probability") if key in choice},
             "raw_admitted_at_55": choice["probability"] >= TARGET, "adaptive_admitted": choice.get("adaptive_entry", {}).get("eligible", False),
             "entry_open": price["entry_open"], "exit_close": price["exit_close"],
             "actual_price_change_pct": 100. * (price["exit_close"] / price["entry_open"] - 1.),
@@ -355,6 +357,7 @@ def raw_direction_settlement_audit(db, raw, fixed, recalibrated, observed, check
 
     def outcomes(proofs):
         return {arm: {"price_direction_on_all_verified": realized_price_directions(proofs, arm, floor=0.),
+                      "price_direction_at_55": realized_price_directions(proofs, arm),
                       "funded_at_55": observed_target(pd.Series([proof[arm]["net_pct"] for proof in proofs
                                                                 if proof[arm]["probability"] >= TARGET], dtype=float))}
                 for arm in ("raw", "fixed")}
