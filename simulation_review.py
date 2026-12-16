@@ -649,7 +649,8 @@ def direction_research_evidence(calibrated):
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit"):
+                    "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
+                    "frozen_down_short_confirmation"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -715,12 +716,22 @@ def review_result_evidence(result):
     return {**result, "binance_funded_four_hour_paper": summary}
 
 
-def compact_paper_decision(paper):
+def compact_paper_decision(paper, *, short=False):
     def pick(row, keys):
         return {key: row[key] for key in keys if key in row}
 
     result = pick(paper, ("source", "status", "observed_at_kst", "same_review_slot", "full_results_file", "hold_hours", "win_floor",
-                          "fee_per_side", "slippage_per_side", "all_official_observations", "cross_section_forward_paper", "independent_holdout_inventory"))
+                          "fee_per_side", "slippage_per_side", "all_official_observations", "independent_holdout_inventory"))
+    forward = paper.get("cross_section_forward_paper", {})
+    if forward:
+        result["cross_section_forward_paper"] = pick(forward, (
+            "source", "status", "revision", "observed_at_kst", "same_review_slot", "published_clocks", "settlement_coverage",
+            "sealed_score_direction_alignment", "price_direction_verification", "by_score", "adaptive_thresholds", "settlement_followup"))
+        if not short:
+            result["cross_section_forward_paper"]["parallel_observers"] = {
+                name: pick(row, ("status", "revision", "mode", "observational_only", "score_floor", "funded", "price_direction_hits",
+                                 "published_candidates", "settled_months", "awaiting_maturity", "missing_exact_receipts"))
+                for name, row in forward.items() if isinstance(row, dict) and "revision" in row}
     historical = paper.get("historical_signed_direction", {})
     replay_2022 = historical.get("2022", {})
     bounds = replay_2022.get("funding_mark_bounds", {})
@@ -743,97 +754,29 @@ def compact_paper_decision(paper):
     cross_summary["independent"] = {cohort: {side: {state: pick(row, ("nomination_clocks", "highest_score")) | {
         "at_55": pick(row["at_55"], ("funded", "native_funded", "new_price_direction_hits", "old_price_direction_hits", "passes"))}
         for state, row in states.items()} for side, states in sides.items()} for cohort, sides in cross.get("independent", {}).items()}
-    calibration = cross.get("funded_calibration", {})
-    cross_summary["funded_calibration"] = pick(calibration, ("source", "rules", "independent_forecast_error")) | {
-        "independent_at_55": {method: {side: {state: pick(row, ("funded", "gross_direction_hits", "passes"))
-                        for state, row in states.items()} for side, states in sides.items()}
-                        for method, sides in calibration.get("independent_at_55", {}).items()}}
-    monthly = cross.get("monthly_funded", {})
-    cross_summary["monthly_funded"] = pick(monthly, ("source",)) | {"independent": {name: {
-        "admitted_by_prior_rules": method["admitted_by_prior_rules"], "by_side_and_regime": {side: {state: pick(row, (
-           "funded_at_55", "adaptive_only", "covered_clocks", "months_that_remove_improvement")) for state, row in states.items()}
-           for side, states in method["by_side_and_regime"].items()}} for name, method in monthly.get("independent", {}).items()}}
-    risk = cross.get("loss_risk", {})
-    cross_summary["loss_risk"] = pick(risk, ("source", "large_loss_net_pct", "prior_rule_contexts")) | {
-        "all_regimes_same_count": {cohort: {side: sides["all"]["at_original_trade_count"] for side, sides in methods.items()}
-                                   for cohort, methods in risk.get("independent", {}).items()}}
-    peers = cross.get("peer_direction", {})
-    if peers:
-        cross_summary["peer_direction"] = pick(peers, ("source", "fit", "universe")) | {
-            "all_regimes": {cohort: {method: {side: states["all"] for side, states in sides.items() if "all" in states}
-                for method, sides in methods.items()} for cohort, methods in peers["independent"].items()}}
-    payoff = cross.get("payoff", {})
-    if payoff:
-        cross_summary["payoff"] = pick(payoff, ("source", "fit_2025_nominees", "prior_rules_at_55")) | {
-            "all_regimes": {cohort: {side: states["all"] for side, states in sides.items() if "all" in states}
-                for cohort, sides in payoff["independent"].items()}}
-    specialists = cross.get("regime_models", {})
-    if specialists:
-        cross_summary["regime_models"] = pick(specialists, ("source", "prior_rules_at_55")) | {
-            "independent": {cohort: {method: {side: {state: row for state, row in states.items()
-                if state == "all" or row["at_55"]["specialist"]["passes"]} for side, states in sides.items()}
-                for method, sides in methods.items()} for cohort, methods in specialists["independent"].items()}}
-    lower = cross.get("lower_score", {})
-    if lower:
-        cross_summary["lower_score"] = pick(lower, ("source", "funding_coverage", "lower_2025_funded", "lower_2026_funded")) | {
-            "all_regimes": {cohort: states["all"] for cohort, states in lower["independent"].items()}}
-    nomination = cross.get("regime_nomination", {})
-    if nomination:
-        cross_summary["regime_nomination"] = pick(nomination, ("source", "funding_coverage", "calibration_2025", "selective_switch")) | {
-            "independent": {cohort: {method: {side: {state: row for state, row in states.items()
-                if state == "all" or row["at_55"]["trial_at_55"]["passes"]} for side, states in sides.items()}
-                for method, sides in methods.items()} for cohort, methods in nomination["independent"].items()}}
-    specialist_holdout = cross.get("regime_specialist_holdout", {})
-    if specialist_holdout:
-        cross_summary["regime_specialist_holdout"] = specialist_holdout
-    analog = cross.get("context_analog_replay", {})
-    if analog:
-        cross_summary["context_analog_replay"] = analog
-    transfer = cross.get("contract_transfer", {})
-    if transfer:
-        cross_summary["contract_transfer"] = transfer
-    prefill = cross.get("prefill_direction", {})
-    if prefill:
-        cross_summary["prefill_direction"] = prefill
-    horizon = cross.get("horizon_direction", {})
-    if horizon:
-        cross_summary["horizon_direction"] = horizon
-    btc_factor = cross.get("btc_factor", {})
-    if btc_factor:
-        cross_summary["btc_factor"] = btc_factor
-    if pair_rank := cross.get("pair_rank"):
-        cross_summary["pair_rank"] = pick(pair_rank, ("source", "status", "funding_coverage", "reserve_by_calendar")) | {
-            "all_regimes": {cohort: {side: states["all"] for side, states in sides.items()}
-                            for cohort, sides in pair_rank.get("independent", {}).items()},
-            "passed_regimes": {cohort: {side: [state for state, row in states.items() if state != "all" and row["passes"]]
-                                        for side, states in sides.items()} for cohort, sides in pair_rank.get("independent", {}).items()}}
-    if nominee_direction := cross.get("nominee_direction"):
-        cross_summary["nominee_direction"] = nominee_direction
-    if followthrough := cross.get("trend_followthrough"):
-        cross_summary["trend_followthrough"] = followthrough
-    if followthrough_extension := cross.get("followthrough_extension"):
-        cross_summary["followthrough_extension"] = followthrough_extension
-    if admission_walk := cross.get("admission_walk"):
-        cross_summary["admission_walk"] = admission_walk
-    cross_summary.update(pick(cross, ("same_side_win_uplift", "severity_direction", "range_short_transfer", "two_minute_direction",
-                                     "funding_repricing", "closed_minute_path", "funded_break_even_curve", "regime_input_drift",
-                                     "factorized_probability_blend", "expanded_exact_training", "post_funding_event", "vintage_rank_transfer",
-                                     "direction_confidence", "pair_score_history", "cost_headroom", "major_market_direction", "local_price_paths",
-                                     "local_move_confirmation", "regime_breadth_sensitivity", "contract_outcome_feedback",
-                                     "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds",
-                                     "cross_section_long_coverage", "absolute_cut_walk", "conditional_tail_walk",
-                                     "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
-                                     "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
-                                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
-                                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit",
-                                     "minute_label_refit")))
+    index_fields = ("source", "status", "passes_both_calendars_by_regime", "passed_contexts", "passed_regimes")
+    if not short:
+        cross_summary["study_index"] = {name: pick(row, index_fields) for name, row in cross.items()
+                                        if isinstance(row, dict) and "source" in row}
+    scopes = ("all",) if short else ("all", "after_first_update")
+    for name in ("quarterly_refit", "minute_label_refit"):
+        if study := cross.get(name):
+            cross_summary[name] = {**pick(study, ("source", "status", "coverage", "independent_clocks", "six_hour_admission",
+                                                 "six_hour_candidate_transitions")),
+                                   "results": pick(study.get("results", {}), scopes)}
+    if confirmation := cross.get("capacity_confirmation"):
+        cross_summary["capacity_confirmation"] = {**pick(confirmation, ("source", "status", "reserved_by_regime", "new_exact_contracts")),
+                                                  "results": pick(confirmation.get("results", {}), ("all",))}
+    if confirmation := cross.get("frozen_down_short_confirmation"):
+        cross_summary["frozen_down_short_confirmation"] = confirmation
+    if not short and (walk := cross.get("admission_walk")):
+        cross_summary["admission_walk"] = walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
         "direction_research_evidence": {**pick(direction, ("candidate_depth",)), "cross_section_direction": cross_summary,
             "native_direction": pick(direction.get("native_direction", {}), ("source", "actual_earlier_price_profiles"))},
-        "research_index": {name: pick(row, ("source", "status", "passes_both_calendars_by_regime"))
-                           for name, row in model.get("research_index", {}).items()}}
+        "research_index": {name: pick(row, index_fields) for name, row in model.get("research_index", {}).items() if not short}}
     return result
 
 
@@ -857,7 +800,7 @@ def final_review_evidence(payload, *, short=False):
     basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
                                           "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
     if "binance_funded_four_hour_paper" in basis:
-        basis["binance_funded_four_hour_paper"] = compact_paper_decision(basis["binance_funded_four_hour_paper"])
+        basis["binance_funded_four_hour_paper"] = compact_paper_decision(basis["binance_funded_four_hour_paper"], short=short)
     basis["loss_cases"] = loss_summary
     original = {key: proposal[key] for key in ("proposal", "loss_analysis", "cut", "entry_rule", "rule_trial") if key in proposal}
     original["auto_entry_losses"] = account_summary
@@ -888,7 +831,7 @@ def return_review_basis(result):
 def proposal_review_evidence(payload, *, short=False):
     result = payload["result"]
     account = payload["auto_entry_losses"]
-    compact = final_review_evidence({**payload, "claude": {}, "gpt": {}})["result"]
+    compact = final_review_evidence({**payload, "claude": {}, "gpt": {}}, short=short)["result"]
     compact.update({key: result[key] for key in ("engine", "p_up_max", "take_profit_pct", "split") if key in result})
     loss = result.get("loss_cases") or {}
     evidence = compact["loss_cases"]
@@ -914,14 +857,23 @@ class ReviewAgentTimeout(RuntimeError):
     """An analysis stage exhausted its allowed response attempts."""
 
 
+def review_context_limit(error):
+    message = str(error).casefold()
+    return any(marker in message for marker in ("prompt is too long", "context length exceeded", "context window exceeded",
+                                                  "maximum context length", "context_length_exceeded"))
+
+
 def ask_review_stage(name, stage, instruction, full, shortened, fields, *, timeout, retry_timeout):
     # These timed decisions use a frozen evidence package. Keep the desktop session's editing settings separate.
     effort = {"reasoning_effort": "high"} if name == "codex" else {}
     try:
         return ask(name, instruction, full, fields, timeout=timeout, **effort)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, RuntimeError) as error:
+        if isinstance(error, RuntimeError) and not review_context_limit(error):
+            raise
         run_id = full["result"]["run_id"]
-        print(f"{stage} timed out for {run_id}; retrying with the decision evidence", flush=True)
+        cause = "exceeded the context limit" if isinstance(error, RuntimeError) else "timed out"
+        print(f"{stage} {cause} for {run_id}; retrying with the reduced decision evidence", flush=True)
         retry_effort = {"reasoning_effort": "medium"} if name == "codex" else {}
         try:
             return ask(name, instruction + " 각 항목의 결정과 수치 근거를 간결하게 적으세요.", shortened, fields,
@@ -5264,6 +5216,41 @@ def minute_label_refit_snapshot(directory, parent, quarterly):
         return {"source": source, "status": "not_available"}
 
 
+def frozen_down_short_confirmation_snapshot(directory, parent, discovery):
+    name = "score_entry_binance_candle_frozen_down_short_confirmation.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        paths = [directory / f"score_entry_binance_candle_{suffix}.json" for suffix in
+                 ("minute_label_refit", "raw_direction_independent_calendar", "capacity_confirmation")]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                 "hold_minutes", "score_floor")
+        plan, evidence = report["plan"], report["evidence"]
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (discovery["status"] != "historical_validation" or any(report[key] != parent[key] for key in terms)
+                or any(report["sources"][path.name] != sha256(path.read_bytes()).hexdigest() for path in paths)
+                or digest(plan) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or not any(row["model"] == "frozen_2025" and row["status"] == "awaiting_confirmation"
+                           and row["review_at_kst"] == report["selected_at_kst"] and row["cut"] == report["cut"]
+                           for row in discovery["six_hour_candidate_transitions"])
+                or report["funding_coverage"]["missing_exact"]):
+            return {"source": source, "status": "source_mismatch"}
+        outcomes = {}
+        for cohort, proof in evidence["proofs"].items():
+            matched = proof["matched_trade_count_and_cost"]
+            outcomes[cohort] = {**{key: proof[key] for key in ("enough_evidence", "funded", "funded_without_best_trade", "passes",
+                                                              "extra_correct_price_directions_on_same_clocks", "verified_trade_months")},
+                                "same_count": {key: matched[key] for key in ("trial", "fixed", "positions_per_arm", "net_delta_pct_points",
+                                                                             "losses_avoided", "omit_each_month")}}
+        return {"source": source, "status": report["status"], "cut": report["cut"], "selected_at_kst": report["selected_at_kst"],
+                "reserved": evidence["reserved"], "short_offers": evidence["short_offers"], "outcomes": outcomes,
+                "confirmation_failures": evidence["combined_confirmation_checks"]["failed_checks"], "scope": report["scope"]}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5377,6 +5364,7 @@ def cross_section_direction_snapshot(root, paper):
         vintage_contracts = vintage_contract_selection_snapshot(directory, report, capacity_confirmation)
         refitted_pool = refitted_candidate_pool_snapshot(directory, report, vintage_contracts)
         quarterly = quarterly_refit_snapshot(directory, report, refitted_pool)
+        minute_labels = minute_label_refit_snapshot(directory, report, quarterly)
         severity = severity_direction_snapshot(root, report, admission)
         break_even = direction_overlay_snapshot(root, report, severity, "funded_break_even_curve")
         return {"source": source, "exact_history": cross_section_exact_history_snapshot(root, report, digest),
@@ -5438,7 +5426,8 @@ def cross_section_direction_snapshot(root, paper):
                 "refitted_candidate_pool": refitted_pool,
                 "replacement_loss_risk": replacement_loss_risk_snapshot(directory, report, refitted_pool),
                 "quarterly_refit": quarterly,
-                "minute_label_refit": minute_label_refit_snapshot(directory, report, quarterly),
+                "minute_label_refit": minute_labels,
+                "frozen_down_short_confirmation": frozen_down_short_confirmation_snapshot(directory, report, minute_labels),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
