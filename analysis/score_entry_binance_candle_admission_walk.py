@@ -121,10 +121,10 @@ def confirmation_checks(rows, cut, proof):
     return {"failed_checks": [name for name, passed in checks.items() if not passed], "omit_each_month": months}
 
 
-def qualify(training):
+def qualify(training, *, cuts=CUTS):
     candidates = []
     for (method, gate), rows in training.items():
-        for cut in CUTS:
+        for cut in cuts:
             proof = shortlist(rows, cut)
             if proof and proof["passes"]:
                 margins = proof["matched_trade_count_and_cost"]["omit_each_month"]
@@ -142,7 +142,7 @@ def settled_statistics(rows):
             "months": len({row["signal_at"][:7] for row in rows})}
 
 
-def observe(frames, cohort, *, cross_calendar):
+def observe(frames, cohort, *, cross_calendar, cuts=CUTS):
     contexts = sorted({(state, side) for rows in frames.values() for _, state, side in rows})
     proposals, history = [], []
     for state, side in contexts:
@@ -173,7 +173,7 @@ def observe(frames, cohort, *, cross_calendar):
                 prior = {key: training[key][first:last] for key, first, last in span}
                 previous = state_of_rule
                 if state_of_rule == "awaiting_training" or state_of_rule in policy.FAILED_STATES:
-                    choice = qualify(prior)
+                    choice = qualify(prior, cuts=cuts)
                     if choice:
                         frozen = {**choice, "trained_at_kst": now, "review_at_kst": now}
                         state_of_rule = "awaiting_confirmation"

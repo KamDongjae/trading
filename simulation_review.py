@@ -4073,8 +4073,9 @@ def btc_factor_snapshot(root, parent, analog):
         return {"source": source, "status": "not_available"}
 
 
-def post_funding_event_snapshot(directory, parent):
-    path = directory / "score_entry_binance_candle_post_funding_event.json"
+def post_funding_event_snapshot(directory, parent, *, confirmation=False):
+    original = directory / "score_entry_binance_candle_post_funding_event.json"
+    path = original.with_stem("score_entry_binance_candle_post_funding_confirmation") if confirmation else original
     source = f"results/{path.name}"
     try:
         report = read_json(path)
@@ -4087,6 +4088,14 @@ def post_funding_event_snapshot(directory, parent):
                 or any(not plan["latest_training_exit_kst"] < row["signal_at"] or row["paid_at"] >= row["signal_at"]
                        or (row["signed_strength"] >= 0.) != (row["verdict"] == "LONG") for row in plan["candidates"])):
             return {"source": source, "status": "source_mismatch"}
+        if confirmation:
+            baseline_material = original.read_bytes()
+            baseline_plan = json.loads(baseline_material)["plan"]
+            if (report["sources"]["original_events_sha256"] != sha256(baseline_material).hexdigest()
+                    or plan["reproduced_original_scores"] != len(baseline_plan["candidates"])
+                    or any(plan[key] != baseline_plan[key] for key in ("training_proxy_clocks", "latest_training_exit_kst"))
+                    or plan["rule"]["minimum_score"] != .45):
+                return {"source": source, "status": "source_mismatch"}
         summary = {"source": source, "status": report["status"], "training_proxy_clocks": plan["training_proxy_clocks"],
                    "reserved_clocks": len(plan["candidates"])}
         if report["status"] != "historical_validation":
@@ -4103,16 +4112,30 @@ def post_funding_event_snapshot(directory, parent):
         matches = ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")
 
         def score_summary(model):
-            return {**{key: model[key] for key in ("price_hits", "funded", "without_best_trade") if key in model},
+            return {**{key: model[key] for key in ("price_hits", "funded", "without_best_trade", "correct_direction_net_losses") if key in model},
                     "months_that_remove_55_and_profit": [month for month, result in model.get("omit_each_month", {}).items()
                                                         if not result["funded"]["meets_55_and_positive_net_in_this_sample"]]}
 
-        comparisons = {cohort: {"by_arm": tested["by_arm"], "by_regime": tested["by_regime"],
+        if confirmation:
+            if proof["adaptive_score_cut"] != plan["rule"]["minimum_score"] or any(row["cut"] != proof["adaptive_score_cut"] for row in adaptive["actions"]):
+                return {"source": source, "status": "source_mismatch"}
+
+            def summarize(tested):
+                return {"all_scored": tested["all_scored"], "fixed_cut": score_summary(tested["fixed_cut"]), "checks": tested["checks"],
+                        "passes": tested["passes"], "on_same_contracts_and_clocks": {name: {key: row[key] for key in matches}
+                                                                                    for name, row in tested["on_same_contracts_and_clocks"].items()}}
+
+            comparisons = {cohort: {"all": summarize(tested["all"]), "regime_side": {key: summarize(row) for key, row in tested["regime_side"].items()}}
+                           for cohort, tested in proof["independent"].items()}
+            summary["rule"] = plan["rule"]
+        else:
+            comparisons = {cohort: {"by_arm": tested["by_arm"], "by_regime": tested["by_regime"],
                                 "at_cut": {cut: {"model": score_summary(arms["model"]),
                                                  "by_regime_and_side": {key: score_summary(row) for key, row in arms.get("by_regime_and_side", {}).items()},
                                                  "matched": {name: {key: result[key] for key in matches}
                                                  for name, result in arms["matched"].items()}} for cut, arms in tested["at_cut"].items()}}
-                       for cohort, tested in proof["independent"].items()}
+                           for cohort, tested in proof["independent"].items()}
+            summary["confirmation"] = post_funding_event_snapshot(directory, parent, confirmation=True)
         return {**summary, "comparisons": comparisons, "adaptive_six_hours": {**adaptive["positions"],
                 "opportunity_clocks": adaptive["opportunity_clocks"],
                 "confirmed_rules": sum(row["status"] == "confirmed" for row in adaptive["transitions"])}}

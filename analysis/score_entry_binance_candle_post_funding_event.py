@@ -122,13 +122,18 @@ def valid_plan(report, used):
     return rows
 
 
-def freeze(used, terms, sources):
-    observed = kst_now()
-    offers = candidates(observed)
+def earlier_proxies(offers):
     training = offers.loc[(offers.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(REF.START) & offers.proxy_ratio.gt(0.)]
     training = STUDY.AUDIT.BOOK(training.assign(probability=1.))
     if len(training) < MIN_CALIBRATION or training.proxy_ratio.gt(1.).nunique() != 2:
         raise ValueError("Earlier nonoverlapping proxy trades must include both observed price directions")
+    return training
+
+
+def freeze(used, terms, sources):
+    observed = kst_now()
+    offers = candidates(observed)
+    training = earlier_proxies(offers)
     test = offers.loc[offers.signal_at.ge(REF.START) & (offers.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(observed)]
     chosen, coverage = [], {}
     for name, rows in (("2026_first_half", test.loc[test.signal_at.lt(MIDYEAR)]), ("2026_second_half", test.loc[test.signal_at.ge(MIDYEAR)])):
