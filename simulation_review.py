@@ -648,7 +648,7 @@ def direction_research_evidence(calibrated):
                     "direction_model_weights", "peer_tail_direction", "cross_section_fresh_holds", "cross_section_long_coverage",
                     "absolute_cut_walk", "conditional_tail_walk", "cross_section_confirmed_exits", "extreme_candidate_depth",
                     "cross_section_price_first", "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
-                    "vintage_cost_calibration", "capacity_cut_replay"):
+                    "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -823,7 +823,7 @@ def compact_paper_decision(paper):
                                      "cross_section_long_coverage", "absolute_cut_walk", "conditional_tail_walk",
                                      "cross_section_confirmed_exits", "extreme_candidate_depth", "cross_section_price_first",
                                      "price_first_up_short_confirmation", "entry_boundary_replay", "direction_refit",
-                                     "vintage_cost_calibration", "capacity_cut_replay")))
+                                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -4967,6 +4967,43 @@ def capacity_cut_replay_snapshot(directory, parent, vintage_cost):
         return {"source": source, "status": "not_available"}
 
 
+def admission_order_fit_snapshot(directory, parent, vintage_cost):
+    name = "score_entry_binance_candle_admission_order_fit.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        previous_path = directory / "score_entry_binance_candle_vintage_cost_calibration.json"
+        previous_bytes = previous_path.read_bytes()
+        references = {**json.loads(previous_bytes)["sources"], previous_path.name: sha256(previous_bytes).hexdigest()}
+        evidence = report["evidence"]
+        fields = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes",
+                  "hold_minutes", "score_floor")
+        fit = evidence["fit_chronology"]
+        policy = evidence["six_hour_rules"]
+        digest = sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        held, earlier = evidence["independent_clocks"], evidence["earlier_out_of_time_positions"]
+        if (report["status"] != "historical_validation" or vintage_cost["status"] != "historical_validation"
+                or any(report[key] != parent[key] for key in fields) or report["sources"] != references
+                or digest != report["evidence_sha256"] or held != vintage_cost["held_positions"]
+                or fit["2026-01-01T00:00:00"]["forecast_clocks"] != held
+                or any(row["forecast_clocks"] <= 0 or row["latest_fit_receipt_kst"] >= cutoff or row["cross_clock_pairs"] <= 0
+                       for cutoff, row in fit.items())
+                or any(count != held + earlier for count in evidence["aligned_signals"].values())
+                or any(row["sealed_review_at_kst"] >= row["signal_at"] for row in policy["actions"])):
+            return {"source": source, "status": "source_mismatch"}
+        comparisons = {}
+        for scope, arms in evidence["independent_2026"].items():
+            comparisons[scope] = {mode: {**{key: item[key] for key in ("at_55",
+                "winner_order_within_month_regime_and_side", "winner_order_within_regime_and_side")},
+                "equal_trade_count_at_original_55": {key: item["equal_trade_count_at_original_55"][key]
+                    for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided", "passes")}}
+                for mode, item in arms.items()}
+        return {"source": source, "status": report["status"], "independent_clocks": held, "fit_chronology": fit,
+                "six_hour_admission": policy["positions"], "independent_2026": comparisons}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5130,6 +5167,7 @@ def cross_section_direction_snapshot(root, paper):
                 "direction_refit": refit,
                 "vintage_cost_calibration": vintage_cost,
                 "capacity_cut_replay": capacity_cut_replay_snapshot(directory, report, vintage_cost),
+                "admission_order_fit": admission_order_fit_snapshot(directory, report, vintage_cost),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
