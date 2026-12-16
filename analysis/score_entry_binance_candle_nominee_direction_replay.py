@@ -48,29 +48,34 @@ def attach_prior(rows):
     return rows.assign(original_up_nonflat=rows.price_up_probability.div(move), original_flat=(1. - move).clip(0., 1.))
 
 
-def panels(book, reserved, parent):
+def panels(book, reserved, parent, *, supplemental=cross.measurements, extras=(), market_fields=()):
     blocked = book[[*REF.WINDOW, "signal_at", "contract"]].copy()
     # Exclude complete hold windows even when no contract crossed the earlier nomination floor.
     absent = reserved.loc[~reserved.signal_at.isin(book.signal_at), [*REF.WINDOW, "signal_at"]]
     blocked = pd.concat([blocked, absent.assign(contract="")], ignore_index=True)
     market = STUDY.PAYOFF.funded.market_history(pd.Timestamp(kst_now()), start=cross.VALIDATION)
     raw, _ = cross.dense.closed_features(blocked, label_from=cross.VALIDATION, label_before=FIT_BEFORE,
-                                         supplemental=cross.measurements, include_price_ratio=True)
+                                         supplemental=supplemental, include_price_ratio=True)
     scopes = reserved[REF.CLOCK]
     features = STUDY.FRESH.score_features(scopes.iloc[:0].assign(contract=""), scopes, since=cross.VALIDATION,
-                                          supplemental=cross.measurements)
-    checked = cross.design(features, market)
-    offered = book[REF.KEYS].merge(checked[[*REF.KEYS, *cross.FEATURES]], on=REF.KEYS, validate="one_to_one", how="left", indicator=True)
+                                          supplemental=supplemental)
+
+    def closed(rows):
+        return cross.design(rows, market).join(market[list(market_fields)], on="signal_at", validate="many_to_one")
+
+    fields = [*cross.FEATURES, *extras, *market_fields]
+    checked = closed(features)
+    offered = book[REF.KEYS].merge(checked[[*REF.KEYS, *fields]], on=REF.KEYS, validate="one_to_one", how="left", indicator=True)
     if not offered._merge.eq("both").all():
         raise ValueError("Recreate every fixed nominee's features from its original closed-hour cross-section")
-    train = cross.design(raw, market)
+    train = closed(raw)
     with threadpool_limits(limits=2):
         train = attach_prior(cross.rate_candidates(parent["raw_models"], train))
         control = cross.rate_candidates(parent["raw_models"], offered.drop(columns="_merge"))
     expected = ["probability", "price_up_probability", "price_down_probability"]
     if not control.verdict.equals(book.verdict) or not np.allclose(control[expected], book[expected], atol=1.e-10, rtol=0.):
         raise ValueError("Reproduce the original contract, direction and raw probability before any correction")
-    return train, attach_prior(book.join(offered[list(cross.FEATURES)].drop(columns=list(BASE.TECHNICAL), errors="ignore")))
+    return train, attach_prior(book.join(offered[fields].drop(columns=list(BASE.TECHNICAL), errors="ignore")))
 
 
 def design(rows, center, scale):
@@ -126,14 +131,14 @@ def proxy_forecasts(book, reserved, parent, hashes):
     return proof
 
 
-def evaluate(book, proxy):
+def evaluate(book, proxy, methods=METHODS):
     availability = book.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
     learn = book.signal_at.ge(FIT_BEFORE) & availability.lt(REF.START)
     test = book.signal_at.ge(REF.START)
     if not book.loc[learn, "cohort"].eq("exact_2025").all():
         raise ValueError("Calibrate only on reserved July–December 2025 funded trades")
     scored = {}
-    for name in METHODS:
+    for name in methods:
         ready = book.assign(original_up_nonflat=proxy[name])
         fit = paid.fit(ready.loc[learn], "hourly")
         scored[name] = paid.score(ready.loc[test], fit, "hourly")

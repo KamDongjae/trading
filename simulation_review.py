@@ -590,6 +590,9 @@ def direction_research_evidence(calibrated):
         nominee_direction = cross.get("nominee_direction", {})
         if nominee_direction.get("status") == "historical_validation":
             section["nominee_direction"] = nominee_direction
+        followthrough = cross.get("trend_followthrough", {})
+        if followthrough.get("status") == "historical_validation":
+            section["trend_followthrough"] = followthrough
         result["cross_section_direction"] = section
     return result
 
@@ -741,6 +744,8 @@ def compact_paper_decision(paper):
                                         for side, states in sides.items()} for cohort, sides in pair_rank.get("independent", {}).items()}}
     if nominee_direction := cross.get("nominee_direction"):
         cross_summary["nominee_direction"] = nominee_direction
+    if followthrough := cross.get("trend_followthrough"):
+        cross_summary["trend_followthrough"] = followthrough
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -2939,8 +2944,8 @@ def pair_rank_snapshot(root, parent, parent_digest):
         return {"source": source, "status": "not_available"}
 
 
-def nominee_direction_snapshot(root, parent, ranking):
-    path = root / "results" / "score_entry_binance_candle_nominee_direction_replay.json"
+def nominee_direction_snapshot(root, parent, ranking, study="nominee_direction"):
+    path = root / "results" / f"score_entry_binance_candle_{study}_replay.json"
     source = path.relative_to(root).as_posix()
     if ranking.get("status") != "settled":
         return {"source": source, "status": "parent_unavailable"}
@@ -2974,7 +2979,8 @@ def nominee_direction_snapshot(root, parent, ranking):
                                      "passed_regimes": [state for state, item in states.items() if state != "all" and item["passes"]]}
                               for side, states in row["trade_policy_at_55"].items()}}
         return {"source": source, "status": report["status"], "training": proof["training"], "calibration": calibration,
-                "independent": policies, "adaptive_replay": {key: adaptive[key] for key in ("cadence_hours", "cut_choices", "calendars")}}
+                "independent": policies, "adaptive_replay": {key: adaptive[key] for key in ("cadence_hours", "cut_choices", "calendars")},
+                **({"failed_extreme_audit": proof["failed_extreme_audit"]} if "failed_extreme_audit" in proof else {})}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {"source": source, "status": "not_available"}
 
@@ -3222,6 +3228,7 @@ def cross_section_direction_snapshot(root, paper):
                 "regime_nomination": regime_nomination_snapshot(root, report, digest),
                 "regime_specialist_holdout": regime_specialist_holdout_snapshot(root, digest),
                 "pair_rank": rank, "nominee_direction": nominee_direction_snapshot(root, report, rank),
+                "trend_followthrough": nominee_direction_snapshot(root, report, rank, "trend_followthrough"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
