@@ -4,7 +4,6 @@ from hashlib import sha256
 
 import numpy as np
 import pandas as pd
-from threadpoolctl import threadpool_limits
 
 import score_entry_binance_candle_direction_confidence as confidence
 from score_entry_net_policy_audit import kst_now, observed_target
@@ -118,21 +117,6 @@ def compare(rows, forecasts):
     return metrics
 
 
-def training_and_forecasts(known, held):
-    walked, fit_timing = [], []
-    availability = known.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
-    windows = [(when, rows) for when, rows in known.groupby("block_start", sort=True) if when.month >= 4]
-    with threadpool_limits(limits=2):
-        for cutoff, offered in [*windows, (REF.START, held)]:
-            usable = known.loc[availability.lt(cutoff)]
-            if usable.empty or not offered.signal_at.ge(cutoff).all():
-                raise ValueError("Every held-out forecast must use only outcomes settled before its fit cutoff")
-            fit_timing.append({"fit_before_kst": cutoff.isoformat(), "latest_receipt_kst": availability.loc[usable.index].max().isoformat(),
-                               "training_contracts": len(usable), "scored_contracts": len(offered)})
-            walked.append(rate(offered, fit(usable)))
-    return walked[-1], {name: pd.concat([fold[name] for fold in walked]).sort_index() for name in walked[-1]}, fit_timing
-
-
 def veto_frames(forecasts):
     registered, btc, majors = (forecasts[name] for name in ("registered", BASELINE, MARKET_METHODS[2]))
     long = registered.verdict.eq("LONG")
@@ -156,9 +140,9 @@ def veto_outcome(registered, gated):
             "same_count_at_55": {**paid, "price_hit_difference": hits, "passes": bool(paid["passes"] and hits >= 0)}}
 
 
-def validate_veto(forecasts, historical):
+def validate_veto(forecasts, historical, *, build_vetoes=veto_frames):
     prior = historical["registered"].loc[lambda rows: rows.signal_at.lt(REF.START)]
-    known = {name: rows.loc[prior.index] for name, rows in veto_frames(historical).items()}
+    known = {name: rows.loc[prior.index] for name, rows in build_vetoes(historical).items()}
     rules = {}
     for (regime, side), rows in prior.groupby(["market_regime", "verdict"]):
         choices = []
@@ -170,7 +154,7 @@ def validate_veto(forecasts, historical):
         if choices:
             rules[f"{regime}/{side}"] = max(choices)[2]
     control = forecasts["registered"]
-    variants = veto_frames(forecasts)
+    variants = build_vetoes(forecasts)
     policy = control.assign(veto=False)
     for (regime, side), rows in control.groupby(["market_regime", "verdict"]):
         name = rules.get(f"{regime}/{side}")
@@ -205,7 +189,7 @@ def main():
     validation = verified.loc[verified.signal_at.ge(REF.START)]
     if set(validation.cohort) != set(held.cohort):
         raise ValueError("Closed market inputs must support every originally reserved 2026 calendar")
-    forecasts, chronological, fits = training_and_forecasts(prior, validation)
+    forecasts, chronological, fits = confidence.walk_2025_fit(prior, validation, lambda known, offered: rate(offered, fit(known)))
     slices = {"all": validation, **dict(tuple(validation.groupby("cohort")))}
     slices.update({f"regime/{state}": validation.loc[validation.market_regime.eq(state)] for state in confidence.REGIMES})
     slices.update({f"regime/{state}/{side}": validation.loc[validation.market_regime.eq(state) & validation.verdict.eq(side)]

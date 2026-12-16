@@ -112,6 +112,22 @@ def summarize(scored, baseline, registered, *, baseline_name="fixed_slope"):
             "same_registered_entries": same_trades}
 
 
+def walk_2025_fit(known, held, predict):
+    """Score 2025 out of time and freeze the final fit before the 2026 calendars."""
+    walked, fit_timing = [], []
+    available = known.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
+    windows = [(when, rows) for when, rows in known.groupby("block_start", sort=True) if when.month >= 4]
+    with threadpool_limits(limits=2):
+        for cutoff, offered in [*windows, (REF.START, held)]:
+            usable = known.loc[available.lt(cutoff)]
+            if usable.empty or not offered.signal_at.ge(cutoff).all():
+                raise ValueError("Each out-of-time forecast requires earlier settled training outcomes")
+            fit_timing.append({"fit_before_kst": cutoff.isoformat(), "latest_receipt_kst": available.loc[usable.index].max().isoformat(),
+                               "training_contracts": len(usable), "scored_contracts": len(offered)})
+            walked.append(predict(usable, offered))
+    return walked[-1], {name: pd.concat([fold[name] for fold in walked]).sort_index() for name in walked[-1]}, fit_timing
+
+
 def main():
     known, sources = training_book()
     held, terms, _ = replay.source_rows()
