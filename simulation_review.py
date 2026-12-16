@@ -659,7 +659,7 @@ def direction_research_evidence(calibrated):
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
-                    "local_veto_pending_confirmation"):
+                    "local_veto_pending_confirmation", "cost_consensus_transfer"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -784,6 +784,8 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["up_short_variance_extension"] = up_short_variance
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
+    if cost_consensus := cross.get("cost_consensus_transfer"):
+        cross_summary["cost_consensus_transfer"] = cost_consensus
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
@@ -5375,6 +5377,45 @@ def local_veto_pending_confirmation_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def cost_consensus_transfer_snapshot(directory, parent):
+    name = "score_entry_binance_candle_cost_consensus_transfer.json"
+    source = f"results/{name}"
+    prior_name = "score_entry_binance_candle_volatility_cost_clearance.json"
+    trial = "both_cost_forecasts_clear_cut"
+    control = "calibrated_cost_only"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        previous = (directory / prior_name).read_bytes()
+        discovery = json.loads(previous)
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        evidence = report["evidence"]
+        if (any(report[key] != parent[key] or report[key] != discovery[key] for key in terms)
+                or report["sources"][prior_name] != sha256(previous).hexdigest()
+                or report["prior_guarded_seal_sha256"] != discovery["seal_sha256"]
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or digest(discovery["evidence"]) != discovery["evidence_sha256"]
+                or report["funding_coverage"]["missing_exact"]):
+            return {"source": source, "status": "source_mismatch"}
+
+        def paid(view):
+            return {key: view[key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+
+        overall = evidence["all"]
+        matched = overall["equal_count"][control]
+        return {"source": source, "status": report["status"], "independent_clocks": len(report["plan"][trial]),
+                "prior_2026_guarded": paid(discovery["evidence"]["2026"]["all"][trial]["at_55"]["funded"]),
+                "independent_guarded": paid(overall[trial]["actual"]), "independent_cost_control": paid(overall[control]["actual"]),
+                "same_count": {"n": matched["trial"]["n"], "net_delta_pct_points": matched["net_delta_pct_points"],
+                               "losses_avoided": matched["losses_avoided"], "passes": matched["passes"]},
+                "independent_by_regime_and_side": {scope: paid(row[trial]["actual"]) for scope, row in evidence.items()
+                    if scope.partition("/")[0] in {"up", "down", "range", "surge", "crash"} and row[trial]["admitted"]}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5555,6 +5596,7 @@ def cross_section_direction_snapshot(root, paper):
                 "contract_direction_replay": contract_direction_replay_snapshot(directory, report),
                 "up_short_variance_extension": up_short_variance_extension_snapshot(directory, report),
                 "local_veto_pending_confirmation": local_veto_pending_confirmation_snapshot(directory, report),
+                "cost_consensus_transfer": cost_consensus_transfer_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
