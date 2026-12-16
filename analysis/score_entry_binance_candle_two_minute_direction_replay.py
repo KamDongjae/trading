@@ -134,22 +134,22 @@ def design(rows, method):
     return np.column_stack([delta, market, flow, shared.where(agrees, 0.), shared.where(~agrees, 0.)])
 
 
-def forecast(earlier, offered):
+def forecast(earlier, offered, *, methods=METHODS, feature_design=design):
     fitted, _ = severity.fit_forecasts(earlier)
     anchor = severity.conditional_up(earlier, fitted)
     up = severity.conditional_up(offered, fitted)
     cost_model = (np.zeros_like(fitted["pooled"]), fitted["costs"])
     forecasts = {CONTROL: severity.paid.score(offered.assign(original_up_nonflat=up), cost_model, "hourly")}
     past = earlier.assign(hourly_probability=anchor).loc[earlier.price_sign.ne(0.)]
-    for method in METHODS:
+    for method in methods:
         beta = severity.paid.BASE.regularized_adjustment(past, past.price_sign.gt(0.), "hourly_probability", True,
-                                                       design_matrix=lambda rows, _: design(rows, method))
-        adjusted = expit(logit(up.clip(1.e-4, 1. - 1.e-4)) + design(offered, method) @ beta)
+                                                       design_matrix=lambda rows, _: feature_design(rows, method))
+        adjusted = expit(logit(up.clip(1.e-4, 1. - 1.e-4)) + feature_design(offered, method) @ beta)
         forecasts[method] = severity.paid.score(offered.assign(original_up_nonflat=adjusted), cost_model, "hourly")
     return forecasts
 
 
-def walk(rows):
+def walk(rows, *, predictor=forecast):
     parts, evidence = {}, []
     eligible = rows.loc[rows.signal_at.ge(REF.START)]
     ready = rows.complete_at + STUDY.AUDIT.SETTLEMENT_LAG
@@ -157,15 +157,15 @@ def walk(rows):
         known = rows.loc[ready.lt(month) & rows.cohort.ne(cohort)]
         if known.empty or offered.signal_at.min() < month:
             raise ValueError("Use earlier settlements outside the evaluated cohort for every minute fit")
-        for method, rated in forecast(known, offered).items():
+        for method, rated in predictor(known, offered).items():
             parts.setdefault(method, []).append(rated)
         evidence.append({"cohort": cohort, "frozen_at_kst": month.isoformat(), "fit_positions": len(known),
                          "latest_prior_settlement_kst": ready.loc[known.index].max().isoformat()})
     return {method: pd.concat(arms).sort_index() for method, arms in parts.items()}, evidence
 
 
-def confirmation_filters(baseline, forecasts):
-    price, flow = (forecasts[method] for method in METHODS)
+def confirmation_filters(baseline, forecasts, *, methods=METHODS):
+    price, flow = (forecasts[method] for method in methods)
     agrees = price.verdict.eq(baseline.verdict) & flow.verdict.eq(baseline.verdict)
     reference = baseline.signed_strength.abs()
     strengthens = agrees & price.signed_strength.abs().ge(reference) & flow.signed_strength.abs().ge(reference)

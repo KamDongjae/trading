@@ -98,6 +98,7 @@ RETURN_REVIEW_FOCUS = (
     "거래 수, 최대 낙폭을 비교하고 결정에 영향을 준 근거를 적으세요. "
     "장기 숏 백테스트와 binance_funded_four_hour_paper의 4시간 모의 검증을 별도로 다루세요. "
     "4시간 검증은 관측 시각, 진입 전 점수와 강도의 방향 일치, 실제 가격 방향 적중, 비용 차감 후 순승률을 각각 확인하세요. "
+    "실제 가격이 반대로 움직인 건수와 방향은 맞았지만 비용 차감 후 손실인 건수를 따로 제시하세요. "
     "현행 55점 이상 결과와 월·장세·방향별 거래 수를 맞춘 진단을 구분하고 순손익, 손실 건수, 월별 민감도를 확인하세요. "
     "과거 재생, 진입 전 저장된 모의 신호, 정산 대기 건수, 분봉·펀딩 대조를 마친 정산을 구분하세요. "
     "거래 구간이 겹치는 장세별 표본은 합산하지 마세요. "
@@ -632,6 +633,9 @@ def direction_research_evidence(calibrated):
         early_minutes = cross.get("two_minute_direction", {})
         if early_minutes.get("status") == "historical_validation":
             section["two_minute_direction"] = early_minutes
+        funding = cross.get("funding_repricing", {})
+        if funding.get("status") == "historical_validation":
+            section["funding_repricing"] = funding
         result["cross_section_direction"] = section
     return result
 
@@ -704,10 +708,15 @@ def compact_paper_decision(paper):
     replay_2022 = historical.get("2022", {})
     bounds = replay_2022.get("funding_mark_bounds", {})
     if bounds:
+        losses = bounds.get("loss_breakdown_at_55", {})
         result["historical_signed_direction"] = {"2022": {**pick(replay_2022, ("source", "status")),
-            "net_at_55": bounds["at_55"], "loss_breakdown_at_55": pick(bounds.get("loss_breakdown_at_55", {}), ("all", "direction_audit_at_55"))}}
+            "net_at_55": bounds["at_55"], "loss_breakdown_at_55": pick(losses, ("all", "by_regime", "direction_audit_at_55")),
+            "largest_opposite_price_moves_at_55": sorted(losses.get("price_opposed_at_55", []),
+                                                        key=lambda row: abs(row["price_change_pct"]), reverse=True)[:2]}}
     if direct := historical.get("direct_price_score"):
         result.setdefault("historical_signed_direction", {})["direct_price_score"] = direct
+    if move_size := historical.get("extreme_direct_price_score"):
+        result.setdefault("historical_signed_direction", {})["extreme_direct_price_score"] = move_size
     model = paper.get("calibrated_liquid_universe", {})
     joint = model.get("joint_direction_shadow", {})
     raw = joint.get("raw_price_direction_observer", {})
@@ -789,7 +798,7 @@ def compact_paper_decision(paper):
         cross_summary["followthrough_extension"] = followthrough_extension
     if admission_walk := cross.get("admission_walk"):
         cross_summary["admission_walk"] = admission_walk
-    cross_summary.update(pick(cross, ("severity_direction", "range_short_transfer", "two_minute_direction")))
+    cross_summary.update(pick(cross, ("severity_direction", "range_short_transfer", "two_minute_direction", "funding_repricing")))
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
         "joint_direction_shadow": {**pick(joint, ("status", "adaptive_thresholds")), "raw_price_direction_observer": pick(raw, (
             "status", "revision", "published_before_fill", "sealed_score_direction_alignment", "overall", "adaptive_thresholds", "independent_settlement_audit"))},
@@ -1679,7 +1688,35 @@ def historical_signed_direction_snapshot(root):
         pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         snapshot["direct_price_score"] = {"source": source, "status": "unavailable"}
+    direct = snapshot.get("direct_price_score", {})
+    if direct.get("status") == "historical_paired_replay":
+        snapshot["extreme_direct_price_score"] = extreme_direct_price_snapshot(root, directory, hashes, direct, snapshot["2022"])
     return snapshot
+
+
+def extreme_direct_price_snapshot(root, directory, hashes, direct, original):
+    path = directory / "binance_extreme_direct_sign_score_replay.json"
+    source = path.relative_to(root).as_posix()
+    try:
+        report = read_json(path)
+        plan = report["plan"]
+        calendars = report["calendars"]
+        baseline = direct["calendars"]
+        if (report["status"] != direct["status"] or set(calendars) != set(baseline)
+                or plan["sources_sha256"] != hashes or plan["training"]["before_kst"] != direct["training_before_kst"]
+                or plan["training"]["latest_exit_kst"] >= plan["training"]["before_kst"]
+                or report["hold_minutes"] != 240
+                or any(report[key] != original[key] for key in ("fee_per_side", "slippage_per_side", "entry_delay_minutes"))
+                or sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["seal_sha256"]
+                or sha256(json.dumps(calendars, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(row["direct_sign"][key] != value for year, row in calendars.items() for key, value in baseline[year].items())):
+            return {"source": source, "status": "source_mismatch"}
+        fields = ("original_55_same_clocks", "direct_55", "direct_55_months", "passes")
+        return {"source": source, "status": report["status"], "severe_price_abs_pct": plan["severe_price_abs_pct"],
+                "calendars": {year: {"move_size": {key: row["move_size"][key] for key in fields},
+                                     "wrong_large_price_moves": row["wrong_large_price_moves"]} for year, row in calendars.items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "unavailable"}
 
 
 def regime_specialist_forward_snapshot(root, report):
@@ -3391,6 +3428,47 @@ def two_minute_direction_snapshot(root, parent, severity):
         return {"source": source, "status": "not_available"}
 
 
+def funding_repricing_snapshot(root, parent, severity):
+    path = root / "results" / "score_entry_binance_candle_funding_repricing_replay.json"
+    source = path.relative_to(root).as_posix()
+    if severity.get("status") != "historical_validation":
+        return {"source": source, "status": "parent_unavailable"}
+    try:
+        previous = (root / severity["source"]).read_bytes()
+        sources = {key: value for key, value in json.loads(previous)["sources"].items() if key != "admission_walk_sha256"}
+        report = read_json(path)
+        evidence = report["evidence"]
+        settings = ("revision", "expanded_revision", "score_floor", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes")
+        if (report["status"] != "historical_validation"
+                or report["sources"] != {**sources, "move_size_replay_sha256": sha256(previous).hexdigest()}
+                or any(report[key] != parent[key] for key in settings)
+                or sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest() != report["evidence_sha256"]
+                or any(fit["latest_prior_settlement_kst"] >= fit["frozen_at_kst"] for fit in evidence["training"])):
+            return {"source": source, "status": "source_mismatch"}
+        adaptive = {}
+        for cohort, tested in evidence["adaptive_six_hours"].items():
+            if (len(tested["actions"]) != tested["positions"]["paid"]["n"]
+                    or any(event["latest_prior_settlement_kst"] is not None and event["latest_prior_settlement_kst"] >= event["review_at_kst"]
+                           for event in tested["transitions"])
+                    or any(action["sealed_review_at_kst"] >= action["signal_at"] or action["probability"] < action["cut"]
+                           for action in tested["actions"])):
+                return {"source": source, "status": "source_mismatch"}
+            adaptive[cohort] = {"opportunity_clocks": tested["opportunity_clocks"], "paid": tested["positions"]["paid"]}
+        methods = {}
+        for name, result in evidence["comparisons"].items():
+            matched = result["at_55_equal_month_regime_side_count"]
+            overall = matched["all"]
+            methods[name] = {"direction_same_contract": result["direction_same_contract"],
+                "at_55_equal_counts": {key: overall[key] for key in ("fixed", "trial", "net_delta_pct_points", "losses_avoided")},
+                "months_that_remove_improvement": [month for month, row in overall["omit_each_month"].items()
+                                                   if row["net_delta_pct_points"] <= 0. or row["losses_avoided"] <= 0],
+                "passed_contexts": [key for key, item in matched.items() if item["passes"]]}
+        return {"source": source, "status": report["status"], "coverage_by_cohort": evidence["coverage"]["by_cohort"],
+                "methods": methods, "adaptive_six_hours": adaptive}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def context_analog_snapshot(root, parent, parent_digest):
     directory = root / "results"
     path = directory / "score_entry_binance_candle_context_analog_replay.json"
@@ -3642,6 +3720,7 @@ def cross_section_direction_snapshot(root, paper):
                 "admission_walk": admission, "severity_direction": severity,
                 "range_short_transfer": range_short_transfer_snapshot(root, report, followthrough_extension),
                 "two_minute_direction": two_minute_direction_snapshot(root, report, severity),
+                "funding_repricing": funding_repricing_snapshot(root, report, severity),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

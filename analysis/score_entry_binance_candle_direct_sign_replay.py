@@ -39,7 +39,7 @@ def read_plans():
     return plans, reports
 
 
-def predict(plans):
+def predict(plans, *, fit_models=cross.fit, rate_candidates=cross.rate_candidates, forecast_fields=FORECAST):
     fit_market = archived.market_inputs("trend-efficiency-2022-training", archived.TEST - archived.HOUR)
     market_2022 = archived.market_inputs("trend-efficiency-2023-archive", archived.END - archived.HOUR)
     market = pd.concat([fit_market, market_2022]).loc[lambda rows: ~rows.index.duplicated(keep="last")]
@@ -61,14 +61,14 @@ def predict(plans):
                "2023-12": state_inputs(archived.V.add_context(held_2023, market_2023))}
     forecasts = {}
     with threadpool_limits(limits=2):
-        models = cross.fit(fit, features=FEATURES, before=archived.RESIDUAL)
+        models = fit_models(fit, features=FEATURES, before=archived.RESIDUAL)
         for year, rows in offered.items():
             if (set(map(tuple, rows[KEYS].to_numpy())) != set(map(tuple, plans[year][KEYS].to_numpy()))
                     or rows[[*archived.FEATURES, "market_state"]].isna().any(axis=None)
                     or not rows.market_state.eq(rows.market_regime).all()):
                 raise ValueError(f"Missing a sealed contract, closed feature or market regime for {year}")
-            rated = cross.rate_candidates(models, rows, features=FEATURES).sort_values("signal_at")
-            forecasts[year] = STUDY.settlement.records(rated, FORECAST)
+            rated = rate_candidates(models, rows, features=FEATURES).sort_values("signal_at")
+            forecasts[year] = STUDY.settlement.records(rated, forecast_fields)
     return train, forecasts
 
 
