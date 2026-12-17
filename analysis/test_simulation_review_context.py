@@ -40,6 +40,8 @@ class ReviewContextTest(unittest.TestCase):
         persistence = {"source": "results/score_entry_binance_candle_residual_persistence.json",
                        "status": "historical_validation", "same_55_point_floor": {"other_calendars": {"residual_persistence": {"n": 1}}},
                        "fixed_capacity_diagnostic": {"other_calendars": {"matched_n": 41}}}
+        cost_coverage = {"source": "results/score_entry_binance_candle_empirical_cost_coverage.json",
+                         "status": "historical_validation", "by_archive": {"primary_2026": {"registered": {"n": 281}}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
@@ -51,7 +53,8 @@ class ReviewContextTest(unittest.TestCase):
                                                  "low_long_archive_attribution": long_attribution,
                                                  "minute_label_transfer": minute_transfer,
                                                  "parallel_regime_confirmation": parallel,
-                                                 "residual_persistence": persistence}}}}
+                                                 "residual_persistence": persistence,
+                                                 "empirical_cost_coverage": cost_coverage}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -83,6 +86,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["parallel_regime_confirmation"], parallel)
         self.assertEqual(cross["residual_persistence"], persistence)
         self.assertEqual(short_cross["residual_persistence"], persistence)
+        self.assertEqual(cross["empirical_cost_coverage"], cost_coverage)
+        self.assertEqual(short_cross["empirical_cost_coverage"], cost_coverage)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
