@@ -32,15 +32,15 @@ ARMS = ("wide_24h", "wide_4h", "wide_4h_exact_calibrated", "wide_4h_exact_with_p
 METRICS = replay.REPLAY
 
 
-def panel_rows(bars):
+def panel_rows(bars, *, start=EARLY, fit_before=WIDE_END):
     # The decision uses the previous fully closed hour. Hourly labels start at the next hour's open.
     traded = bars.volume.gt(0.) & bars.open.gt(0.) & bars.close.gt(0.)
     available = bars.index[traded]
     if not len(available):
         return pd.DataFrame()
     features = replay.closed_features(bars, traded)
-    clocks = features.index[(features.index >= max(EARLY, available[0] + MIN_LISTED))
-                            & (features.index + 24 * HOUR < WIDE_END) & (features.index.hour % 4 == 0)]
+    clocks = features.index[(features.index >= max(start, available[0] + MIN_LISTED))
+                            & (features.index + 24 * HOUR < fit_before) & (features.index.hour % 4 == 0)]
     if not len(clocks):
         return pd.DataFrame()
     volume = bars["value"] if "value" in bars else bars.volume * bars.close
@@ -58,18 +58,18 @@ def panel_rows(bars):
     return results.dropna(subset=["turnover", *replay.FIELDS[:-1]]).rename_axis("clock").reset_index()
 
 
-def build_panel(folder):
+def build_panel(folder, *, start=EARLY, fit_before=WIDE_END):
     btc, _, _ = replay.bar_inputs(folder / "binance_BTC_1h.csv")
-    market = regimes.market_history(WIDE_END, start=EARLY, history=folder).market_state
+    market = regimes.market_history(fit_before, start=start, history=folder).market_state
     hashes, parts = {}, []
     for path in sorted(folder.glob("binance_*_1h.csv")):
         ticker = path.name.removeprefix("binance_").removesuffix("_1h.csv")
         if ticker in prob_model.V3_STABLES or prob_model.v3_is_multiplier(ticker):
             continue
         bars, hashes[path.name] = replay.read_bars(path, with_turnover=True)
-        if bars.empty or bars.index[0] + MIN_LISTED + 24 * HOUR >= WIDE_END or bars.index[-1] < EARLY:
+        if bars.empty or bars.index[0] + MIN_LISTED + 24 * HOUR >= fit_before or bars.index[-1] < start:
             continue
-        rows = panel_rows(bars)
+        rows = panel_rows(bars, start=start, fit_before=fit_before)
         if len(rows):
             parts.append(rows.assign(ticker=ticker))
     book = pd.concat(parts, ignore_index=True).replace([np.inf, -np.inf], np.nan)
@@ -81,7 +81,7 @@ def build_panel(folder):
     for state, name in zip(replay.confidence.REGIMES, replay.MARKS, strict=True):
         top[name] = top.market_regime.eq(state).astype(float)
     usable = top.dropna(subset=[*INPUTS, "market_regime", "move4", "move24", "net_LONG", "net_SHORT"])
-    if usable.empty or not (usable.clock + 24 * HOUR).lt(WIDE_END).all():
+    if usable.empty or not (usable.clock + 24 * HOUR).lt(fit_before).all():
         raise ValueError("Wide labels must mature before the calibration period")
     print("Earlier hourly training", len(usable), "of", len(top), "archived contract-windows", flush=True)
     return usable, hashes, len(top)
