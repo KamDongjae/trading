@@ -661,7 +661,7 @@ def direction_research_evidence(calibrated):
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
-                    "empirical_cost_coverage", "disagreement_nomination"):
+                    "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -800,7 +800,8 @@ def compact_paper_decision(paper, *, short=False):
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
-                "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination"):
+                "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
+                "rolling_score_reliability"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5722,6 +5723,44 @@ def disagreement_nomination_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def rolling_score_reliability_snapshot(directory, parent):
+    name = "score_entry_binance_candle_rolling_score_reliability.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        detail, sources = report["evidence"], report["sources"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (any(report[key] != parent[key] for key in terms) or "score_entry_binance_candle_parallel_regime_confirmation.json" not in sources
+                or digest(report["plan"]) != report["seal_sha256"] or digest(detail) != report["evidence_sha256"]
+                or any(Path(ref).name != ref or sha256((directory / ref).read_bytes()).hexdigest() != fingerprint
+                       for ref, fingerprint in sources.items())):
+            return {"source": source, "status": "source_mismatch"}
+        strict_reviews = detail["strict_review_chronology"]
+        if not strict_reviews or any(item["test_calendar"] in item["source_calendars"] or
+                                    (item["last_receipt_at_kst"] and item["last_receipt_at_kst"] >= item["review_at_kst"])
+                                    for item in strict_reviews):
+            return {"source": source, "status": "invalid_validation_order"}
+
+        def profile(row):
+            at_55 = row["admitted_at_55"]
+            matched = row["registered_volume_diagnostic"]
+            return {"opportunities": row["nominees"], "actual_price_hits": row["actual_direction_hits"],
+                    **{key: at_55[key] for key in ("n", "wins", "sum_net_pct")},
+                    "registered_volume_diagnostic": {"n": matched["trial"]["n"], **{key: matched[key] for key in (
+                        "net_delta_pct_points", "losses_avoided", "passes")}}}
+
+        return {"source": source, "status": report["status"], "strict_review_updates": len(strict_reviews),
+                "adaptive_admissions": detail["adaptive_admission"]["positions"]["paid"]["n"],
+                "strict_outside_calendar": {calendar: {method: profile(detail["independent_and_operational"][calendar][method]) for method in (
+                    "registered", "frozen_2025_curve", "rolling_pooled_curve", "rolling_regime_curve")}
+                    for calendar in ("primary_2026", "other_calendars")}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5910,6 +5949,7 @@ def cross_section_direction_snapshot(root, paper):
                 "residual_persistence": residual_persistence_snapshot(directory, report),
                 "empirical_cost_coverage": empirical_cost_coverage_snapshot(directory, report),
                 "disagreement_nomination": disagreement_nomination_snapshot(directory, report),
+                "rolling_score_reliability": rolling_score_reliability_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

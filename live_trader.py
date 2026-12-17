@@ -7,7 +7,8 @@ live_trader.py — Pyramide 판정 신호 → 바이낸스 USDT-M 선물 실전 
 하는 일
   수집기(data_collector.py)가 쓰는 signal_outcomes_verdict.csv 를 20초마다 읽어서,
   새로 뜬 판정 신호(판정 v2: '4h예상' / '모델 숏')가 아래 조건을 통과하면 바이낸스 선물에
-  시장가로 진입하고, 정한 시간(기본 48h)이 지나면 시장가로 정리한다. 중간 손절·익절 없음.
+  시장가로 진입하고, 정한 시간(기본 48h)이 지나면 시장가로 정리한다. 중간 손절 없음.
+  [2026-12-17] 자동 숏은 증거금 대비 순수익이 익절 기준(기본 +48%, 모의 클라와 같은 값)에 닿으면 먼저 정리.
 
 시작할 때 물어보는 것 (그냥 Enter = 일일 리포트 1년 백테스트 추천값)
   레버리지        3배
@@ -60,7 +61,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 import requests
-from strategy_rules import LOSS_ADD_ROI_PCT
+from strategy_rules import LOSS_ADD_ROI_PCT, BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT, short_tuning
 try:
     import sizing_rule  # [2026-11-22] 진입 금액 사용자 정의 규칙(C언어 형식 if/else)
 except Exception:
@@ -495,6 +496,19 @@ def execute_loss_add(api, symbol, direction, initial_margin, leverage, base_entr
     qty = loss_add_quantity(info, initial_margin, leverage, pos['mark'])
     return api.market_order(symbol, "BUY" if direction == "LONG" else "SELL", fmt_qty(qty),
                             position_side=direction, client_order_id=order_id)
+
+
+def short_take_profit_hit(trade, entry, mark):
+    """자동 숏의 순수익(평균가 기준, 왕복 비용 차감)이 익절 기준 이상이면 그 기준(%)을, 아니면 None.
+    모의 클라(trading_client._auto_close_check)와 같은 식. 수동 주문·롱은 대상 아님."""
+    if trade.get("direction") != "SHORT" or trade.get("reason") == "수동 주문":
+        return None
+    target = short_tuning(SCRIPT_DIR)[1]
+    lev = float(trade.get("leverage") or 0)
+    if not target or not all(math.isfinite(x) and x > 0 for x in (entry, mark, lev)):
+        return None
+    net = ((entry - mark) / entry * 100 - BINANCE_V3_ROUND_TRIP_COST_PRICE_PCT) * lev
+    return target if net >= target - 1e-9 else None
 
 
 def _locked(fn):
@@ -954,10 +968,16 @@ class Trader:
                     mark = self.bn.mark_price(t["symbol"])
                     sign = 1 if t["direction"] == "LONG" else -1
                     roi = (mark / float(t['entry_price']) - 1) * 100 * sign * t['leverage']
+                    tp = short_take_profit_hit(t, float(t['entry_price']), mark)
                     if roi <= -90:
                         self.close_trade(eid, t, "강제청산(가상)", mark)
+                    elif tp:
+                        self.close_trade(eid, t, f"익절 순수익 +{tp:g}%", mark)
                     elif roi <= LOSS_ADD_ROI_PCT + 1e-9 and not t.get('loss_added'):
                         self._dry_loss_add(t, mark)
+                elif (live_pos and t.get('account') == account_token(self.bn)
+                        and (tp := short_take_profit_hit(t, live_pos['entry'], live_pos['mark']))):
+                    self.close_trade(eid, t, f"익절 순수익 +{tp:g}%")
                 elif live_pos and not t.get('loss_add') and t.get('account') == account_token(self.bn):
                     initial = t.get('initial_margin', 0)
                     base = live_pos['qty'] * live_pos['entry'] / t['leverage']
