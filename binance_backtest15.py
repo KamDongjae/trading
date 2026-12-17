@@ -33,6 +33,7 @@ import binance_backtest8 as b8  # noqa: E402
 import binance_backtest9 as b9  # noqa: E402
 import binance_backtest12 as b12  # noqa: E402
 import binance_backtest14 as b14  # noqa: E402
+from strategy_rules import LOSS_ADD_ROI_PCT  # noqa: E402
 
 log = b2.log
 LEV = 3
@@ -43,10 +44,41 @@ EXITS = [(0.0, 'E0 정리 비용 0% (기존 = 검산)'),
          (0.7, 'E3 정리 0.7% (진입과 같게)')]
 
 
-def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, report_inputs=False):
+def _managed_exit(fut, px, lev, cost, liq_move, take_profit_pct, loss_add, trail):
+    """[2026-12-17] 숏 1건을 1시간봉으로 진행: -60% 물타기 1회(loss_add), 수익유지 컷(trail=(활성%, 되돌림%p)).
+    반환 (사유, 청산 시각, 최초 증거금 대비 ROI, 물타기 여부). 같은 봉 안에서는 불리한 움직임(고가)을 먼저 본다."""
+    avg, units, added, best = px, 1.0, False, 0.0
+    for ts, high, low, close in zip(fut.index, fut['high'].values, fut['low'].values, fut['close'].values):
+        fresh = False
+        add_px = px * (1 + -LOSS_ADD_ROI_PCT / 100 / lev)
+        if loss_add and not added and high >= add_px:
+            avg = 2 / (1 / px + 1 / add_px)
+            units, added, fresh, best = 2.0, True, True, 0.0
+        if high >= avg * (1 + liq_move):
+            return 'liquidation', ts, -0.9 * units, added
+        if fresh:
+            continue
+        if trail is not None and best >= trail[0] / 100:
+            line = best - trail[1] / 100
+            if (avg - high) / avg <= line:
+                return 'trail', ts, units * (lev * line - cost), added
+        if take_profit_pct is not None and (avg - low) / avg * lev - cost >= take_profit_pct / 100 - 1e-12:
+            return 'take_profit', ts, units * take_profit_pct / 100, added
+        best = max(best, (avg - low) / avg)
+        if trail is not None and best >= trail[0] / 100 and (avg - close) / avg <= best - trail[1] / 100:
+            return 'trail', ts, units * (lev * (avg - close) / avg - cost), added
+    return 'timeout', fut.index[-1], units * (lev * (avg - fut['close'].iloc[-1]) / avg - cost), added
+
+
+def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, report_inputs=False,
+                  loss_add=False, trail=None, max_open=None):
     """bt14.run_side 와 같고, 강제청산이 아닌 정리에서 exit_pct(가격 %) × 레버리지만큼 더 뺌."""
     trades = []
     hold_until, liq_until = {}, {}
+    open_until = []
+    managed = loss_add or trail is not None
+    if managed and (side != 'short' or report_inputs):
+        raise ValueError('loss_add/trail support short runs without report_inputs')
     never = pd.Timestamp('1900-01-01')
     lev, liq_move = LEV, 1.0 / 3 - 0.02
     cost = ENTRY_COST + LEV * exit_pct / 100.0
@@ -59,6 +91,10 @@ def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, repo
         fut = d.iloc[i + 1:i + 1 + b3.HOLD_H]
         if len(fut) < b3.HOLD_H:
             continue
+        if max_open is not None:
+            open_until = [t for t in open_until if t > ts]
+            if len(open_until) >= max_open:
+                continue
         amt = b3.USD * (b3.STRONG_MULT if (side == 'short' and exp4 <= b3.STRONG_EXP4) else 1.0)
         mv = (fut['high'] / px - 1) if side == 'short' else (1 - fut['low'] / px)
         adv = float(mv.max())
@@ -81,10 +117,23 @@ def run_side_exit(events_, frames, side, exit_pct, *, take_profit_pct=None, repo
             ret = fut['close'].iloc[-1] / px - 1
             roi = lev * (-ret if side == 'short' else ret) - cost
             ex = fut.index[-1]
+        added = False
+        if managed:
+            reason, ex, roi, added = _managed_exit(fut, px, lev, cost, liq_move, take_profit_pct, loss_add, trail)
+            liq = reason == 'liquidation'
+            adv = float(mv.loc[:ex].max())
+            if liq:
+                liq_until[tk] = ex + pd.Timedelta(hours=b3.LIQ_BLOCK_H)
+            else:
+                liq_until.pop(tk, None)
         hold_until[tk] = ex
+        if max_open is not None:
+            open_until.append(ex)
         trade = {'ts': ts, 'exit_ts': ex, 'ticker': tk, 'side': side, 'amount': amt, 'exp4': round(exp4, 2),
                  'p_up': round(pup, 3), 'atr_pct': round(atr, 2), 'r168': round(r168, 1), 'age_d': int(age),
                  'max_adverse_pct': round(adv * 100, 1), 'liq': liq, 'roi': round(roi, 4), 'pnl': round(roi * amt, 2)}
+        if managed:
+            trade['loss_added'] = added
         if report_inputs:
             before_exit = mv.loc[:ex].iloc[:-1]
             adverse_prices = fut['high'] if side == 'short' else fut['low']
