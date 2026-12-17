@@ -17,6 +17,7 @@ from threadpoolctl import threadpool_limits
 
 import register_binance_cross_section_paper as registration
 import score_entry_binance_candle_feed as feed
+import score_entry_binance_candle_prospective_validation as prospective
 import score_entry_binance_candle_raw_direction_policy as entry_policy
 import score_entry_binance_candle_raw_short_paper as raw_short_paper
 import score_entry_binance_candle_cross_section_regime_models as regime_models
@@ -143,8 +144,13 @@ def score_nominations(plan, nominated):
     anchored = nominated.assign(original_direction=direction, original_hurdle=nominated.probability.div(direction))
     eligible = anchored.loc[anchored.probability.ge(plan["metadata"]["calibration_floor"])]
     scored = BASE.apply_adjustments(plan["funded_adjustment"], eligible, registration.METHOD) if len(eligible) else eligible
-    scores = {row.contract: float(row.probability) if row.direction_probability >= .5 else None for row in scored.itertuples()}
-    return [{**row, "funded_score": scores.get(row["contract"])} for row in nominated[FIELDS].to_dict("records")]
+    scores = {row.contract: (float(row.probability), float(row.direction_probability)) for row in scored.itertuples()
+              if row.direction_probability >= .5}
+    forecasts = []
+    for row in nominated[FIELDS].to_dict("records"):
+        score, direction_chance = scores.get(row["contract"], (None, None))
+        forecasts.append({**row, "funded_score": score, "funded_direction_probability": direction_chance})
+    return forecasts
 
 
 def rank_observer_revision(parent_revision, recipe=RANK_OBSERVER_RECIPE):
@@ -789,6 +795,12 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         parent_book = read_book(db, revision, observed)
         result = {**audit(db, plan["metadata"], observed, book=parent_book), "observed_at_kst": observed.isoformat(), "scan": scan,
                   "latest_settlement_errors": issues[revision][:8], "settlement_error_count": len(issues[revision])}
+        try:
+            spec = prospective.load_registration(plan["metadata"])
+            if spec is not None:
+                result["prospective_validation"] = prospective.audit(spec, parent_book, observed, READY_LAG)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            result["prospective_validation"] = {"status": "unavailable", "error": str(error)}
         if followup is not None:
             result["settlement_followup"] = followup
         try:

@@ -738,6 +738,12 @@ def compact_paper_decision(paper, *, short=False):
         result["cross_section_forward_paper"] = pick(forward, (
             "source", "status", "revision", "observed_at_kst", "same_review_slot", "published_clocks", "settlement_coverage",
             "sealed_score_direction_alignment", "price_direction_verification", "by_score", "adaptive_thresholds", "settlement_followup"))
+        if prospective := forward.get("prospective_validation"):
+            result["cross_section_forward_paper"]["prospective_validation"] = {
+                **pick(prospective, ("status", "source", "validation_revision", "first_signal_kst", "as_of_kst", "slots", "qualifying_contexts")),
+                "arms": {arm: pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
+                                         "settled_price_hits_at_55", "settled_at_55"))
+                         for arm, row in prospective.get("arms", {}).items()}}
         if not short:
             result["cross_section_forward_paper"]["parallel_observers"] = {
                 name: pick(row, ("status", "revision", "mode", "observational_only", "score_floor", "funded", "price_direction_hits",
@@ -1813,6 +1819,34 @@ def paired_forecast_snapshot(path, report, study):
         return {"status": "not_available"}
 
 
+def prospective_validation_snapshot(root, paper):
+    path = root / "results" / "score_entry_binance_candle_cross_section_prospective_validation_registration.json"
+    if not path.is_file():
+        return None
+    source = path.relative_to(root).as_posix()
+    try:
+        plan = read_json(path)
+        revision = plan["validation_revision"]
+        payload = {key: value for key, value in plan.items() if key != "validation_revision"}
+        terms = ("fee_per_side", "slippage_per_side", "hold_minutes", "entry_delay_minutes", "score_floor")
+        digest = sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
+        if (revision != digest or plan["mode"] != "paper_only" or plan["parent_revision"] != paper["revision"]
+                or any(plan[key] != paper[key] for key in terms)):
+            return {"source": source, "status": "source_mismatch"}
+        observed = paper.get("prospective_validation")
+        if observed is None:
+            return {"source": source, "status": "awaiting_first_snapshot", "validation_revision": revision,
+                    "first_signal_kst": plan["first_signal_kst"]}
+        if observed["status"] == "unavailable":
+            return {"source": source, "status": "unavailable"}
+        if (observed["validation_revision"] != revision or observed["first_signal_kst"] != plan["first_signal_kst"]
+                or observed["mode"] != "paper_only" or observed["as_of_kst"] != paper["observed_at_kst"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {**observed, "source": source}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_forward_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_cross_section_paper.json"
     source = path.relative_to(root).as_posix()
@@ -1841,12 +1875,14 @@ def cross_section_forward_snapshot(root, slot):
                 contract_observations[key] = observation
         paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training", "funded_outcome")
                   if (snapshot := paired_forecast_snapshot(path, report, study)) is not None}
+        prospective = prospective_validation_snapshot(root, report)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
                 **{key: report[key] for key in ("adaptive_thresholds", "settlement_coverage", "price_direction_verification",
                                                "settlement_followup") if key in report},
                 **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {}),
+                **({"prospective_validation": prospective} if prospective else {}),
                 **contract_observations,
                 **paired}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

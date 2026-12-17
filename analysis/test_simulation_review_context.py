@@ -14,6 +14,7 @@ class ReviewContextTest(unittest.TestCase):
     def test_historical_details_stay_in_the_artifact(self):
         outcomes = {"outcomes": {"correct": 4, "opposite": 14}}
         thresholds = {"admissions": {"down": {"admitted": 0}}}
+        prospective = {"status": "awaiting_first_snapshot", "first_signal_kst": "2026-12-17T11:00:00"}
         old_study = {"source": "results/older_price_model.json", "status": "historical_validation",
                      "historical_rows": "x" * 2_000_000}
         confirmation = {"source": "results/score_entry_binance_candle_contract_direction_replay.json",
@@ -46,7 +47,8 @@ class ReviewContextTest(unittest.TestCase):
                         "status": "historical_validation", "adaptive_trades": 0,
                         "priced_choice_capacity": {"other_calendars": {"wins_required_for_55": 23}}}
         paper = {"full_results_file": "results/2026-12-17.json",
-                 "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
+                 "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds,
+                                                 "prospective_validation": prospective},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
                      "cross_section_direction": {"older": old_study, "contract_direction_replay": confirmation,
                                                  "up_short_variance_extension": up_short,
@@ -68,6 +70,7 @@ class ReviewContextTest(unittest.TestCase):
         cross = reduced["calibrated_liquid_universe"]["direction_research_evidence"]["cross_section_direction"]
         self.assertEqual(forward["price_direction_verification"], outcomes)
         self.assertEqual(forward["adaptive_thresholds"], thresholds)
+        self.assertEqual(forward["prospective_validation"], {**prospective, "arms": {}})
         self.assertEqual(reduced["full_results_file"], paper["full_results_file"])
         self.assertEqual(cross["study_index"]["older"], {"source": old_study["source"], "status": old_study["status"]})
         self.assertEqual(cross["contract_direction_replay"], confirmation)
