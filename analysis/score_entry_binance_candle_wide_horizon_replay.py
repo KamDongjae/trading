@@ -87,11 +87,11 @@ def build_panel(folder):
     return usable, hashes, len(top)
 
 
-def fit_panel(rows):
+def fit_panel(rows, *, widths=WIDTHS, fit_payoff=True):
     inputs = rows[INPUTS].astype("float32")
     weights = 1. / rows.groupby("clock").ticker.transform("size")
     prices, hurdle = {}, {}
-    for hours in WIDTHS:
+    for hours in widths:
         target = np.sign(rows[f"move{hours}"])
         if set(target) != {-1., 0., 1.}:
             raise ValueError("Use all observed price movement classes")
@@ -101,9 +101,11 @@ def fit_panel(rows):
         own = weights.loc[correct]
         hurdle[side] = cross.model().fit(inputs.loc[correct], rows.loc[correct, f"net_{side}"].gt(0.),
                                          sample_weight=own / own.mean())
-    payoff = HistGradientBoostingRegressor(max_iter=90, max_leaf_nodes=18, min_samples_leaf=160,
-                                            l2_regularization=12., early_stopping=False, random_state=41)
-    payoff.fit(inputs, rows.move4.clip(-MOVE_CAP, MOVE_CAP), sample_weight=weights / weights.mean())
+    payoff = None
+    if fit_payoff:
+        payoff = HistGradientBoostingRegressor(max_iter=90, max_leaf_nodes=18, min_samples_leaf=160,
+                                               l2_regularization=12., early_stopping=False, random_state=41)
+        payoff.fit(inputs, rows.move4.clip(-MOVE_CAP, MOVE_CAP), sample_weight=weights / weights.mean())
     return prices, hurdle, payoff
 
 
@@ -139,10 +141,14 @@ def adjust(probability, fitted):
     return expit(intercept + slope * logit(np.clip(probability, 1.e-6, 1. - 1.e-6)))
 
 
-def score(rows, values, cost, expected):
+def direction_score(values, cost):
     down, _, up = values.T
     long = up >= down
-    score = np.where(long, up * cost["LONG"], down * cost["SHORT"])
+    return down, up, long, np.where(long, up * cost["LONG"], down * cost["SHORT"])
+
+
+def score(rows, values, cost, expected):
+    down, up, long, score = direction_score(values, cost)
     sign = np.where(long, 1., -1.)
     return rows.assign(price_up_probability=up, price_down_probability=down, signed_strength=up - down,
         verdict=np.where(long, "LONG", "SHORT"), probability=score,

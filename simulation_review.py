@@ -773,6 +773,16 @@ def compact_paper_decision(paper, *, short=False):
             result["cross_section_forward_paper"]["prospective_validation"] = {**pick(prospective, (
                 "status", "source", "validation_revision", "first_signal_kst", "as_of_kst", "slots", "slots_by_regime", "qualifying_contexts")),
                 "arms": detail}
+        if wide := forward.get("wide_horizon_paper"):
+            wide_status = pick(wide, ("source", "status", "revision", "first_signal_kst", "as_of_kst", "slots",
+                                      "qualifying_contexts", "sealed_paper_admissions"))
+            wide_status["arms"] = {name: pick(row, ("forecast_slots", "admitted_at_55", "settled_at_55",
+                                                   "price_directions_including_below_55", "settlement_diagnosis"))
+                                   for name, row in wide.get("arms", {}).items()}
+            wide_status["rules_by_side"] = {side: {state: pick(rule, ("status", "cut", "settled_training_clocks"))
+                                                   for state, rule in review["by_regime"].items()}
+                                            for side, review in wide.get("rules_by_side", {}).items()}
+            result["cross_section_forward_paper"]["wide_horizon_paper"] = wide_status
         if not short:
             result["cross_section_forward_paper"]["parallel_observers"] = {
                 name: pick(row, ("status", "revision", "mode", "observational_only", "score_floor", "funded", "price_direction_hits",
@@ -1995,6 +2005,33 @@ def prospective_validation_snapshot(root, paper):
         return {"source": source, "status": "not_available"}
 
 
+def wide_horizon_paper_snapshot(root, paper):
+    path = root / "results/score_entry_binance_candle_wide_horizon_paper_registration.json"
+    if not path.is_file():
+        return None
+    source = path.relative_to(root).as_posix()
+    try:
+        plan = read_json(path)
+        payload = {key: value for key, value in plan.items() if key != "revision"}
+        revision = sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
+        terms = ("fee_per_side", "slippage_per_side", "hold_minutes", "entry_delay_minutes", "score_floor")
+        if (plan["revision"] != revision or plan["parent_revision"] != paper["revision"] or plan["mode"] != "paper_only"
+                or plan["protocol"] != "frozen_wide_4h_same_contract_grid_v1" or any(plan[key] != paper[key] for key in terms)):
+            return {"source": source, "status": "source_mismatch"}
+        observed = paper.get("wide_horizon_paper")
+        if observed is None:
+            return {"source": source, "status": "awaiting_first_snapshot", "revision": revision,
+                    "first_signal_kst": plan["first_signal_kst"]}
+        if observed["status"] == "unavailable":
+            return {**observed, "source": source}
+        if (observed["revision"] != revision or observed["parent_revision"] != paper["revision"] or observed["mode"] != "paper_only"
+                or observed["first_signal_kst"] != plan["first_signal_kst"] or observed["as_of_kst"] != paper["observed_at_kst"]):
+            return {"source": source, "status": "source_mismatch"}
+        return {**observed, "source": source}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def cross_section_forward_snapshot(root, slot):
     path = root / "results" / "score_entry_binance_candle_cross_section_paper.json"
     source = path.relative_to(root).as_posix()
@@ -2024,6 +2061,7 @@ def cross_section_forward_snapshot(root, slot):
         paired = {f"{study}_trial": snapshot for study in ("move_size", "break_even", "expanded_training", "funded_outcome")
                   if (snapshot := paired_forecast_snapshot(path, report, study)) is not None}
         prospective = prospective_validation_snapshot(root, report)
+        wide = wide_horizon_paper_snapshot(root, report)
         return {"source": source, "same_review_slot": slot <= observed < slot + timedelta(hours=INTERVAL_HOURS),
                 **{key: report[key] for key in (*fields, "observed_at_kst", "status", "scan", "published_clocks", "independent_contract_receipts",
                                                 "sealed_score_direction_alignment", "latest_forecasts", "by_score")},
@@ -2031,6 +2069,7 @@ def cross_section_forward_snapshot(root, slot):
                                                "settlement_followup") if key in report},
                 **({"regime_specialist_paper": specialist} if specialist else {}), **({"raw_short_paper": raw_short} if raw_short else {}),
                 **({"prospective_validation": prospective} if prospective else {}),
+                **({"wide_horizon_paper": wide} if wide else {}),
                 **contract_observations,
                 **paired}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

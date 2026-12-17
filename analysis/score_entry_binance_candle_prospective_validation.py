@@ -111,7 +111,7 @@ def forecasts(choice, revisions):
     return result
 
 
-def eligible_slots(spec, book, observed, ready_lag):
+def eligible_slots(spec, book, observed, ready_lag, *, decode=None):
     first = pd.Timestamp(spec["first_signal_kst"])
     duration = pd.Timedelta(minutes=spec["hold_minutes"])
     delay = pd.Timedelta(minutes=spec["entry_delay_minutes"])
@@ -133,7 +133,7 @@ def eligible_slots(spec, book, observed, ready_lag):
             continue
         # Retain the contract with the highest sealed raw score even if a rival has a receipt or a larger trial score.
         choice = min(choices, key=lambda offer: (-offer["probability"], offer["contract"]))
-        arms = forecasts(choice, spec["trial_revisions"])
+        arms = forecasts(choice, spec["trial_revisions"]) if decode is None else decode(choice)
         due = complete + ready_lag <= observed
         receipt = exact.get((clock["signal_at"], choice["contract"])) if due else None
         reward = receipt.get("net_by_side", {}) if receipt is not None else {}
@@ -173,9 +173,9 @@ def price_direction_counts(rows):
     return {"settled": len(rows), "correct": hits, "opposite": len(rows) - hits - flat, "flat": flat}
 
 
-def results(rows):
+def results(rows, *, arm_names=ARMS):
     summary, confirmed = {}, []
-    for name in ARMS:
+    for name in arm_names:
         contexts = {}
         selected, directional = [], []
         for row in rows:

@@ -21,6 +21,7 @@ import score_entry_binance_candle_prospective_validation as prospective
 import score_entry_binance_candle_raw_direction_policy as entry_policy
 import score_entry_binance_candle_raw_short_paper as raw_short_paper
 import score_entry_binance_candle_cross_section_regime_models as regime_models
+import score_entry_binance_candle_wide_horizon_paper as wide_horizon
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
@@ -165,7 +166,7 @@ def ranked_nominations(plan, rated):
     return score_nominations(plan, primary), score_nominations(plan, secondary)
 
 
-def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
+def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None, wide_plan=None):
     members = liquid_members(catalog, symbols, signal)
     if not members:
         raise ValueError("Binance returned no active contracts for the registered broad universe")
@@ -179,10 +180,23 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None):
         state = {"status": "incomplete_universe", "expected_contracts": len(members), "missing_contracts": len(failures),
                  "errors": dict(list(failures.items())[:6])}
         return None, [], [], state
+    frames = {ticker: bars for ticker, bars, _ in data}
     with threadpool_limits(limits=2):
-        rated = feature_matrix(members, {ticker: bars for ticker, bars, _ in data}, signal)
+        rated = feature_matrix(members, frames, signal)
         forecasts, alternatives = ranked_nominations(plan, rated)
-    return rated, forecasts, alternatives, {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
+        scan = {"status": "ranked", "ranked_contracts": len(rated), "available_contracts": len(members)}
+        if wide_plan is not None and forecasts and wide_horizon.due(wide_plan, signal):
+            if deadline is None or kst_now() < deadline:
+                try:
+                    choice, trial = wide_horizon.nominated_forecast(wide_plan, forecasts, frames, signal, rated.market_regime.iat[0])
+                    choice[wide_horizon.TRIAL_KEY] = trial
+                    scan[wide_horizon.KEY] = "candidate_scored"
+                except (KeyError, TypeError, ValueError, OSError) as error:
+                    scan[wide_horizon.KEY] = "scoring_error"
+                    scan[f"{wide_horizon.KEY}_error"] = str(error)
+            else:
+                scan[wide_horizon.KEY] = "publication_window_closed"
+    return rated, forecasts, alternatives, scan
 
 
 def extreme_price_alternative(plan, rated, forecasts):
@@ -209,20 +223,27 @@ def reserve_observation(db, variants, revision, state, signal, alternatives, *, 
 
 
 def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, break_even_plan=None,
-            expanded_training_plan=None, funded_outcome_plan=None):
+            expanded_training_plan=None, funded_outcome_plan=None, wide_plan=None):
     signal, catalog, warm, symbols = source
     revision = plan["metadata"]["revision"]
     if signal is None or symbols is None or not pd.Timestamp(plan["metadata"]["registered_at_kst"]) < signal <= now() < signal + DELAY:
         return {"status": "outside_publication_window"}
     if db.execute("SELECT 1 FROM cross_section_clock WHERE revision=? AND signal_at=?", (revision, signal.isoformat())).fetchone():
         return {"status": "already_sealed"}
-    rated, forecasts, alternatives, scan = rank_universe(plan, signal, catalog, warm, symbols, deadline=signal + DELAY)
+    wide_options = {"wide_plan": wide_plan} if wide_plan is not None else {}
+    rated, forecasts, alternatives, scan = rank_universe(plan, signal, catalog, warm, symbols, deadline=signal + DELAY, **wide_options)
     if rated is None:
         return scan
     if not forecasts:
         return {"status": "no_liquid_candidate"}
     state = rated.market_regime.iat[0]
     variants = {revision: forecasts}
+    if wide_plan is not None:
+        for choice in forecasts:
+            if entry := choice.get(wide_horizon.TRIAL_KEY):
+                trial = entry["trial"]
+                context = wide_horizon.policy_revision(wide_plan["metadata"], trial["verdict"])
+                entry["paper_entry"] = entry_policy.admission(db, context, signal, state, trial["score"])
     if move_size_plan is not None:
         import score_entry_binance_candle_move_size_paper as move_size
 
@@ -287,6 +308,8 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
         scan["contract_rank_observation"] = "sealed_before_fill"
     if scan.get(EXTREME_PRICE_KEY) == "candidate_scored":
         scan[EXTREME_PRICE_KEY] = "sealed_before_fill"
+    if scan.get(wide_horizon.KEY) == "candidate_scored":
+        scan[wide_horizon.KEY] = "sealed_before_fill"
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -310,7 +333,8 @@ def receipt(row, choice, checked, quote, payments):
 
     funding = settled(direction)
     alternate = {}
-    if any(key in choice for key in ("move_size_trial", "break_even_trial", "expanded_training_trial", "funded_outcome_trial")):
+    if any(key in choice for key in ("move_size_trial", "break_even_trial", "expanded_training_trial", "funded_outcome_trial",
+                                     wide_horizon.TRIAL_KEY)):
         opposite = "LONG" if direction == "SHORT" else "SHORT"
         alternate = {"net_by_side": {direction: funding["all_in_net_pct"], opposite: settled(opposite)["all_in_net_pct"]}}
     held = events.loc[(events.index > start) & (events.index < end)].sort_index()
@@ -743,7 +767,8 @@ def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, 
 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
             model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False,
-            move_size_path=None, break_even_path=None, expanded_training_path=None, funded_outcome_path=None):
+            move_size_path=None, break_even_path=None, expanded_training_path=None, funded_outcome_path=None,
+            wide_model_path=wide_horizon.FROZEN):
     import score_entry_binance_candle_break_even_paper as break_even
     import score_entry_binance_candle_funded_outcome_offsets_paper as funded_outcome
     import score_entry_binance_candle_move_size_paper as move_size
@@ -751,6 +776,12 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
     plan = registration.load(model_path)
     if plan is None:
         return {"status": "not_registered"}
+    wide_plan, wide_error = None, None
+    try:
+        if wide_model_path is not None:
+            wide_plan = wide_horizon.load(plan["metadata"], wide_model_path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+        wide_error = str(error)
     specialist, specialist_error = None, None
     try:
         if specialist_path is not None:
@@ -784,7 +815,9 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         try:
-            scan = publish(db, plan, source, now, clock, specialist, move_size_plan, break_even_plan, expanded_plan, outcome_plan)
+            wide_options = {"wide_plan": wide_plan} if wide_plan is not None else {}
+            scan = publish(db, plan, source, now, clock, specialist, move_size_plan, break_even_plan, expanded_plan, outcome_plan,
+                           **wide_options)
         except (KeyError, ValueError, requests.RequestException, RuntimeError) as error:
             scan = {"status": "unavailable", "error": str(error)}
         observed = min(now(), clock())
@@ -801,6 +834,13 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 result["prospective_validation"] = prospective.audit(spec, parent_book, observed, READY_LAG)
         except (KeyError, TypeError, ValueError, OSError) as error:
             result["prospective_validation"] = {"status": "unavailable", "error": str(error)}
+        if wide_plan is not None:
+            try:
+                result[wide_horizon.KEY] = wide_horizon.audit(db, wide_plan["metadata"], parent_book, observed, READY_LAG)
+            except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+                wide_error = str(error)
+        if wide_error is not None:
+            result[wide_horizon.KEY] = {"status": "unavailable", "error": wide_error}
         if followup is not None:
             result["settlement_followup"] = followup
         try:
