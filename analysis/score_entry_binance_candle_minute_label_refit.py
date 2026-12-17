@@ -40,7 +40,7 @@ def read_quotes(task):
     return pd.Series(np.where(good, amounts, np.nan), index=requests.index), True
 
 
-def minute_labels(panel, held, terms):
+def minute_labels(panel, held, terms, *, archive_paths=None):
     windows = panel[["signal_at", "timestamp", "complete_at"]].drop_duplicates()
     if not (windows.timestamp.eq(windows.signal_at) & (windows.complete_at - windows.timestamp).eq(
             terms["hold_minutes"] * MINUTE)).all():
@@ -51,7 +51,7 @@ def minute_labels(panel, held, terms):
     candidate = panel.loc[panel.signal_at.isin(disjoint.signal_at)].copy()
     candidate["timestamp"] += delay
     candidate["complete_at"] += delay
-    paths = {path.stem for path in minute.CACHE.glob("*.zip")}
+    paths = {path.stem for path in minute.CACHE.glob("*.zip")} if archive_paths is None else archive_paths
     points = pd.concat([candidate[["contract"]].assign(stamp=stamps, field=field) for field, stamps in
                         (("entry", candidate.timestamp), ("exit", candidate.complete_at - MINUTE))])
     points = points.rename_axis("row").reset_index()
