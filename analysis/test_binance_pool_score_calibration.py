@@ -44,6 +44,22 @@ class PoolScoreCalibrationTest(unittest.TestCase):
         self.assertFalse(any(2 in indices for review, _, indices in checked if review == pd.Timestamp("2026-01-05")))
         self.assertTrue(all(record["fit_boundary"] < record["first_forecast"] for record in chronology))
 
+    def test_extension_needs_no_labels_from_its_own_calendar(self):
+        offered = replay.anchor(pd.DataFrame({"signal_at": [pd.Timestamp("2026-01-08")],
+            "cohort": "extension", "verdict": "SHORT", "disagreement": False, "market_regime": "down",
+            "price_up_probability": .28, "price_down_probability": .62, "probability": .50}))
+        history = offered.assign(signal_at=pd.Timestamp("2026-01-04"), complete_at=pd.Timestamp("2026-01-04T04:05"),
+                                 price_sign=-1., direction_hit=True, funded_win=True, cohort="training")
+
+        def inspect(prior, forecasts, probability, target, review, *, contextual):
+            self.assertEqual(prior.cohort.tolist(), ["training"])
+            return forecasts[probability], False
+
+        with patch.object(replay, "calibrate", side_effect=inspect):
+            forecasts, chronology = replay.walk(offered, history=history)
+        self.assertEqual(chronology[0]["sources"], ["training"])
+        self.assertEqual(forecasts[replay.CONTEXT].verdict.tolist(), ["SHORT"])
+
 
 if __name__ == "__main__":
     unittest.main()

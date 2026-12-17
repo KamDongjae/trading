@@ -50,11 +50,13 @@ def closed_panel(held, market):
     return panel, STUDY.proof_hash(cross.RECORD(dates, REF.WINDOW))
 
 
-def full_features(held, market):
-    windows = held[REF.CLOCK]
-    tapes = STUDY.FRESH.score_features(windows.iloc[:0].assign(contract=""), windows, since=REF.START,
-                                      supplemental=cross.measurements)
-    inputs = cross.design(tapes, market).set_index(REF.KEYS)[list(cross.FEATURES)]
+def full_features(held, market, *, panel=None):
+    if panel is None:
+        windows = held[REF.CLOCK]
+        tapes = STUDY.FRESH.score_features(windows.iloc[:0].assign(contract=""), windows, since=REF.START,
+                                           supplemental=cross.measurements)
+        panel = cross.design(tapes, market)
+    inputs = panel.set_index(REF.KEYS)[list(cross.FEATURES)]
     selected = held[[*REF.CLOCK, "cohort", "contract", "ticker"]].join(inputs, on=REF.KEYS, validate="one_to_one")
     if not pd.MultiIndex.from_frame(selected[REF.KEYS]).isin(inputs.index).all():
         raise ValueError("Every fixed evaluation contract needs its original closed-hour context")

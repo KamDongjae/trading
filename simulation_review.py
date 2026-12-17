@@ -665,7 +665,8 @@ def direction_research_evidence(calibrated):
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
-                    "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration"):
+                    "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
+                    "pool_down_short_followup"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -844,7 +845,7 @@ def compact_paper_decision(paper, *, short=False):
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
-                "paired_model_pool", "pool_score_calibration"):
+                "paired_model_pool", "pool_score_calibration", "pool_down_short_followup"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -6062,6 +6063,45 @@ def paired_direction_snapshot(directory, parent, study):
         return {"source": source, "status": "not_available"}
 
 
+def pool_down_short_followup_snapshot(directory, parent):
+    name = "score_entry_binance_candle_pool_down_short_followup.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        plan, evidence = report["plan"], report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        original = "score_entry_binance_candle_pool_score_calibration.json"
+        original_book = "score_entry_binance_candle_parallel_regime_confirmation.json"
+        clocks = plan["clocks"]
+        if (any(report[key] != parent[key] for key in terms)
+                or any(report["sources"][file] != sha256((directory / file).read_bytes()).hexdigest()
+                       for file in (original, original_book))
+                or digest(plan) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or any(row["market_regime"] != "down" or row["signal_at"] <= report["quarter_fit_before_kst"]
+                       or row["complete_at"] >= report["followup_cutoff_kst"] for row in clocks)
+                or any(left["complete_at"] > right["timestamp"] for left, right in zip(clocks, clocks[1:]))
+                or any(row["first_forecast"] <= row["fit_boundary"] or (row["latest_training_receipt"]
+                       and row["latest_training_receipt"] >= row["fit_boundary"]) for row in report["fit_chronology"])):
+            return {"source": source, "status": "source_mismatch"}
+        results = {}
+        for label, item in evidence.items():
+            proof = item["confirmation"]
+            matched = proof["matched_trade_count_and_cost"]
+            results[label] = {"short_offers": item["short_offers"], "missing_at_55": item["missing_at_55"],
+                              "highest_score": item["highest_score"],
+                              "below_55_diagnostic": {key: item["below_55_diagnostic"][key] for key in ("n", "wins", "price_hits", "sum_net_pct")},
+                              **{key: proof["funded"][key] for key in ("n", "wins", "sum_net_pct")},
+                              "matched_n": matched["positions_per_arm"], "matched_net_delta": matched["net_delta_pct_points"],
+                              "matched_losses_avoided": matched["losses_avoided"], "passes": proof["passes"],
+                              "failed_checks": proof["failed_checks"]}
+        return {"source": source, "status": report["status"], "inventory": report["inventory"], "down_short": results}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -6257,6 +6297,7 @@ def cross_section_direction_snapshot(root, paper):
                 "consensus_error": paired_direction_snapshot(directory, report, "consensus_error"),
                 "paired_model_pool": paired_direction_snapshot(directory, report, "paired_model_pool"),
                 "pool_score_calibration": paired_direction_snapshot(directory, report, "pool_score_calibration"),
+                "pool_down_short_followup": pool_down_short_followup_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

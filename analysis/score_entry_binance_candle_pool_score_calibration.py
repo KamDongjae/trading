@@ -80,14 +80,15 @@ def rate(offered, correct, clearance):
                           conditional_correct=correct, conditional_clearance=clearance)
 
 
-def walk(book, *, excluded=None):
+def walk(book, *, excluded=None, history=None):
     boundary = (book.signal_at - pd.Timedelta(nanoseconds=1)).dt.to_period("W-SUN").dt.start_time
-    available = book.complete_at + PARENT.policy.READY_LAG
+    reference = book if history is None else history
+    available = reference.complete_at + PARENT.policy.READY_LAG
     partitions = {name: [] for name in METHODS}
     chronology = []
-    allowed = book.cohort.ne(excluded)
+    allowed = reference.cohort.ne(excluded)
     for review, offered in book.groupby(boundary, sort=True):
-        prior = book.loc[allowed & available.lt(review) & book.signal_at.ge(review - LOOKBACK)]
+        prior = reference.loc[allowed & available.lt(review) & reference.signal_at.ge(review - LOOKBACK)]
         price_labels = prior.loc[prior.price_sign.ne(0.)]
         cost_labels = price_labels.loc[price_labels.direction_hit]
         estimates, fitted = {}, {}
@@ -125,7 +126,7 @@ def evidence(raw, equal, predictions, calendar):
     return {"results": diagnostics, "six_hour_rules": sequential}
 
 
-def main():
+def source_book():
     parent, _, _, carry, terms, sources = pool.consensus.recovery.dissent.load_inputs()
     previous, digest = PARENT.archive.source_book(pool.OUT, terms)
     if (any(previous["sources"][name] != value for name, value in sources.items())
@@ -142,13 +143,18 @@ def main():
         raise ValueError("Every sealed selection needs the original exact four-hour receipts")
     equal = pool.consensus.lead.study.score_funded({EQUAL: equal}, raw)[EQUAL]
     equal = equal.assign(funded_win=equal.net_pct.gt(0.))
+    return raw, equal, terms, {**sources, pool.OUT.name: digest}
+
+
+def main():
+    raw, equal, terms, sources = source_book()
     with threadpool_limits(limits=1):
         cases = {calendar: walk(equal, excluded=calendar if calendar in RANK.CALENDARS else None)
                  for calendar in (RANK.COMBINED, *RANK.CALENDARS)}
     plan = {cal: {name: PARENT.CROSS.RECORD(rows.assign(fit_boundary=rows.fit_boundary.map(pd.Timestamp.isoformat)), FIELDS)
                   for name, rows in models.items()} for cal, (models, _) in cases.items()}
     report = {**terms, "status": "sealed_before_evaluation", "observed_at_kst": kst_now().isoformat(),
-              "sources": {**sources, pool.OUT.name: digest}, "plan": plan, "seal_sha256": PARENT.STUDY.proof_hash(plan),
+              "sources": sources, "plan": plan, "seal_sha256": PARENT.STUDY.proof_hash(plan),
               "settings": CONFIG, "scope": "Use the sealed equal directional blend and preserve its chosen long or short. Fit monotone "
               "probability calibrations for price direction and conditional cost clearance separately, and together with "
               "regime, side and original head disagreement. Exclude the full evaluated calendar and use only previously "

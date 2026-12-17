@@ -89,11 +89,11 @@ def load_models(held, parent, old, terms, sources, market):
     return joblib.load(BytesIO(material)), cached["sha256"]
 
 
-def score(held, offered, parent, fits, original, market):
+def score(held, offered, parent, fits, original, market, *, panel=None):
     # Rebuild both the original test contracts and the added ones through the same closed-hour feature pipeline.
     original_rows = held.assign(cohort="original")
     together = pd.concat([original_rows, offered], ignore_index=True)
-    supplied = labels.quarterly.full_features(together, market)
+    supplied = labels.quarterly.full_features(together, market, panel=panel)
     frozen = fits[REF.START.isoformat()][labels.HOURLY]
     raw, costs = parent["raw_models"]
     plans = {arm: [] for arm in ARMS}
