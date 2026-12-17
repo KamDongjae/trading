@@ -668,7 +668,7 @@ def direction_research_evidence(calibrated):
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
-                    "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay", "wide_horizon_followup"):
+                    "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay", "wide_horizon_followup", "wide_horizon_extension"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -848,9 +848,17 @@ def compact_paper_decision(paper, *, short=False):
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
                 "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay",
-                "wide_horizon_followup"):
+                "wide_horizon_followup", "wide_horizon_extension"):
         if study := cross.get(key):
             cross_summary[key] = study
+    if short and (extension := cross_summary.get("wide_horizon_extension")):
+        cross_summary["wide_horizon_extension"] = {
+            **pick(extension, ("source", "status", "reserved_clocks", "scored_clocks", "funding_coverage", "dynamic")),
+            "by_sample": {scope: {arm: pick(row, ("n", "wins", "sum_net_pct", "passes_deletions", "matched_passes"))
+                                  for arm, row in methods.items()}
+                          for scope, methods in extension.get("by_sample", {}).items()
+                          if scope not in ("first_half", "second_half")},
+        }
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
@@ -6299,6 +6307,63 @@ def wide_horizon_followup_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def wide_horizon_extension_snapshot(directory, parent):
+    name = "score_entry_binance_candle_wide_horizon_extension.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        plan, evidence = report["plan"], report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        fixed = read_json(directory / "score_entry_binance_candle_wide_horizon_reserved_extension.json")
+        nominee = read_json(directory / "score_entry_binance_candle_cross_section_fresh_holds.json")
+        if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
+                or digest(evidence) != report["evidence_sha256"] or digest(fixed["plan"]) != fixed["seal_sha256"]
+                or plan["clocks"] != fixed["plan"]["clocks"] or report["calendar_seal_sha256"] != fixed["seal_sha256"]
+                or report["nomination_revision"] != nominee["paper_revision"]
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
+                       for file, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        available = {row["signal_at"] for row in plan["clocks"]}
+        taken = set()
+        ids = [(row["signal_at"], row["contract"]) for row in plan["forecasts"]["registered"]]
+        for arm, rows in plan["forecasts"].items():
+            if [(row["signal_at"], row["contract"]) for row in rows] != ids:
+                return {"source": source, "status": "mismatched_nominations"}
+            for row in rows:
+                up, down = row["price_up_probability"], row["price_down_probability"]
+                if (row["signal_at"] not in available or row["verdict"] != ("LONG" if up >= down else "SHORT")
+                        or abs(row["signed_strength"] - (up - down)) >= 1.e-10 or not 0. <= row["probability"] <= max(up, down)):
+                    return {"source": source, "status": "invalid_scored_signal"}
+                if arm == "registered":
+                    taken.add(row["signal_at"])
+        walk = evidence["six_hour_rules"]
+        actions = walk["actions"]
+        if (len(actions) != walk["positions"]["paid"]["n"]
+                or any(row["signal_at"] not in available or row["sealed_review_at_kst"] >= row["signal_at"]
+                       or not report["score_floor"] <= row["cut"] <= row["probability"] for row in actions)
+                or any(left["complete_at"] > right["fill_at"] for left, right in zip(actions, actions[1:]))):
+            return {"source": source, "status": "mismatched_dynamic_settlement"}
+
+        def stats(row):
+            at_cut, matched = row["at_55"], row["matched_at_55"]
+            return {**{key: row[key] for key in ("scored", "exact", "price_hits", "higher_price_probability_matches_side")},
+                    **{key: at_cut["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "missing_at_55": at_cut["missing_receipts"], "passes_deletions": at_cut["passes_deletion_checks"],
+                    "matched_n": matched["trial"]["n"], "matched_passes": matched["passes"],
+                    "net_delta_pct_points": matched["net_delta_pct_points"], "losses_avoided": matched["losses_avoided"]}
+
+        return {"source": source, "status": report["status"], "reserved_clocks": len(available), "scored_clocks": len(taken),
+                "funding_coverage": {key: report["funding_coverage"][key] for key in ("required_contract_clocks", "new_exact", "reused_exact", "missing_exact")},
+                "by_sample": {name: {arm: stats(row) for arm, row in methods.items()} for name, methods in evidence["scopes"].items()},
+                "dynamic": {**{key: walk["positions"]["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                            "confirmed_transitions": sum(row["status"] == "confirmed" for row in walk["transitions"])}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6537,6 +6602,7 @@ def cross_section_direction_snapshot(root, paper):
                 "target_horizon_replay": target_horizon_snapshot(directory, report),
                 "wide_horizon_replay": wide_horizon_snapshot(directory, report),
                 "wide_horizon_followup": wide_horizon_followup_snapshot(directory, report),
+                "wide_horizon_extension": wide_horizon_extension_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

@@ -62,7 +62,8 @@ def read_history(directory, start, end, audit, symbols=None):
         funding_path = directory / f'binance_{ticker}_funding.csv'
         funding = pd.DataFrame(columns=['rate', 'mark'], index=pd.DatetimeIndex([]), dtype=float)
         if funding_path.is_file():
-            raw = read_csv(funding_path, audit)
+            # History batches can overlap. Count identical copies once and reject conflicting settlements.
+            raw = read_csv(funding_path, audit).drop_duplicates()
             timestamps = pd.to_datetime(raw['ts_kst'], format='mixed')
             rates = pd.to_numeric(raw['funding_rate'], errors='coerce').to_numpy()
             mark = raw['mark_price'] if 'mark_price' in raw else pd.Series(np.nan, index=raw.index)
@@ -116,8 +117,9 @@ def funding_cost(funding, entry_at, expiry_at, stop_at, stop_kind, entry_fill, m
     prior = np.searchsorted(stamps, entries, side='left') - 1
     following = np.searchsorted(stamps, expiries, side='right')
     bracketed = (prior >= 0) & (following < len(stamps))
+    confirmed_at = np.full(len(entries), np.datetime64('NaT'), dtype='datetime64[ns]')
     if len(stamps) < 2:
-        return np.full(len(entries), np.nan), np.zeros(len(entries), dtype=bool)
+        return np.full(len(entries), np.nan), np.zeros(len(entries), dtype=bool), confirmed_at
     # Bound gaps only across the history needed by this position. Do not fill missing events with zeros.
     gaps = prefix_sum(np.diff(stamps) > max_gap.value)
     covered = bracketed & (gaps[following.clip(0, len(stamps) - 1)] == gaps[prior.clip(0)])
@@ -132,8 +134,10 @@ def funding_cost(funding, entry_at, expiry_at, stop_at, stop_kind, entry_fill, m
     paid = np.where(good_marks, funding['rate'].to_numpy() * marks, 0.)
     sums, costs, missing = map(prefix_sum, (paid, paid.clip(min=0), ~good_marks))
     result = (sums[first_uncertain] - sums[begin] + costs[final] - costs[first_uncertain]) / entry_fill
-    result[~covered | (missing[final] != missing[begin])] = np.nan
-    return result, final > first_uncertain
+    complete = covered & (missing[final] == missing[begin])
+    result[~complete] = np.nan
+    confirmed_at[complete] = stamps[following[complete]].view('datetime64[ns]')
+    return result, final > first_uncertain, confirmed_at
 
 
 def trade_outcomes(history, signal_times, cfg):
@@ -142,6 +146,7 @@ def trade_outcomes(history, signal_times, cfg):
     output = pd.DataFrame(np.nan, index=times, columns=OUTCOMES)
     output['entry_at'] = times + (cfg.delay_hours + 1) * HOUR
     output['expiry_at'] = output['entry_at'] + cfg.hold_hours * HOUR
+    output['label_observed_at'] = pd.NaT
     output['exit_observed_at'] = output['expiry_at']
     output['stop_kind'] = 'expiry'
     output['funding_uncertain'] = False
@@ -149,8 +154,9 @@ def trade_outcomes(history, signal_times, cfg):
     close = bars['close']
     old_price = close.reindex(times).to_numpy()
     later_price = close.reindex(times + cf.H * HOUR).to_numpy()
+    valid_prices = (old_price > 0) & (later_price > 0) & np.isfinite(old_price) & np.isfinite(later_price)
     output['relative_price'] = np.divide(later_price, old_price,
-                                         out=np.full(len(times), np.nan), where=old_price > 0) - 1
+                                         out=np.full(len(times), np.nan), where=valid_prices) - 1
     start = bars.index.get_indexer(output['entry_at'])
     has_window = (start >= 0) & (start + cfg.hold_hours < len(bars))
     if not has_window.any():
@@ -179,8 +185,8 @@ def trade_outcomes(history, signal_times, cfg):
     exit_base = np.where(gaps, opening[hit_at], np.where(hit, stop, terminal))
     exit_fill = exit_base * (1 - slip)
     expiry = bars.index[begin + cfg.hold_hours]
-    funding, uncertain = funding_cost(history.funding, bars.index[begin], expiry, exit_at, stop_kind,
-                                      entry_fill, cfg.max_funding_gap_hours * HOUR)
+    funding, uncertain, confirmed_at = funding_cost(history.funding, bars.index[begin], expiry, exit_at, stop_kind,
+                                                    entry_fill, cfg.max_funding_gap_hours * HOUR)
     raw = exit_base / entry - 1
     filled = exit_fill / entry_fill - 1
     fees = fee * (1 + exit_fill / entry_fill)
@@ -188,6 +194,8 @@ def trade_outcomes(history, signal_times, cfg):
     output.loc[valid_times, list(OUTCOMES[1:])] = np.column_stack((
         terminal / entry - 1, raw, raw - filled, fees, funding, filled - fees - funding, entry_fill, exit_fill))
     output.loc[valid_times, 'exit_observed_at'] = exit_at + pd.to_timedelta((stop_kind == 'intrabar').astype(int), unit='h')
+    legacy_observed_at = (valid_times + (cf.H + 1) * HOUR).to_numpy(dtype='datetime64[ns]')
+    output.loc[valid_times, 'label_observed_at'] = np.maximum(confirmed_at, legacy_observed_at)
     output.loc[valid_times, 'stop_kind'] = stop_kind
     output.loc[valid_times, 'funding_uncertain'] = uncertain
     return output
@@ -247,17 +255,16 @@ def score_fold(train, test, cfg):
 
 
 def fold_bounds(rows, start, cfg):
-    maturity_hours = max(cf.H + 1, cfg.delay_hours + 1 + cfg.hold_hours)
-    mature_at = rows['ts'] + maturity_hours * HOUR
     cutoff = start - cfg.embargo_hours * HOUR
-    train = rows.loc[rows['ts'].ge(start - pd.Timedelta(days=cfg.train_days)) & mature_at.lt(cutoff)]
-    valid = np.isfinite(train[['relative_price', 'absolute_price', 'net_return']]).all(axis=1)
+    train = rows.loc[rows['ts'].ge(start - pd.Timedelta(days=cfg.train_days)) & rows['ts'].lt(cutoff)]
+    valid = (train['label_observed_at'].lt(cutoff) &
+             np.isfinite(train[['relative_price', 'absolute_price', 'net_return']]).all(axis=1))
     train = train.loc[valid.groupby(train['ts']).transform('all')]
     train = train.loc[cf._sample_hours(train['ts'].dt.hour, train['ts'].dt.dayofyear, cfg.train_stride)]
     days = train['ts'].dt.normalize().nunique()
     if len(train) < cfg.min_train_rows or days < cfg.min_train_days:
         raise ValueError(f'{start}: common matured training data is too short ({len(train)} rows, {days} days)')
-    return train, train['ts'].max() + maturity_hours * HOUR, cutoff
+    return train, train['label_observed_at'].max(), cutoff
 
 
 def walk_forward(rows, evaluation_clocks, cfg):
@@ -284,7 +291,7 @@ def select_trades(scores, outcomes, count):
             raise ValueError('Not enough candidates for the same top-K at every sampled clock')
         execution = outcomes.loc[top.index, [*OUTCOMES, 'entry_at', 'expiry_at', 'exit_observed_at',
                                               'stop_kind', 'funding_uncertain']]
-        missing = execution['net_return'].isna()
+        missing = ~np.isfinite(execution['net_return'])
         if missing.any():
             item = top.loc[missing, ['ts', 'ticker']].iloc[0]
             raise ValueError(f"{name}: selected {item['ticker']} at {item['ts']} has an incomplete price/funding path")
@@ -340,9 +347,10 @@ def summarize(trades, equity):
     data = pd.concat([trades, trades.assign(regime='all')])
     data = data.assign(win=data['net_return'].gt(0), stopped=data['stop_kind'].ne('expiry'),
                        holding_hours=(data['exit_observed_at'] - data['entry_at']) / HOUR)
-    grouped = data.groupby(['model', 'regime'])[['net_return', 'win', 'stopped', 'fees', 'funding_cost',
-                                                 'slippage_cost', 'holding_hours']]
-    summary = grouped.mean().rename(columns={'net_return': 'mean_net', 'win': 'win_rate', 'stopped': 'stop_rate'})
+    grouped = data.groupby(['model', 'regime'])
+    metrics = ['net_return', 'win', 'stopped', 'fees', 'funding_cost', 'slippage_cost', 'holding_hours']
+    summary = grouped[metrics].mean().rename(
+        columns={'net_return': 'mean_net', 'win': 'win_rate', 'stopped': 'stop_rate'})
     summary['trades'] = grouped.size()
     summary['median_net'] = grouped['net_return'].median()
     for name, path in equity.groupby('model'):
@@ -356,6 +364,8 @@ def run(cfg):
     start = cfg.eval_start - pd.Timedelta(days=cfg.train_days + 10)
     end = cfg.eval_end + (max(cf.H, cfg.hold_hours) + cfg.delay_hours + 2) * HOUR
     hashes = {}
+    code_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in (Path(__file__), Path(cf.__file__), Path(cf.pm.__file__))}
     histories = read_history(cfg.history, start, end, hashes, cfg.symbols)
     # The cohort grid is on delayed entries at UTC midnight. Subtract close and execution delay for signal clocks.
     offset = (cfg.delay_hours + 1) * HOUR
@@ -387,8 +397,7 @@ def run(cfg):
                         ('paired_comparisons', paired_returns(trades, cfg.bootstrap_samples))):
         frame.to_csv(cfg.out / f'{name}.csv', index=False)
     audit = dict(settings=vars(cfg), inputs_sha256=hashes, features={'legacy': cf.BASE_FEATURES, 'v2': cf.FEATURES},
-                 code_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                              for p in (Path(__file__), Path(cf.__file__), Path(cf.pm.__file__))},
+                 code_sha256=code_hashes,
                  versions=dict(python=sys.version.split()[0], numpy=np.__version__, pandas=pd.__version__,
                                sklearn=sklearn.__version__), expected_clocks=len(expected), evaluated_clocks=len(available),
                  missing_clocks=list(missing), rows=len(candidates), trades_per_model=len(available) * cfg.top_k)
@@ -399,6 +408,7 @@ def run(cfg):
         table.append(f'| {row.model} | {row.trades} | {row.win_rate:.2%} | {row.mean_net:.3%} | '
                      f'{row.portfolio_return:.2%} | {row.hourly_max_drawdown:.2%} |')
     notes = (
+        '합성 자료로 실행 경로를 검증한 결과입니다.' if cfg.synthetic_data else '로컬 시장 자료로 실행한 결과입니다.',
         f'평가 시각 {len(available)}/{len(expected)}개. 보유 {cfg.hold_hours}시간, 진입 지연 {cfg.delay_hours}시간, '
         f'손절 {cfg.stop_pct:g}%, 편도 수수료 {cfg.fee_bps:g}bp, 편도 슬리피지 {cfg.slippage_bps:g}bp.',
         '워크포워드 1배 동일 비중 비교입니다. 장세는 신호 시점 BTC 직전 24시간 수익률로 구분합니다.',
@@ -428,13 +438,14 @@ def parse_args(argv=None):
                           ('regime-threshold-pct', 1.), ('max-funding-gap-hours', 9.)):
         parser.add_argument(f'--{name}', type=float, default=default)
     parser.add_argument('--allow-partial-calendar', action='store_true')
+    parser.add_argument('--synthetic-data', action='store_true', help='Mark synthetic input in the report')
     cfg = parser.parse_args(argv)
     if cfg.symbols:
         cfg.symbols = sorted({ticker.strip().upper() for ticker in cfg.symbols.split(',') if ticker.strip()})
     cfg.out = cfg.out.resolve()
     cfg.history = cfg.history.resolve()
-    if cfg.out.is_relative_to(ROOT) or any((parent / '.git').exists() for parent in cfg.out.parents):
-        parser.error('--out must be outside the trading/Git workspace')
+    if cfg.out.is_relative_to(ROOT) or cfg.out.is_relative_to(cfg.history):
+        parser.error('--out must be outside the trading repository and the input history folder')
     ints = [value for value in vars(cfg).values() if type(value) is int]
     floats = [value for value in vars(cfg).values() if type(value) is float]
     if (min(ints) < 1 or not all(np.isfinite(floats)) or min(floats) < 0 or cfg.eval_start >= cfg.eval_end
