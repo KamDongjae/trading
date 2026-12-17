@@ -665,7 +665,7 @@ def direction_research_evidence(calibrated):
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
-                    "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool"):
+                    "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -844,7 +844,7 @@ def compact_paper_decision(paper, *, short=False):
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
-                "paired_model_pool"):
+                "paired_model_pool", "pool_score_calibration"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -6008,6 +6008,7 @@ def paired_direction_snapshot(directory, parent, study):
     reference, fit, scopes = {
         "consensus_error": ("market_lead_lag", "fit_correction", ("unanimous_input",)),
         "paired_model_pool": ("parallel_regime_confirmation", "fitted_pooled", ("all", "disagreement")),
+        "pool_score_calibration": ("paired_model_pool", "fitted_pooled", ("all", "down_short")),
     }[study]
     try:
         report = read_json(directory / name)
@@ -6027,11 +6028,15 @@ def paired_direction_snapshot(directory, parent, study):
         def metrics(row):
             paid = row["admitted_at_55"]
             comparison = row["registered_volume_diagnostic"]
+            at_cut = row.get("matched_at_55_vs_equal_price_pool", {})
             return {"price_hits": row["actual_direction_hits"], "nominees": row["nominees"],
                     **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
                     "matched_n": comparison["trial"]["n"], "net_delta_pct_points": comparison["net_delta_pct_points"],
                     "losses_avoided": comparison["losses_avoided"], "matched_passes": comparison["passes"],
-                    **({"price_brier_nonflat": row["price_brier_nonflat"]} if study == "paired_model_pool" else {})}
+                    **({"price_brier_nonflat": row["price_brier_nonflat"]} if study != "consensus_error" else {}),
+                    **({"matched_at_55_vs_equal_pool": {"n": at_cut["trial"]["n"], "passes": at_cut["passes"],
+                         "net_delta_pct_points": at_cut["net_delta_pct_points"], "losses_avoided": at_cut["losses_avoided"]}}
+                       if study == "pool_score_calibration" else {})}
 
         replays = {}
         for calendar in ("chronological_2026", "primary_2026", "other_calendars"):
@@ -6251,6 +6256,7 @@ def cross_section_direction_snapshot(root, paper):
                 "direction_recovery": direction_recovery_snapshot(directory, report),
                 "consensus_error": paired_direction_snapshot(directory, report, "consensus_error"),
                 "paired_model_pool": paired_direction_snapshot(directory, report, "paired_model_pool"),
+                "pool_score_calibration": paired_direction_snapshot(directory, report, "pool_score_calibration"),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
