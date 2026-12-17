@@ -77,7 +77,7 @@ def matched_trade_outcomes(rows, trial_cut=TARGET):
             "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
 
 
-def proof(rows, cut):
+def proof(rows, cut, *, diagnostics=False):
     admitted = disjoint_entries([row for row in rows if row["probability"] >= cut])
     verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None
                 and row.get("fixed_price_sign", row["price_sign"]) is not None]
@@ -98,15 +98,23 @@ def proof(rows, cut):
     realized_scores = pd.DataFrame([row for row in score_cohort if row["trial_net"] is not None],
                                    columns=["probability", "trial_net", "verdict"]).rename(columns={"trial_net": "net_pct"})
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
-    passes = (enough and paid["meets_55_and_positive_net_in_this_sample"] and trimmed["meets_55_and_positive_net_in_this_sample"]
-              and all(item["meets_55_and_positive_net_in_this_sample"] for item in omitted.values())
-              and price_gain >= 0 and ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.
-              and all(item["net_delta_pct_points"] > 0. and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()))
+    checks = {
+        "sufficient_settled_and_matched_trades": enough,
+        "win_rate_and_profit": paid["meets_55_and_positive_net_in_this_sample"],
+        "without_best_trade": trimmed["meets_55_and_positive_net_in_this_sample"],
+        "each_month_omission": all(item["meets_55_and_positive_net_in_this_sample"] for item in omitted.values()),
+        "price_direction_not_worse": price_gain >= 0,
+        "order_of_winners_and_losses": ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.,
+        "equal_count_each_month_omission": all(item["positions_per_arm"] > 0 and item["net_delta_pct_points"] > 0.
+                                               and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()),
+    }
     return {"enough_evidence": bool(enough), "admitted_clocks": len(admitted), "verified_clocks": len(verified),
             "verified_trade_months": len(months), "funded": paid, "funded_without_best_trade": trimmed,
             "funded_omit_each_entry_month": omitted,
             "extra_correct_price_directions_on_same_clocks": price_gain, "score_order": ordering,
-            "matched_trade_count_and_cost": matched, "passes": bool(passes)}
+            "matched_trade_count_and_cost": matched,
+            **({"failed_checks": [name for name, passed in checks.items() if not passed]} if diagnostics else {}),
+            "passes": all(checks.values())}
 
 
 def recent_performance(returns):
@@ -130,7 +138,7 @@ def next_state(rows, previous, checked, *, cuts=CUTS):
     cut = previous.get("cut")
     if cut is not None and previous["status"] not in FAILED_STATES:
         expected = [row for row in rows if row["signal_at"] > previous["selected_at_kst"]]
-        forward = proof(expected, cut)
+        forward = proof(expected, cut, diagnostics=True)
         status = "awaiting_confirmation"
         if forward["enough_evidence"]:
             status = "confirmed" if forward["passes"] else "confirmation_failed"
@@ -145,13 +153,19 @@ def next_state(rows, previous, checked, *, cuts=CUTS):
             result["confirmed_at_kst"] = checked.isoformat()
         return result
     recent = [row for row in rows if row["signal_at"] >= (checked - LOOKBACK).isoformat()]
-    training = [(cut, proof(recent, cut)) for cut in cuts]
+    training = [(cut, proof(recent, cut, diagnostics=True)) for cut in cuts]
     candidates = [(min(item["net_delta_pct_points"] for item in evidence["matched_trade_count_and_cost"]["omit_each_month"].values()),
                    evidence["verified_clocks"], -cut, evidence) for cut, evidence in training if evidence["passes"]]
     if not candidates:
         scorable = disjoint_entries([row for row in recent if row.get("score_valid", True)])
         return {"status": "awaiting_training", "cut": None,
-                "settled_training_clocks": sum(row["trial_net"] is not None and row["price_sign"] is not None for row in scorable)}
+                "settled_training_clocks": sum(row["trial_net"] is not None and row["price_sign"] is not None for row in scorable),
+                "training_reason": "performance_checks_failed" if any(item["enough_evidence"] for _, item in training)
+                else "insufficient_settled_and_matched_trades",
+                "cut_evidence": {f"{cutoff:.3f}": {
+                    **{key: item[key] for key in ("admitted_clocks", "verified_clocks", "verified_trade_months", "failed_checks")},
+                    "matched_positions_per_arm": item["matched_trade_count_and_cost"]["positions_per_arm"]}
+                    for cutoff, item in training}}
     _, _, negative_cut, evidence = max(candidates, key=lambda candidate: candidate[:3])
     return {"status": "awaiting_confirmation", "cut": -negative_cut, "selected_at_kst": checked.isoformat(), "training": evidence}
 

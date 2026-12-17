@@ -128,6 +128,36 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertEqual(compared["missing_matched_funding_clocks_by_month"], {"2026-04": 1})
         self.assertEqual(compared["positions_per_arm"], 8)
 
+    def test_training_distinguishes_sample_shortage_from_failed_performance(self):
+        observed = pd.Timestamp("2026-06-10T12:02:00")
+        rows = observations(("2026-04", "2026-05", "2026-06"), False)
+        short = policy.next_state(rows[:4], {}, observed)
+        self.assertEqual(short["training_reason"], "insufficient_settled_and_matched_trades")
+        self.assertEqual(short["cut_evidence"]["0.550"]["verified_clocks"], 4)
+        failed = policy.next_state(rows, {}, observed)
+        self.assertEqual(failed["training_reason"], "performance_checks_failed")
+        self.assertIn("win_rate_and_profit", failed["cut_evidence"]["0.550"]["failed_checks"])
+        self.assertEqual(failed["cut_evidence"]["0.550"]["matched_positions_per_arm"], 12)
+        self.assertIsNone(failed["cut"])
+
+    def test_live_readiness_keeps_unsettled_and_missing_qualifying_clocks_separate(self):
+        def nominee(hour, score, net, supported=True):
+            signal = pd.Timestamp(f"2026-06-01T{hour:02d}:00:00")
+            fill = signal + pd.Timedelta(minutes=5)
+            return {"signal_at": signal.isoformat(), "fill_at": fill.isoformat(),
+                    "complete_at": (fill + pd.Timedelta(hours=4)).isoformat(), "probability": score,
+                    "trial_net": net, "price_sign": 1 if net is not None else None, "score_valid": supported}
+
+        rows = [nominee(1, .56, None), nominee(2, .59, 3.), nominee(6, .56, 2.), nominee(7, .56, 3.),
+                nominee(10, .55, None), nominee(11, 0., None, False)]
+        found = cross_paper.adaptive_readiness(rows, pd.Timestamp("2026-06-01T12:00:00"))
+        self.assertEqual(found["published_nominations"], 6)
+        self.assertEqual(found["with_funded_score"], 5)
+        self.assertEqual(found["at_55_nonoverlapping"], 3)
+        self.assertEqual(found["at_55_awaiting_maturity"], 1)
+        self.assertEqual(found["at_55_missing_receipts"], 1)
+        self.assertEqual(found["at_55_exact_settlements"], 1)
+
     def test_same_side_alternatives_use_each_contracts_traded_price_direction(self):
         sample = observations(("2026-04",), True)[:2]
         for row in sample:

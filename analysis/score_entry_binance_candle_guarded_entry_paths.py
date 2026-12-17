@@ -1,5 +1,6 @@
 """Audit losses on the already selected four-hour cost-consensus entries."""
 
+import argparse
 from hashlib import sha256
 import json
 
@@ -17,6 +18,8 @@ EARLY, STOP = protection.EARLY, protection.STOP
 OUT = clearance.OUT.with_stem("score_entry_binance_candle_guarded_entry_paths")
 CACHE = OUT.parent / ".cache/binance_guarded_entry_path_events.json"
 RECIPES = {key: protection.RECIPES[key] for key in (EARLY.FIXED, "resting_stop_8", "closed_3_of_5_below_minus_8")}
+PROFIT_RECIPES = {EARLY.FIXED: {}, "take_5": EARLY.POLICIES["take_5"], "take_6": {"take": 6.},
+                  "paper_trailing": protection.exits.trailing.POLICIES["paper_trailing"]}
 KEYS = REF.KEYS
 ENTRY_FIELDS = [*REF.CLOCK, "ticker", "contract", "verdict", "probability", "signed_strength", "net_pct", "price_sign"]
 
@@ -87,32 +90,35 @@ def evaluate(cohort, variants, paths):
     return {"booked": len(cohort), "comparisons": report, "traded_paths": details}
 
 
-def main():
+def main(*, profit=False):
     booked, terms, sources = load_book()
+    output = OUT.with_stem(f"{OUT.stem}_profit") if profit else OUT
+    recipes = PROFIT_RECIPES if profit else RECIPES
+    simulator = protection.exits.trailing.simulate if profit else protection.simulate
     plan = {name: clearance.ordered.refit.cross.RECORD(group, ENTRY_FIELDS)
             for name, group in booked.groupby("cohort")}
     sealed = {**terms, "status": "sealed_before_path_replay", "observed_at_kst": kst_now().isoformat(),
-              "sources": sources, "recipes": RECIPES, "plan": plan, "seal_sha256": STUDY.proof_hash(plan)}
-    if OUT.is_file():
-        previous = json.loads(OUT.read_bytes())
+              "sources": sources, "recipes": recipes, "plan": plan, "seal_sha256": STUDY.proof_hash(plan)}
+    if output.is_file():
+        previous = json.loads(output.read_bytes())
         if any(previous[key] != sealed[key] for key in (*terms, "sources", "recipes", "plan", "seal_sha256")):
             raise ValueError("Keep the original nominees, receipts and fixed exit tests unchanged")
         sealed["observed_at_kst"] = previous["observed_at_kst"]
     else:
-        write_json(OUT, sealed)
+        write_json(output, sealed)
     observed = pd.Timestamp(sealed["observed_at_kst"])
     paths, coverage = STOP.brackets.minute_paths(booked, observed=observed)
     protection.seed_funding(booked, paths, observed, cache=CACHE)
     verified, payments, errors = protection.exits.verify_funding(booked, paths, observed, CACHE)
     results, audited = EARLY.funded_exits(verified.dropna(subset=["price_net_pct"]), paths, payments,
-                                          policies=RECIPES, simulator=protection.simulate)
+                                          policies=recipes, simulator=simulator)
     evidence = {name: evaluate(rows, results, paths) for name, rows in audited.groupby("cohort")}
     complete = len(audited) == len(booked) and not errors
-    write_json(OUT, {**sealed, "status": "historical_validation" if complete else "incomplete_pricing",
+    write_json(output, {**sealed, "status": "historical_validation" if complete else "incomplete_pricing",
         "minute_quote_coverage": coverage, "funding_errors": errors, "audited_positions": len(audited),
         "evidence": evidence, "evidence_sha256": STUDY.proof_hash(evidence),
         "scope": "Reproduce every archived cost-consensus entry and its funded four-hour close. Inspect the path of "
-                 "traded minute closes after entry. Compare the two existing eight-point exits on identical entries, "
+                 "traded minute closes after entry. Compare the fixed exit rules on identical entries, "
                  "sizing, fees and four-hour booking slots. Early exit outcomes are a separate diagnostic; the fixed 4h "
                  "price direction and win rates use the original contractual horizon. Treat funding timing conservatively."})
     for calendar, review in evidence.items():
@@ -125,4 +131,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profit", action="store_true", help="Replay the fixed take-profit and paper trailing exits")
+    main(profit=parser.parse_args().profit)
