@@ -669,7 +669,8 @@ def direction_research_evidence(calibrated):
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
                     "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay", "wide_horizon_followup", "wide_horizon_extension",
-                    "wide_horizon_vintage", "wide_vintage_calibration", "wide_clock_offsets", "wide_joint_outcomes", "wide_consensus_contracts"):
+                    "wide_horizon_vintage", "wide_vintage_calibration", "wide_clock_offsets", "wide_joint_outcomes", "wide_consensus_contracts",
+                    "wide_payoff_direction"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -861,7 +862,7 @@ def compact_paper_decision(paper, *, short=False):
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
                 "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay",
                 "wide_horizon_followup", "wide_horizon_extension", "wide_horizon_vintage", "wide_vintage_calibration", "wide_clock_offsets",
-                "wide_joint_outcomes", "wide_consensus_contracts"):
+                "wide_joint_outcomes", "wide_consensus_contracts", "wide_payoff_direction"):
         if study := cross.get(key):
             cross_summary[key] = study
     if short and (extension := cross_summary.get("wide_horizon_extension")):
@@ -898,6 +899,11 @@ def compact_paper_decision(paper, *, short=False):
             **pick(contracts, ("source", "status", "scoring", "quote_coverage", "priced_options_upper_bound", "direction_ceiling",
                                "adaptive_admissions")),
             "comparisons": pick(contracts.get("comparisons", {}), ("all", "first_half", "second_half")),
+        }
+    if short and (weighted := cross_summary.get("wide_payoff_direction")):
+        cross_summary["wide_payoff_direction"] = {
+            **pick(weighted, ("source", "status", "fit", "adaptive_admissions")),
+            "outcomes": pick(weighted.get("outcomes", {}), ("all", "unused_extension", "extension_paper_clock_offset")),
         }
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
@@ -6700,6 +6706,35 @@ def wide_consensus_contracts_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def wide_payoff_direction_snapshot(directory, parent):
+    name = "score_entry_binance_candle_wide_payoff_direction.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        fit, evidence = report["fit"], report["evidence"]
+        first_held = report["plan"]["wide_2025"][0]["signal_at"]
+        if (not fit["latest_24h_label_kst"] < fit["fit_before_kst"] <= fit["last_calibration_receipt_kst"] < first_held
+                or fit["calibration_positions"] <= 0 or fit["proxy_payoff_gap_90_pct_points"] <= 0.):
+            return {"source": source, "status": "source_mismatch"}
+        if error := wide_comparison_error(directory, parent, report, fit["fit_before_kst"], report["baseline_revision"]):
+            return {"source": source, "status": error}
+
+        def metrics(row):
+            return {**wide_comparison_metrics(row),
+                    **{key: row[key] for key in ("large_payoff_gap_wrong_directions", "payoff_gap_on_those_wrong_directions_pct_points",
+                                                  "original_admitted_clocks")}}
+
+        return {"source": source, "status": report["status"],
+                "fit": {key: fit[key] for key in ("rows", "clocks", "calibration_positions", "last_calibration_receipt_kst",
+                                                 "proxy_payoff_gap_90_pct_points")},
+                "outcomes": {scope: {arm: metrics(row) for arm, row in arms.items()} for scope, arms in evidence["outcomes"].items()},
+                "adaptive_admissions": {name: row["positions"]["paid"]["n"] for name, row in evidence["six_hour_rules"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6944,6 +6979,7 @@ def cross_section_direction_snapshot(root, paper):
                 "wide_clock_offsets": wide_clock_offsets_snapshot(directory, report),
                 "wide_joint_outcomes": wide_joint_outcomes_snapshot(directory, report),
                 "wide_consensus_contracts": wide_consensus_contracts_snapshot(directory, report),
+                "wide_payoff_direction": wide_payoff_direction_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
