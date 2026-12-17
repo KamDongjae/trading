@@ -662,7 +662,7 @@ def direction_research_evidence(calibrated):
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
-                    "market_rank_transfer"):
+                    "market_rank_transfer", "direction_recovery"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -802,7 +802,7 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
-                "rolling_score_reliability", "market_lead_lag", "market_rank_transfer"):
+                "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5902,6 +5902,61 @@ def market_rank_transfer_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def direction_recovery_snapshot(directory, parent):
+    name = "score_entry_binance_candle_direction_recovery.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        evidence = report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side",
+                 "entry_delay_minutes", "hold_minutes", "score_floor")
+        rank_source = "score_entry_binance_candle_market_rank_transfer.json"
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (rank_source not in report["sources"] or any(report[key] != parent[key] for key in terms)
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
+                       for file, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        archives = {}
+        funded_fields = ("n", "wins", "sum_net_pct")
+        adaptive = [evidence["operational_switch"]]
+        for book, row in evidence["books"].items():
+            selected = row["registered_at_55"]
+            half = row["half_volume_direction_calibration"]["attribution"]
+            candidate = row["both_reverse_scores_at_55"]
+            adaptive.append(row["earlier_other_book_and_later_confirmation"])
+            archives[book] = {"registered_at_55": {**{key: selected["funded"][key] for key in funded_fields},
+                                                  "price_hits": selected["actual_price_hits"],
+                                                  "hit_price_but_lost": selected["price_hit_but_lost"],
+                                                  "wrong_or_flat_price_and_loss": selected["outcome_stages"]["wrong_or_flat_price_and_loss"]},
+                              "half_volume": {**{key: half["funded"][key] for key in funded_fields},
+                                              "price_hits": half["actual_price_hits"],
+                                              "hit_price_but_lost": half["price_hit_but_lost"],
+                                              "wins_required_after_rescuing_all_price_hits": half["additional_wins_needed_after_rescue"]},
+                              "by_regime_and_side": {context: {"n": record["attribution"]["funded"]["n"],
+                                                              "price_hits": record["attribution"]["actual_price_hits"],
+                                                              "wins": record["attribution"]["funded"]["wins"],
+                                                              "both_sides_nonpositive": record["recovery_bound"]["both_paid_directions_nonpositive"]}
+                                                     for context, record in row["by_regime_and_side"].items()},
+                              "minimum_same_contract_repairs": row["same_contract_recovery_bound"][
+                                  "minimum_profitable_reversals_for_55_and_positive_net"],
+                              "both_paid_directions_nonpositive": row["same_contract_recovery_bound"][
+                                  "both_paid_directions_nonpositive"],
+                              "both_reverse_scores_at_55": {key: candidate["trial"][key] for key in funded_fields},
+                              "adaptive_admissions": adaptive[-1]["funded"]["n"]}
+        if any(len(walk["actions"]) != walk["funded"]["n"]
+               or any(not row["latest_confirmation_receipt_kst"] < row["review_at_kst"] < row["signal_at"]
+                      or not report["score_floor"] <= row["funded_score"] <= row["physical_side_probability"]
+                      for row in walk["actions"]) for walk in adaptive):
+            return {"source": source, "status": "invalid_validation_order"}
+        return {"source": source, "status": report["status"], "by_archive": archives,
+                "operational_admissions": evidence["operational_switch"]["funded"]["n"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -6093,6 +6148,7 @@ def cross_section_direction_snapshot(root, paper):
                 "rolling_score_reliability": rolling_score_reliability_snapshot(directory, report),
                 "market_lead_lag": market_lead_lag_snapshot(directory, report),
                 "market_rank_transfer": market_rank_transfer_snapshot(directory, report),
+                "direction_recovery": direction_recovery_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
