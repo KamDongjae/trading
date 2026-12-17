@@ -50,23 +50,27 @@ except NameError:
     _fallback_dir = os.getcwd()
 
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
-try:
-    os.makedirs(_ANDROID_PUBLIC_DIR, exist_ok=True)
-    # [2026-12-15] 서버·수집기와 같은 테스트 파일을 동시에 지우다 실패해 다른 폴더로 빠지지 않게(서버와 같은 수정)
-    _t = os.path.join(_ANDROID_PUBLIC_DIR, f".write_test_{os.getpid()}")
-    for _try in range(5):
-        try:
-            with open(_t, "w") as _f:
-                _f.write("ok")
-            os.remove(_t)
-            break
-        except OSError:
-            if _try == 4:
-                raise
-            time.sleep(0.5)
-    SCRIPT_DIR = _ANDROID_PUBLIC_DIR
-except Exception:
-    SCRIPT_DIR = _fallback_dir
+_BT_GATE_SELF_TEST = __name__ == "__main__" and sys.argv[1:2] == ['--test-bt-gate']
+if _BT_GATE_SELF_TEST:  # 로그 재생 시 쓰기 시험이나 명령 폴더 생성 없이 읽기만 한다.
+    SCRIPT_DIR = _ANDROID_PUBLIC_DIR if os.path.isdir(_ANDROID_PUBLIC_DIR) else _fallback_dir
+else:
+    try:
+        os.makedirs(_ANDROID_PUBLIC_DIR, exist_ok=True)
+        # [2026-12-15] 서버·수집기와 같은 테스트 파일을 동시에 지우다 실패해 다른 폴더로 빠지지 않게(서버와 같은 수정)
+        _t = os.path.join(_ANDROID_PUBLIC_DIR, f".write_test_{os.getpid()}")
+        for _try in range(5):
+            try:
+                with open(_t, "w") as _f:
+                    _f.write("ok")
+                os.remove(_t)
+                break
+            except OSError:
+                if _try == 4:
+                    raise
+                time.sleep(0.5)
+        SCRIPT_DIR = _ANDROID_PUBLIC_DIR
+    except Exception:
+        SCRIPT_DIR = _fallback_dir
 
 MARKET_SNAPSHOT = os.path.join(SCRIPT_DIR, "server_market.csv")
 MARKET_SNAPSHOT_UPBIT = os.path.join(SCRIPT_DIR, "server_market_upbit.csv")
@@ -80,6 +84,8 @@ HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")  # 서버가 �
 AUTO_ENTRY_FILE = os.path.join(SCRIPT_DIR, "auto_entry.json")  # [2026-11-21 추가] 자동진입 체크박스 상태(기기별)
 AUTO_ENTRY_LOG = os.path.join(SCRIPT_DIR, "auto_entry_log.csv")  # 자동진입 기록
 AUTO_BT_GATE_LOG = 'auto_entry_bt_gate.csv'
+AUTO_BT_GATE_LOG_ENABLED = True  # 일반 자동진입 직전 바이낸스 숏 참고 기록만 켜고 끈다.
+AUTO_BT_GATE_CSV = 'auto_bt_gate_log.csv'
 AUTO_ENTRY_USD = 30         # 자동진입 증거금($) 기본값 — 설정 창에서 바꿀 수 있음  [2026-11-22 수동] 200→30 (1년 백테스트 3배·48h·$30 추천값)
 AUTO_ENTRY_LEVERAGE = 3     # 자동진입 레버리지 기본값  [2026-11-22 수동] 10→3  [2026-12-05 사용자 요청] 3→5
 AUTO_ENTRY_LEVERAGE = 3     # [2026-12-07 사용자 요청] 5→3 (손실 토론: 5배 환산 시 숏 21% -30%↓·보유 중 52% -30% 도달, 롱 일괄 강제청산). 되돌리기: 5 + AUTO_ENTRY_LEV_MAX=0 또는 backups\20261207\trading_client.py
@@ -339,7 +345,8 @@ def save_filter_conditions(conditions):
         print(f"필터 조건식 저장 실패: {e}")
 
 
-os.makedirs(CMD_DIR, exist_ok=True)
+if not _BT_GATE_SELF_TEST:
+    os.makedirs(CMD_DIR, exist_ok=True)
 
 current_min_score = FALLBACK_MIN_SCORE
 pp_current_min_score = FALLBACK_PP_MIN_SCORE
@@ -511,6 +518,64 @@ def _write_bt_gate_diag(rec):
             print(f'bt_gate_diag_error: {type(exc).__name__}', file=sys.stderr)
 
 
+_BT_GATE_RECORD_FIELDS = (
+    'ts_kst', 'signal_ts', 'exchange', 'ticker', 'side',
+    'p_up', 'exp4', 'listing_days', 'short_score', 'model_atr_pct', 'short_cut_applied',
+    'ref_p_up_le_0_5', 'ref_exp4_le_-0_3', 'note',
+)
+_BT_GATE_RECORD_LOCK = threading.Lock()
+_bt_gate_record_seen = set()
+
+
+def _bt_gate_warn(exc):
+    try:
+        print(f'bt_gate_record_error: {type(exc).__name__}', file=sys.stderr)
+    except Exception:
+        pass  # 표준 오류 출력이 없어도 주문을 계속한다.
+
+
+def _bt_gate_record(item, ex, cut_applied):
+    """바이낸스 숏 주문 직전의 참고값만 기록한다. 진입 판정에는 사용하지 않는다."""
+    try:
+        if ex != 'binance' or str(item.get('side') or item.get('verdict')).upper() != 'SHORT':
+            return
+
+        def number(raw):
+            value = _f(raw, None)
+            return value if not isinstance(raw, bool) and value is not None and isfinite(value) else '미확인'
+
+        now = datetime.now(timezone(timedelta(hours=9)))
+        ticker = item['ticker']
+        signal_ts = str(item.get('signal_ts') or item.get('model_ts') or item.get('score_time') or '미확인')
+        if re.fullmatch(r'\d\d:\d\d:\d\d', signal_ts):  # 날짜 없는 서버 판정 시각은 자정 경계를 보정한다.
+            day = now.date()
+            if int(signal_ts[:2]) > now.hour + 12:
+                day -= timedelta(days=1)
+            signal_ts = f'{day} {signal_ts}'
+        key = (ticker, signal_ts)
+        p_up, exp4 = number(item.get('p_up')), number(item.get('exp4'))
+        row = (
+            now.strftime('%Y-%m-%d %H:%M:%S'), signal_ts, ex, ticker, 'SHORT',
+            p_up, exp4, number(item.get('listing_days')), number(item.get('short_score')),
+            number(item.get('model_atr_pct')), number(cut_applied),
+            '미확인' if p_up == '미확인' else int(p_up <= 0.5),
+            '미확인' if exp4 == '미확인' else int(exp4 <= -0.3), 'reference_only',
+        )
+        path = os.path.join(os.path.dirname(AUTO_ENTRY_LOG), AUTO_BT_GATE_CSV)
+        with _BT_GATE_RECORD_LOCK:
+            if key in _bt_gate_record_seen:
+                return
+            exists = os.path.exists(path)
+            with open(path, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                if not exists:
+                    writer.writerow(_BT_GATE_RECORD_FIELDS)
+                writer.writerow(row)
+            _bt_gate_record_seen.add(key)
+    except Exception as exc:
+        _bt_gate_warn(exc)
+
+
 def _short_gate_diag(exchange, side, ind):
     """모의 바이낸스 숏의 참고 진단. 주문 가능 여부를 결정하지 않는다."""
     result = dict.fromkeys(_SHORT_GATE_FIELDS, '')
@@ -647,6 +712,8 @@ def read_market_snapshot(path=None):
                     'p_up': _f(r.get('p_up')) if r.get('p_up') not in (None, '',) else None,
                     # [2026-10-15 추가] 4h 시장대비 기대수익%(순위 탭 정렬 기준, 구버전 서버면 None)
                     'exp4': _f(r.get('exp4')) if r.get('exp4') not in (None, '',) else None,
+                    'signal_ts': r.get('signal_ts') or r.get('model_ts'),
+                    'model_atr_pct': r.get('model_atr_pct'),  # 화면용 atr_pct와 구분한다.
                     'rank_p_up': _f(r.get('rank_p_up'), None),
                     'rank_exp4': _f(r.get('rank_exp4'), None),
                     'long_net4': _f(r.get('long_net4'), None),
@@ -4542,6 +4609,18 @@ class TradingClient:
                 amt = amt * AUTO_ENTRY_STRONG_MULT
             order_status = 'fail'
             try:
+                if AUTO_BT_GATE_LOG_ENABLED and source == '일반' and ex == 'binance' and ptype == 'short':
+                    # 화면 표시용 숫자 변환 전의 값과 실제 주문 방향을 사용한다.
+                    item = dict(row_t)
+                    item.update(zip(AUTO_DIAG_SNAPSHOT_FIELDS, row_t.get('_auto_diag', ())))
+                    item.update(ticker=t, side=v)
+                    cut = item.get('short_cut_applied')
+                    if not getattr(self, 'prob_filter_on', True) and row_t.get('verdict_raw') is not None:
+                        cut = None  # 확률필터 적용 전 판정으로 주문
+                    _bt_gate_record(item, ex, cut if cut != '' else None)
+            except Exception as exc:
+                _bt_gate_warn(exc)
+            try:
                 cmd_id = send_command(f'auto_{action}', t, amt, lev, ptype, exchange=ex)
                 order_status = 'submitted'
                 self._auto_opening.add(cmd_id)
@@ -5517,6 +5596,85 @@ class TradingClient:
 
     def run(self):
         self.root.mainloop()
+
+
+if _BT_GATE_SELF_TEST:
+    # python trading_client.py --test-bt-gate [기존 auto_entry_log.csv 경로]
+    from contextlib import nullcontext, redirect_stderr
+    from io import StringIO
+    from unittest.mock import Mock, patch
+
+    def _test_bt_gate():
+        buf = StringIO()
+        sample = dict(ticker='TEST', side='SHORT', signal_ts='2026-01-01 01:00:00',
+                      p_up='0.4', exp4='-0.6', listing_days='120', short_score='85', model_atr_pct='1.2')
+        with patch.dict(globals(), open=Mock(return_value=nullcontext(buf)), _bt_gate_record_seen=set()), \
+                patch.object(os.path, 'exists', side_effect=lambda path: bool(buf.tell())):
+            _bt_gate_record(sample, 'binance', '-0.4')
+            _bt_gate_record(sample, 'binance', '-0.4')
+            _bt_gate_record(dict(sample, ticker='LONG', side='LONG'), 'binance', None)
+            _bt_gate_record(dict(sample, ticker='UPBIT'), 'upbit', None)
+            rows = list(csv.reader(StringIO(buf.getvalue())))
+            assert len(rows) == 2 and tuple(rows[0]) == _BT_GATE_RECORD_FIELDS
+            assert rows[1][1:] == [sample['signal_ts'], 'binance', 'TEST', 'SHORT', '0.4', '-0.6',
+                                   '120.0', '85.0', '1.2', '-0.4', '1', '1', 'reference_only']
+            _bt_gate_record(dict(sample, signal_ts='t2', p_up='0.5', exp4='-0.3'), 'binance', None)
+            _bt_gate_record(dict(sample, ticker='ABOVE', p_up='0.51', exp4='-0.29'), 'binance', None)
+            _bt_gate_record(dict(ticker='BAD', side='SHORT', p_up='nan', exp4='bad'), 'binance', None)
+            rows = list(csv.reader(StringIO(buf.getvalue())))
+            assert len(rows) == 5 and rows[2][11:13] == ['1', '1'] and rows[3][11:13] == ['0', '0']
+            assert rows[4][5:13] == ['미확인'] * 8
+            with patch.dict(globals(), AUTO_BT_GATE_CSV='denied.csv', open=Mock(side_effect=PermissionError)), \
+                    redirect_stderr(StringIO()) as warnings:
+                assert _bt_gate_record(dict(sample, ticker='DENIED'), 'binance', None) is None
+                assert 'PermissionError' in warnings.getvalue()
+                assert ('DENIED', sample['signal_ts']) not in _bt_gate_record_seen
+        print('PASS (a-e) CSV, numeric values, boundaries, filters, deduplication, write failure')
+
+        # 과거 로그에는 시장 스냅샷이 없으므로 양쪽에 동일한 상장일·보유·레짐 조건을 적용한다.
+        path = sys.argv[2] if len(sys.argv) > 2 else AUTO_ENTRY_LOG
+        with open(path, newline='', encoding='utf-8-sig') as f:
+            samples = [r for r in csv.DictReader(f) if r['exchange'] == 'binance' and (
+                (r['status'] == 'submitted' and r['message'].startswith('일반 ')) or
+                (r['status'] == 'skip' and r['message'] in ('같은 방향 포지션 보유 중', '하락장 롱 제외')))]
+
+        def replay(enabled):
+            orders, skipped, output = Mock(return_value='test'), [], StringIO()
+            with patch.dict(globals(), AUTO_BT_GATE_LOG_ENABLED=enabled, _bt_gate_record_seen=set(),
+                            send_command=orders, _write_bt_gate_diag=Mock(), open=Mock(return_value=nullcontext(output))), \
+                    patch.object(os.path, 'exists', side_effect=lambda path: bool(output.tell())):
+                for r in samples:
+                    client = TradingClient.__new__(TradingClient)
+                    client._position_reset_pending = False
+                    client._auto_primed, client._auto_opening = {'binance'}, set()
+                    client._auto_seen, client._auto_last_seen = {}, {}
+                    client._auto_pending_entries, client._auto_pos = {}, {}
+                    client._account = None
+                    client.auto_cfg = dict(on=True, usd=r['usd'] or AUTO_ENTRY_USD, lev=5, skip_bear_long=True)
+                    client._write_auto_diagnostics = client._save_auto_seen = client._auto_wait = client._cfg = Mock()
+                    client.auto_entry_status, client._auto_log = None, Mock()
+                    client._liq_block_until = Mock(return_value=None)
+                    client._snapshot_regime = Mock(return_value='하락장' if r['message'] == '하락장 롱 제외' else '중립')
+                    if r['message'] == '같은 방향 포지션 보유 중':
+                        client._auto_pending_entries['test'] = (r['ticker'], r['side'], 0)
+                    row = dict(ticker=r['ticker'], verdict=r['side'].upper(), interval='1h',
+                               signal_ts=r['time'], listing_days=120, exp4=-0.6)
+                    client._auto_entry_check([row], ex='binance')
+                    result = client._auto_log.call_args.args
+                    assert result[3] == r['status']
+                    if result[3] == 'skip':
+                        assert result[4] == r['message']
+                        skipped.append(result[1:5])
+            assert bool(output.getvalue()) == enabled
+            return orders.call_args_list, skipped
+
+        off, on = replay(False), replay(True)
+        assert off == on and on[0] and on[1]
+        assert all(call.args[3] == 3 for call in on[0])
+        print(f'PASS (f) ON/OFF replay: {len(on[0])} mock orders, {len(on[1])} skips')
+
+    _test_bt_gate()
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
