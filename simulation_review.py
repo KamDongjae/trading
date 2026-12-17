@@ -935,6 +935,44 @@ def proposal_review_evidence(payload, *, short=False):
     return {"result": compact, "auto_entry_losses": trimmed_account}
 
 
+def binance_operational_filter_snapshot(root):
+    source = "results/score_entry_binance_operational_filter_replay.json"
+    try:
+        report = read_json(root / source)
+        if report["status"] != "historical_operational_filter_replay":
+            return {"source": source, "status": report["status"]}
+        plans, outcomes = report["plan"], report["evidence"]
+        signature = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (report["settings"]["hold_minutes"] != 240 or report["settings"]["comparison_cut"] != .55
+                or signature(plans) != report["seal_sha256"] or signature(outcomes) != report["evidence_sha256"]
+                or any(row["snapshot_at"] >= row["timestamp"] for scenario in plans.values()
+                       for rows in scenario.values() for row in rows)):
+            return {"source": source, "status": "source_mismatch"}
+
+        def describe(result):
+            paid = result["all"]["paid"]
+            same = result["identical_clock_and_side"]
+            return {"offers": result["all"]["offers"], "missing_exact": result["all"]["missing_exact"],
+                    **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
+                    "earlier": {key: result["earlier"]["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "later": {key: result["later"]["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "same_clock_and_side_n": same["n"], "same_clock_base_wins": same["base"]["wins"],
+                    "same_clock_wins": same["trial"]["wins"], "matched_net_delta_pct_points": same["net_delta_pct_points"],
+                    "passes_count_cost_robustness": result["same_trade_count"]["passes"]}
+
+        slots = {name: {arm: describe(result) for arm, result in outcomes[name].items()}
+                 for name in ("fixed_grid", "server_edge")}
+        capacity = outcomes["capacity"]
+        return {"source": source, "status": report["status"], "observed_at_kst": report["observed_at_kst"],
+                "available_clocks": report["available_clocks"], "replay": slots,
+                **{key: report[key] for key in ("fee_per_side", "slippage_per_side")},
+                "capacity": {**{key: capacity[key] for key in ("matched_4h_slots", "equal_allocation_difference_pct_points")},
+                             **{choice: {key: capacity[choice][key] for key in ("n", "wins", "sum_net_pct")}
+                                for choice in ("one_pick", "two_picks_at_same_total_allocation")}}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def binance_operational_readback(root):
     local = {}
     # The client's saved setting can be more recent than the operational outcome sample.
@@ -948,6 +986,9 @@ def binance_operational_readback(root):
                 break
             except (OSError, ValueError, TypeError, AttributeError):
                 break
+    filter_replay = binance_operational_filter_snapshot(root)
+    if filter_replay["status"] == "historical_operational_filter_replay":
+        local["filter_replay"] = filter_replay
     source = "results/score_entry_binance_operational_readback.json"
     try:
         report = read_json(root / source)

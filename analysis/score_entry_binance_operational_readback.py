@@ -154,7 +154,7 @@ def client_signals(book, roots):
     return book.join(pd.DataFrame.from_dict(details, orient="index"), validate="one_to_one")
 
 
-def settle(book, checked):
+def contract_catalog(book, clock_field):
     symbols = json.loads((ROOT / "history_binance/_symbols.json").read_bytes())
     catalog = {row["coin"]: name for name, row in symbols.items()}
     restored = {}
@@ -162,11 +162,16 @@ def settle(book, checked):
         from score_entry_binance_candle_pool_down_short_followup import historical_catalog
 
         for ticker, rows in book.loc[book.ticker.isin(missing)].groupby("ticker"):
-            old, proof = historical_catalog(rows.acknowledged_at.min())
+            old, proof = historical_catalog(rows[clock_field].min())
             matches = [name for name, info in old.items() if name.endswith("USDT") and info["coin"] == ticker]
             if len(matches) == 1:
                 catalog[ticker] = matches[0]
                 restored[ticker] = {"contract": matches[0], **proof}
+    return catalog, restored
+
+
+def settle(book, checked):
+    catalog, restored = contract_catalog(book, "acknowledged_at")
     # The acknowledgment is merely an upper bound on fill time. Use the next full traded minute for all proxy entries.
     start = book.acknowledged_at.dt.floor("min") + pd.Timedelta(minutes=1)
     full = book.assign(signal_at=book.acknowledged_at, timestamp=start, complete_at=start + HOLD,
