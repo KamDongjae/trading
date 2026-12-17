@@ -1,0 +1,40 @@
+import unittest
+
+import numpy as np
+import pandas as pd
+
+import score_entry_binance_candle_wide_horizon_replay as replay
+
+
+class WideHorizonReplayTest(unittest.TestCase):
+    def test_volume_ranking_uses_only_bars_closed_at_the_signal(self):
+        start = pd.Timestamp("2025-06-01")
+        clocks = pd.date_range(start, "2025-10-01", freq="h")
+        price = 100. + np.arange(len(clocks)) * .01 + np.sin(np.arange(len(clocks)))
+        bars = pd.DataFrame({"open": price, "close": price, "high": price + .1,
+                             "low": price - .1, "volume": 1., "value": 10.}, index=clocks)
+        signal = pd.Timestamp("2025-09-15T00:00:00")
+        bars.loc[signal, "value"] = 1_000_000.
+        panel = replay.panel_rows(bars).set_index("clock")
+        self.assertEqual(panel.at[signal, "turnover"], 240.)
+        self.assertAlmostEqual(panel.at[signal, "move4"],
+                               100. * (bars.at[signal + 3 * replay.HOUR, "close"] / bars.at[signal, "open"] - 1.))
+        self.assertTrue((panel.index + 24 * replay.HOUR < replay.WIDE_END).all())
+
+    def test_expected_payoff_can_veto_without_changing_the_forecast(self):
+        rows = pd.DataFrame({"price_sign": [1., -1.], "long_net_pct": [2., -5.], "short_net_pct": [-4., 3.]})
+        probabilities = np.array([[.1, .1, .8], [.8, .1, .1]])
+        cost = {side: np.array([.9, .9]) for side in replay.replay.SIDES}
+        expected = {"LONG": np.array([-.3, -1.]), "SHORT": np.array([-1., 2.])}
+        identity = (1., 0.)
+        calibrated, gated = (replay.comparisons(rows, ({4: probabilities, 24: probabilities}, cost, expected),
+                            (identity, {side: identity for side in replay.replay.SIDES}))[name]
+                            for name in replay.ARMS[2:])
+        self.assertEqual(gated.verdict.tolist(), ["LONG", "SHORT"])
+        self.assertEqual(gated.passes_loss_gate.tolist(), [False, True])
+        pd.testing.assert_series_equal(gated.probability, calibrated.probability)
+        pd.testing.assert_series_equal(gated.signed_strength, calibrated.signed_strength)
+
+
+if __name__ == "__main__":
+    unittest.main()

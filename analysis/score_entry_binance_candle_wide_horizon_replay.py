@@ -1,0 +1,215 @@
+"""Train on earlier USD-M contracts and compare on the same exact four-hour ledger."""
+
+from hashlib import sha256
+import json
+
+import numpy as np
+import pandas as pd
+from scipy.special import expit, logit
+from sklearn.ensemble import HistGradientBoostingRegressor
+from threadpoolctl import threadpool_limits
+
+import prob_model
+import score_entry_binance_candle_cross_section_direction as cross
+import score_entry_binance_candle_funded_regime_transition_direction as regimes
+import score_entry_binance_candle_target_horizon_replay as replay
+from score_entry_context import entry_returns
+from score_entry_binance_candle_probability_readback import temperature
+from score_entry_net_policy_audit import kst_now
+from simulation_review import write_json
+
+
+OUT = replay.OUT.with_stem("score_entry_binance_candle_wide_horizon_replay")
+EARLY = pd.Timestamp("2025-01-01")
+WIDE_END = replay.CALIBRATION
+HOUR = replay.HOUR
+MIN_LISTED = pd.Timedelta(days=90)
+TOP_TURNOVER = 120
+MOVE_CAP = 20.
+WIDTHS = (4, 24)
+INPUTS = [*replay.FIELDS, *replay.MARKS]
+ARMS = ("wide_24h", "wide_4h", "wide_4h_exact_calibrated", "wide_4h_exact_with_payoff_gate")
+METRICS = replay.REPLAY
+
+
+def panel_rows(bars):
+    # The decision uses the previous fully closed hour. Hourly labels start at the next hour's open.
+    traded = bars.volume.gt(0.) & bars.open.gt(0.) & bars.close.gt(0.)
+    available = bars.index[traded]
+    if not len(available):
+        return pd.DataFrame()
+    features = replay.closed_features(bars, traded)
+    clocks = features.index[(features.index >= max(EARLY, available[0] + MIN_LISTED))
+                            & (features.index + 24 * HOUR < WIDE_END) & (features.index.hour % 4 == 0)]
+    if not len(clocks):
+        return pd.DataFrame()
+    volume = bars["value"] if "value" in bars else bars.volume * bars.close
+    turnover = volume.where(traded).rolling(24, min_periods=20).sum().shift(freq=HOUR)
+    results = features.loc[clocks].assign(turnover=turnover.reindex(clocks))
+    fill = bars.open.where(traded).reindex(clocks)
+    for horizon in WIDTHS:
+        uninterrupted = traded.rolling(horizon).sum().shift(1 - horizon).eq(horizon)
+        exit_price = bars.close.where(traded).shift(1 - horizon).where(uninterrupted).reindex(clocks)
+        results[f"move{horizon}"] = 100. * (exit_price / fill - 1.)
+        if horizon == 4:
+            for side in replay.SIDES:
+                _, net = entry_returns(pd.Series(side, index=clocks), fill, exit_price)
+                results[f"net_{side}"] = net
+    return results.dropna(subset=["turnover", *replay.FIELDS[:-1]]).rename_axis("clock").reset_index()
+
+
+def build_panel(folder):
+    btc, _, _ = replay.bar_inputs(folder / "binance_BTC_1h.csv")
+    market = regimes.market_history(WIDE_END, start=EARLY, history=folder).market_state
+    hashes, parts = {}, []
+    for path in sorted(folder.glob("binance_*_1h.csv")):
+        ticker = path.name.removeprefix("binance_").removesuffix("_1h.csv")
+        if ticker in prob_model.V3_STABLES or prob_model.v3_is_multiplier(ticker):
+            continue
+        bars, hashes[path.name] = replay.read_bars(path, with_turnover=True)
+        if bars.empty or bars.index[0] + MIN_LISTED + 24 * HOUR >= WIDE_END or bars.index[-1] < EARLY:
+            continue
+        rows = panel_rows(bars)
+        if len(rows):
+            parts.append(rows.assign(ticker=ticker))
+    book = pd.concat(parts, ignore_index=True).replace([np.inf, -np.inf], np.nan)
+    # Rank eligibility before removing rows whose later prices are unavailable.
+    book = book.sort_values(["clock", "turnover", "ticker"], ascending=[True, False, True])
+    top = book.loc[book.groupby("clock").cumcount().lt(TOP_TURNOVER)].copy()
+    top["btc_r24"] = top.clock.map(btc.r24)
+    top["market_regime"] = top.clock.map(market)
+    for state, name in zip(replay.confidence.REGIMES, replay.MARKS, strict=True):
+        top[name] = top.market_regime.eq(state).astype(float)
+    usable = top.dropna(subset=[*INPUTS, "market_regime", "move4", "move24", "net_LONG", "net_SHORT"])
+    if usable.empty or not (usable.clock + 24 * HOUR).lt(WIDE_END).all():
+        raise ValueError("Wide labels must mature before the calibration period")
+    print("Earlier hourly training", len(usable), "of", len(top), "archived contract-windows", flush=True)
+    return usable, hashes, len(top)
+
+
+def fit_panel(rows):
+    inputs = rows[INPUTS].astype("float32")
+    weights = 1. / rows.groupby("clock").ticker.transform("size")
+    prices, hurdle = {}, {}
+    for hours in WIDTHS:
+        target = np.sign(rows[f"move{hours}"])
+        if set(target) != {-1., 0., 1.}:
+            raise ValueError("Use all observed price movement classes")
+        prices[hours] = cross.model().fit(inputs, target, sample_weight=weights / weights.mean())
+    for side, sign in zip(replay.SIDES, (1., -1.), strict=True):
+        correct = np.sign(rows.move4).eq(sign)
+        own = weights.loc[correct]
+        hurdle[side] = cross.model().fit(inputs.loc[correct], rows.loc[correct, f"net_{side}"].gt(0.),
+                                         sample_weight=own / own.mean())
+    payoff = HistGradientBoostingRegressor(max_iter=90, max_leaf_nodes=18, min_samples_leaf=160,
+                                            l2_regularization=12., early_stopping=False, random_state=41)
+    payoff.fit(inputs, rows.move4.clip(-MOVE_CAP, MOVE_CAP), sample_weight=weights / weights.mean())
+    return prices, hurdle, payoff
+
+
+def predict_offers(rows, fitted):
+    prices, hurdle, payoff = fitted
+    inputs = rows[INPUTS].astype("float32")
+    cost = {side: model.predict_proba(inputs)[:, 1] for side, model in hurdle.items()}
+    gross = payoff.predict(inputs)
+    expected = {side: entry_returns(pd.Series(side, index=rows.index), 1., 1. + gross / 100.)[1]
+                for side in replay.SIDES}
+    return {width: model.predict_proba(inputs) for width, model in prices.items()}, cost, expected
+
+
+def calibrate(rows, forecasts):
+    if (not rows.signal_at.ge(WIDE_END).all()
+            or not (rows.complete_at + replay.STUDY.AUDIT.SETTLEMENT_LAG).lt(replay.START).all()):
+        raise ValueError("Calibrate on later exact fills settled before the held-out year")
+    prices, cost, _ = forecasts
+    down, _, up = prices[4].T
+    nonflat = rows.price_sign.ne(0.).to_numpy()
+    price_fit = temperature(rows.loc[nonflat].assign(probability=(up / (up + down))[nonflat],
+                                                    logged_net=rows.loc[nonflat, "price_sign"]))
+    cost_fit = {}
+    for side, sign in zip(replay.SIDES, (1., -1.), strict=True):
+        correct = rows.price_sign.eq(sign).to_numpy()
+        cost_fit[side] = temperature(rows.loc[correct].assign(probability=cost[side][correct],
+                                                          logged_net=rows.loc[correct, f"{side.lower()}_net_pct"]))
+    return price_fit, cost_fit
+
+
+def adjust(probability, fitted):
+    slope, intercept = fitted
+    return expit(intercept + slope * logit(np.clip(probability, 1.e-6, 1. - 1.e-6)))
+
+
+def score(rows, values, cost, expected):
+    down, _, up = values.T
+    long = up >= down
+    score = np.where(long, up * cost["LONG"], down * cost["SHORT"])
+    sign = np.where(long, 1., -1.)
+    return rows.assign(price_up_probability=up, price_down_probability=down, signed_strength=up - down,
+        verdict=np.where(long, "LONG", "SHORT"), probability=score,
+        direction_hit=rows.price_sign.eq(sign), net_pct=np.where(long, rows.long_net_pct, rows.short_net_pct),
+        expected_net_proxy=np.where(long, expected["LONG"], expected["SHORT"]), passes_loss_gate=True)
+
+
+def comparisons(held, estimates, calibration):
+    prices, cost, expected = estimates
+    base24, base4 = (score(held, prices[width], cost, expected) for width in (24, 4))
+    down, flat, up = prices[4].T
+    up = (1. - flat) * adjust(up / (up + down), calibration[0])
+    corrected = np.column_stack([1. - flat - up, flat, up])
+    costs = {side: adjust(cost[side], parameters) for side, parameters in calibration[1].items()}
+    exact = score(held, corrected, costs, expected)
+    gated = exact.assign(passes_loss_gate=exact.expected_net_proxy.gt(0.))
+    return dict(zip(ARMS, (base24, base4, exact, gated), strict=True))
+
+
+def main():
+    previous_bytes = replay.OUT.read_bytes()
+    previous = json.loads(previous_bytes)
+    actual, prior_hashes = replay.confidence.training_book()
+    raw, _, terms, source_hashes = replay.archive.source_book()
+    if (previous["status"] != "historical_validation"
+            or replay.STUDY.proof_hash(previous["plan"]) != previous["seal_sha256"]):
+        raise ValueError("Preserve the preceding narrow-trained archive")
+    upstream = {**prior_hashes, **source_hashes, replay.OUT.name: sha256(previous_bytes).hexdigest()}
+    panel, hourly_hashes, candidates = build_panel(replay.HISTORY)
+    book, offer_hashes = replay.attach(pd.concat([actual, raw], ignore_index=True))
+    earlier = book.loc[book.signal_at.ge(WIDE_END) & book.signal_at.lt(replay.START)
+                       & (book.complete_at + replay.STUDY.AUDIT.SETTLEMENT_LAG).lt(replay.START)]
+    held = book.loc[book.signal_at.ge(replay.START)]
+    keys = replay.archive.PARENT.REF.KEYS
+    if not held[keys].reset_index(drop=True).equals(raw[keys].reset_index(drop=True)):
+        raise ValueError("Preserve every exact held-out contract and signal clock")
+    with threadpool_limits(limits=2):
+        frozen = fit_panel(panel)
+        calibration = calibrate(earlier, predict_offers(earlier, frozen))
+        forecasts = comparisons(held, predict_offers(held, frozen), calibration)
+    exact = forecasts[ARMS[2]]
+    outcomes = {}
+    for calendar, base in [("all", held), *held.groupby("cohort")]:
+        rows = base.index
+        outcomes[calendar] = {name: replay.evidence(base, trial.loc[rows], exact.loc[rows]) for name, trial in forecasts.items()}
+    frames = {name: METRICS.admission_frames(held, trial.loc[trial.passes_loss_gate]) for name, trial in forecasts.items() if name in ARMS[1:]}
+    adaptive = {name: replay.archive.PARENT.walk.observe(frames, name, cross_calendar=True, cuts=replay.archive.PARENT.policy.CUTS)
+                for name in sorted(held.cohort.unique())}
+    fields = [*keys, "cohort", "market_regime", "verdict", "price_up_probability", "price_down_probability", "signed_strength", "probability",
+              "expected_net_proxy", "passes_loss_gate"]
+    plan = {name: cross.RECORD(rows, fields) for name, rows in forecasts.items()}
+    evidence = {"outcomes": outcomes, "six_hour_rules": adaptive}
+    write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(), "sources": upstream,
+        "hourly_sha256": hourly_hashes, "offer_hourly_sha256": offer_hashes, "held_clocks": len(held),
+        "wide_fit": {"rows": len(panel), "clocks": int(panel.clock.nunique()), "tickers": int(panel.ticker.nunique()),
+                     "selected_before_missing_quotes": candidates, "latest_24h_label_kst": (panel.clock.max() + 24 * HOUR).isoformat(),
+                     "fit_before_kst": WIDE_END.isoformat(), "top_by_previous_24h_turnover": TOP_TURNOVER},
+        "exact_calibration": {"rows": len(earlier), "ends_before_kst": replay.START.isoformat(),
+                              "latest_verified_receipt_kst": (earlier.complete_at.max() + replay.STUDY.AUDIT.SETTLEMENT_LAG).isoformat(),
+                              "parameters": calibration},
+        "plan": plan, "seal_sha256": replay.STUDY.proof_hash(plan), "evidence": evidence, "evidence_sha256": replay.STUDY.proof_hash(evidence)})
+    for calendar, methods in outcomes.items():
+        for name, row in methods.items():
+            paid = row["admitted_at_55"]
+            print(calendar, name, row["price_hits"], "/", row["nominees"], "price hits;",
+                  paid["wins"], "/", paid["n"], "paid wins;", round(paid["sum_net_pct"], 3), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,6 @@
+import queue
+from paper_accounting import (HOUR_MS, PUBLISH_GRACE_MS, exit_commission, funding_due,
+                              merged_entry_price, settle_events)  # [2026-12-17] 비용 정산
 import sys
 import math
 import threading
@@ -761,7 +764,9 @@ def get_recent_pct_change(ticker, minutes=30, exchange='bithumb'):
 # ============================================================
 HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")
 HISTORY_FIELDS = ['type', 'ticker', 'direction', 'amount', 'leverage', 'entry_price',
-                  'exit_price', 'pnl', 'pnl_rate_pct', 'entry_time', 'exit_time', 'entry_source']
+                  'exit_price', 'pnl', 'pnl_rate_pct', 'entry_time', 'exit_time', 'entry_source',
+                  # [2026-12-17] 청산 행의 pnl = 순손익(체결손익 - 진입·청산 수수료 + 펀딩). 아래는 분해값. 예전 행은 빈칸
+                  'price_pnl', 'entry_commission', 'exit_commission', 'funding_cashflow', 'funding_status']
 POSITION_RESET_JOURNAL = DATA_FILE + '.position-reset.json'
 
 
@@ -777,7 +782,8 @@ def _account_rows(cash, holdings):
                pos.get('entry_time', datetime.now()).strftime('%Y-%m-%d %H:%M:%S'),
                pos.get('entry_score', 0), pos.get('entry_source', ''),
                pos.get('initial_margin', 0), int(bool(pos.get('loss_added'))),
-               pos.get('exchange', 'bithumb'), pos.get('price_currency', 'usd'), pos.get('entry_fx_rate')]
+               pos.get('exchange', 'bithumb'), pos.get('price_currency', 'usd'), pos.get('entry_fx_rate'),
+               pos.get('funding_ms', ''), pos.get('funding_cash', 0.0), int(bool(pos.get('funding_incomplete')))]
 
 def save_to_csv():
     if os.path.exists(POSITION_RESET_JOURNAL):
@@ -878,7 +884,15 @@ def load_from_csv():
                             "exchange": row[11] if len(row) >= 12 else 'bithumb',
                             "price_currency": row[12] if len(row) >= 13 else 'usd',
                             "entry_fx_rate": float(row[13]) if len(row) >= 14 and row[13] else None,
+                            # [2026-12-17] 펀딩 정산 상태. 예전 포지션은 지금부터 정산(과거 소급 없음)
+                            "funding_ms": int(float(row[14])) if len(row) >= 15 and row[14] else _now_ms(),
+                            "funding_cash": float(row[15]) if len(row) >= 16 and row[15] else 0.0,
+                            "funding_incomplete": len(row) >= 17 and row[16] == '1',
                         }
+                        if len(row) < 15:
+                            # 예전 코드는 부분청산 때 entry_fee를 안 줄였음 → 남은 명목금액 기준으로 맞춤
+                            p_ = positions[row[0]]
+                            p_['entry_fee'] = min(p_['entry_fee'], p_['amount'] * p_['leverage'] * FEE_RATE)
                     except: pass
         print(f"✅ 로드 완료 | 포지션 {len(positions)}개")
         return True
@@ -6340,6 +6354,142 @@ def srv_get_candles(ticker, interval=None, exchange='bithumb'):
         return False, f"차트 데이터 저장 실패: {e}"
     return True, f"차트 데이터 준비 완료 ({interval}): {path}"
 
+# ============================================================
+# [2026-12-17] 모의 계좌 비용 정산: 실제 펀딩비 + 수수료 포함 순손익 (계산식은 paper_accounting.py)
+#   끄려면 PAPER_FUNDING = False (수수료 포함 기록은 그대로)
+# ============================================================
+PAPER_FUNDING = True
+_funding_results = queue.Queue()
+_funding_worker = [None]
+_funding_next_try = [0.0]
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def _funding_fetch(ticker, start_ms, end_ms, timeout=4):
+    """공개 펀딩 이력. 실패하면 None (0원으로 확정하지 않음)."""
+    try:
+        r = requests.get(BINANCE_FAPI + "/fapi/v1/fundingRate", timeout=timeout,
+                         params={"symbol": _binance_symbol(ticker), "startTime": start_ms + 1,
+                                 "endTime": end_ms, "limit": 1000})
+        if r.status_code in (418, 429):
+            _funding_next_try[0] = time.time() + float(r.headers.get("Retry-After") or 120)
+            return None
+        r.raise_for_status()
+        data = r.json()
+        return data if isinstance(data, list) and len(data) < 1000 else None
+    except Exception as e:
+        print(f"[펀딩] {ticker} 조회 실패: {e}")
+        return None
+
+
+def _apply_funding(ticker, pos, events, end_ms):
+    """account_loop 스레드에서만 호출. 잔고·포지션 누계·정산 시각을 같이 바꾸고 저장."""
+    global balance
+    qty = pos['amount'] * pos['leverage'] / pos['entry_price']
+    cash, checked, count, estimated = settle_events(
+        events, pos['position_type'], qty, pos['funding_ms'], end_ms,
+        fallback_mark=_pos_current_price(ticker, pos) or pos['entry_price'])
+    pos['funding_ms'] = checked
+    if estimated:
+        pos['funding_incomplete'] = True
+    if count:
+        balance = max(0, balance + cash)
+        pos['funding_cash'] = pos.get('funding_cash', 0.0) + cash
+        save_to_csv()
+        print(f"[펀딩] {ticker} {count}건 정산 ${cash:+,.4f}")
+
+
+def _funding_eligible(pos):
+    return (PAPER_FUNDING and pos.get('price_currency', 'usd') == 'usd'
+            and pos.get('entry_price', 0) > 0 and pos.get('amount', 0) > 0)
+
+
+def _settle_funding_now(ticker, pos):
+    """추가진입·청산 직전 동기 정산. 정시를 안 넘겼으면 조회하지 않는다."""
+    if not _funding_eligible(pos):
+        return
+    pos.setdefault('funding_ms', _now_ms())
+    now = _now_ms()
+    if now // HOUR_MS <= pos['funding_ms'] // HOUR_MS:
+        return
+    events = None
+    if time.time() >= _funding_next_try[0]:
+        events = _funding_fetch(ticker, pos['funding_ms'], now)
+    if events is None:
+        pos['funding_incomplete'] = True
+        return
+    try:
+        _apply_funding(ticker, pos, events, now)
+    except Exception as e:
+        pos['funding_incomplete'] = True
+        print(f"[펀딩] {ticker} 정산 실패: {e}")
+        return
+    if funding_due(pos['funding_ms'], now + PUBLISH_GRACE_MS):
+        pos['funding_incomplete'] = True  # 방금 지난 정시분이 아직 공개 전일 수 있음
+
+
+def check_funding():
+    """account_loop에서 매초 호출. HTTP는 작업 스레드, 잔고 변경은 여기서."""
+    while True:
+        try:
+            ticker, start_ms, end_ms, events = _funding_results.get_nowait()
+        except queue.Empty:
+            break
+        pos = positions.get(ticker)
+        if events is None or not pos or pos.get('funding_ms') != start_ms or not _funding_eligible(pos):
+            continue  # 그 사이 청산·재진입·정산됐으면 버리고 다음에 다시 조회
+        try:
+            _apply_funding(ticker, pos, events, end_ms)
+        except Exception as e:
+            print(f"[펀딩] {ticker} 정산 실패: {e}")
+    worker = _funding_worker[0]
+    if (worker and worker.is_alive()) or time.time() < _funding_next_try[0]:
+        return
+    now = _now_ms()
+    jobs = []
+    for ticker, pos in positions.items():
+        if not _funding_eligible(pos):
+            continue
+        pos.setdefault('funding_ms', now)
+        if funding_due(pos['funding_ms'], now):
+            jobs.append((ticker, pos['funding_ms']))
+    if not jobs:
+        return
+    _funding_next_try[0] = time.time() + 60
+
+    def run():
+        for ticker, start_ms in jobs:
+            end_ms = _now_ms()
+            _funding_results.put((ticker, start_ms, end_ms, _funding_fetch(ticker, start_ms, end_ms, timeout=8)))
+            time.sleep(0.4)
+
+    _funding_worker[0] = threading.Thread(target=run, daemon=True)
+    _funding_worker[0].start()
+
+
+def _exit_fee(pos, amount, exit_price):
+    """청산 수수료 = 청산 수량 x 청산 체결가 x 요율."""
+    fx_ratio = 1.0
+    if pos.get('price_currency') == 'krw':
+        close_fx = get_usd_krw_rate()
+        fx_ratio = (pos.get('entry_fx_rate') or close_fx) / close_fx
+    return exit_commission(amount * pos.get('leverage', 1), pos.get('entry_price', 0), exit_price, FEE_RATE, fx_ratio)
+
+
+def _close_report(pos, fraction, price_pnl, exit_fee):
+    """(순손익, 기록용 분해값). 진입 수수료·펀딩은 청산 비율만큼 배분."""
+    entry_part = pos.get('entry_fee', 0) * fraction
+    funding_part = pos.get('funding_cash', 0.0) * fraction
+    status = '' if not _funding_eligible(pos) else ('incomplete' if pos.get('funding_incomplete') else 'ok')
+    return price_pnl - exit_fee - entry_part + funding_part, {
+        'price_pnl': round(price_pnl, 4), 'entry_commission': round(entry_part, 4),
+        'exit_commission': round(exit_fee, 4), 'funding_cashflow': round(funding_part, 4),
+        'funding_status': status}
+
+
 def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', force=False, entry_source='manual',
              *, loss_add_mark=None):
     """[2026-07-26 변경] 바이낸스 미상장 코인도 거래 가능하게 확장했다. 바이낸스 USD가
@@ -6413,6 +6563,8 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         if not ref or not live or not -LONG_STOP_PCT < (live/ref-1)*100 <= LONG_ENTRY_MAX_R1_PCT:
             return False, "롱 대기: 확정봉 이후 가격 이탈"
     fill_price = current_price * (1 + SLIPPAGE_RATE) if position_type == "long" else current_price * (1 - SLIPPAGE_RATE)
+    if existing:
+        _settle_funding_now(ticker, existing)  # 수량이 바뀌기 전 구간의 펀딩을 먼저 확정
     new_balance = balance - total_cost
     if new_balance < 0 and not force: new_balance = 0
     # 진입 당시 '유효 점수'(추세추종/매집형 중 더 높은 쪽) 저장 — Predict Score의
@@ -6435,10 +6587,8 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         add_notional = amount_won * leverage
         combined_notional = old_notional + add_notional
         combined_amount = existing['amount'] + amount_won
-        weighted_entry = (existing['entry_price'] * old_notional + fill_price * add_notional) / combined_notional
-        if loss_add_mark is not None:
-            # 동일 증거금이어도 가격이 달라지면 체결 수량은 달라진다.
-            weighted_entry = combined_notional / (old_notional / existing['entry_price'] + add_notional / fill_price)
+        # 동일 증거금이어도 가격이 달라지면 체결 수량은 달라진다. 평균가 = 총 명목금액 / 총 수량
+        weighted_entry = merged_entry_price(old_notional, existing['entry_price'], add_notional, fill_price)
         combined_leverage = max(1, round(combined_notional / combined_amount))
         updated = {
             "entry_price": weighted_entry, "amount": combined_amount, "leverage": combined_leverage,
@@ -6450,6 +6600,9 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
             "entry_source": existing.get('entry_source', ''),
             "initial_margin": existing.get('initial_margin', 0),
             "loss_added": existing.get('loss_added', False) or loss_add_mark is not None,
+            "funding_ms": existing.get('funding_ms', _now_ms()),
+            "funding_cash": existing.get('funding_cash', 0.0),
+            "funding_incomplete": existing.get('funding_incomplete', False),
         }
         if loss_add_mark is not None:
             # 잔고·평균가·1회 사용 여부를 한 파일에 함께 확정한다.
@@ -6478,6 +6631,7 @@ def srv_open(ticker, position_type, amount_won, leverage, exchange='bithumb', fo
         "entry_fx_rate": fx_rate,
         "entry_source": entry_source,
         "initial_margin": amount_won,
+        "funding_ms": _now_ms(), "funding_cash": 0.0,
     }
     direction = "롱" if position_type == "long" else "숏"
     trade_history.append({'type': '진입', 'ticker': ticker, 'direction': direction,
@@ -6539,6 +6693,8 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
                             f"(명목가치 ${new_notional:,.2f}, 유지증거금 {CROSS_MARGIN_MAINTENANCE_RATIO*100:.1f}%). "
                             f"증거금을 늘리거나 레버리지를 낮추세요.")
     fill_price = entry_price  # 라이브 시세 대신 사용자가 준 실제 체결가 그대로 사용
+    if existing:
+        _settle_funding_now(ticker, existing)
     balance -= total_cost
     if balance < 0: balance = 0
     snap = {'upbit': score_cache_upbit, 'binance': score_cache_binance}.get(exchange, score_cache).get(ticker, {})  # [2026-11-23] 바이낸스 탭
@@ -6553,7 +6709,7 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
         add_notional = amount_won * leverage
         combined_notional = old_notional + add_notional
         combined_amount = existing['amount'] + amount_won
-        weighted_entry = (existing['entry_price'] * old_notional + fill_price * add_notional) / combined_notional
+        weighted_entry = merged_entry_price(old_notional, existing['entry_price'], add_notional, fill_price)
         combined_leverage = max(1, round(combined_notional / combined_amount))
         positions[ticker] = {
             **existing,
@@ -6582,6 +6738,7 @@ def srv_open_manual(ticker, position_type, entry_price, amount_won, leverage, ex
         "initial_margin": amount_won,
         "exchange": exchange,
         "price_currency": 'usd',
+        "funding_ms": _now_ms(), "funding_cash": 0.0,
     }
     liq = _calc_liq_price_preview(fill_price, leverage, position_type)
     positions[ticker]['entry_source'] = 'manual'
@@ -6644,7 +6801,8 @@ def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_pri
     # 격리마진 모드에서는 포지션 손실이 배정 증거금(amount)을 못 넘도록 -100%에서 바닥을 잡았지만,
     # 크로스 마진 모드에서는 계좌 전체 잔고가 받쳐주므로 -100% 밑으로도 그대로 내려가게 둔다.
     pnl = raw_pnl if CROSS_MARGIN_MODE else max(raw_pnl, -pos['amount'])
-    exit_fee = (pos['amount'] * pos['leverage']) * FEE_RATE
+    _settle_funding_now(ticker, pos)
+    exit_fee = _exit_fee(pos, pos['amount'], price)
     if CROSS_MARGIN_MODE:
         # floor 없이 그대로 반영 — 배정 증거금을 넘는 초과 손실은 계좌 잔고에서 계속 깎인다.
         # 잔고 자체가 마이너스로 표시되는 것만 막는다(최종 안전장치).
@@ -6654,11 +6812,12 @@ def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_pri
     else:
         balance += max(0, pos['amount'] + pnl - exit_fee)
     direction = "롱" if ptype == "long" else "숏"
-    pnl_rate_pct = round(pnl / pos['amount'] * 100, 2) if pos['amount'] > 0 else 0
+    net_pnl, cost_fields = _close_report(pos, 1.0, pnl, exit_fee)
+    pnl_rate_pct = round(net_pnl / pos['amount'] * 100, 2) if pos['amount'] > 0 else 0
     record = {'type': '청산', 'ticker': ticker, 'direction': direction,
               'amount': pos['amount'], 'leverage': pos['leverage'],
               'entry_price': pos['entry_price'], 'exit_price': price,
-              'pnl': round(pnl, 2), 'pnl_rate_pct': pnl_rate_pct,
+              'pnl': round(net_pnl, 2), 'pnl_rate_pct': pnl_rate_pct, **cost_fields,
               'entry_time': pos['entry_time'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(pos['entry_time'], datetime) else str(pos['entry_time']),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     record['entry_source'] = pos.get('entry_source', '')
@@ -6667,7 +6826,7 @@ def srv_close(ticker, expected_entry_time=None, expected_side=None, allow_no_pri
     del positions[ticker]
     save_to_csv()
     fix_note = " [통화표기 자동교정됨 — 진입시 통화 오분류 의심, 손익 재확인 권장]" if auto_fixed else ""
-    return True, f"{ticker} {direction} 청산 손익 ${pnl:+,.2f} ({pnl_rate_pct:+.2f}%){fx_note}{fix_note}"
+    return True, f"{ticker} {direction} 청산 순손익 ${net_pnl:+,.2f} ({pnl_rate_pct:+.2f}%, 수수료·펀딩 포함){fx_note}{fix_note}"
 
 DROP_NO_PRICE_ON_CLOSE = True   # [2026-11-22 수동, 사용자 요청] 청산 때 가격 없음이면 포지션·진입기록 삭제(증거금은 잔고로 환불). False면 예전처럼 "가격 없음" 실패
 
@@ -6722,8 +6881,8 @@ def srv_close_partial(ticker, fraction):
         return False, "청산 비율이 올바르지 않습니다"
     if not (0 < fraction <= 1):
         return False, "청산 비율은 0~100% 사이여야 합니다"
-    if fraction >= 0.999:
-        return srv_close(ticker)  # 100%는 그냥 전체 청산과 동일
+    if fraction >= 1 - 1e-9:
+        return srv_close(ticker)  # 100%는 그냥 전체 청산과 동일 (99.9%는 0.1% 남김)
     pos = positions[ticker]
     price, auto_fixed = _pos_current_price_with_fallback(ticker, pos)
     for _ in range(2):
@@ -6749,8 +6908,10 @@ def srv_close_partial(ticker, fraction):
     else:
         raw_pnl = rate * realize_amt * lev  # pnl은 amount에 선형 비례하므로 realize_amt만큼만 계산
     pnl = raw_pnl if CROSS_MARGIN_MODE else max(raw_pnl, -realize_amt)
-    exit_fee = (realize_amt * lev) * FEE_RATE
+    _settle_funding_now(ticker, pos)
+    exit_fee = _exit_fee(pos, realize_amt, price)
     settle = realize_amt + pnl - exit_fee
+    net_pnl, cost_fields = _close_report(pos, fraction, pnl, exit_fee)
     if CROSS_MARGIN_MODE:
         balance += settle
         if balance < 0:
@@ -6758,12 +6919,14 @@ def srv_close_partial(ticker, fraction):
     else:
         balance += max(0, settle)
     pos['amount'] -= realize_amt  # 남은 포지션은 같은 entry_price/leverage로 계속 유지
+    pos['entry_fee'] = pos.get('entry_fee', 0) * (1 - fraction)
+    pos['funding_cash'] = pos.get('funding_cash', 0.0) * (1 - fraction)
     direction = "롱" if ptype == "long" else "숏"
-    pnl_rate_pct = round(pnl / realize_amt * 100, 2) if realize_amt > 0 else 0
+    pnl_rate_pct = round(net_pnl / realize_amt * 100, 2) if realize_amt > 0 else 0
     record = {'type': '부분청산', 'ticker': ticker, 'direction': direction,
               'amount': round(realize_amt, 2), 'leverage': lev,
               'entry_price': pos['entry_price'], 'exit_price': price,
-              'pnl': round(pnl, 2), 'pnl_rate_pct': pnl_rate_pct,
+              'pnl': round(net_pnl, 2), 'pnl_rate_pct': pnl_rate_pct, **cost_fields,
               'entry_time': pos['entry_time'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(pos['entry_time'], datetime) else str(pos['entry_time']),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     record['entry_source'] = pos.get('entry_source', '')
@@ -6771,7 +6934,7 @@ def srv_close_partial(ticker, fraction):
     append_history_csv(record)
     save_to_csv()
     fix_note = " [통화표기 자동교정됨]" if auto_fixed else ""
-    return True, f"{ticker} {direction} {fraction*100:.0f}% 부분청산 손익 ${pnl:+,.2f} → 현금 반영 (잔여 ${pos['amount']:,.2f}){fix_note}"
+    return True, f"{ticker} {direction} {fraction*100:.0f}% 부분청산 순손익 ${net_pnl:+,.2f} → 현금 반영 (잔여 ${pos['amount']:,.2f}){fix_note}"
 
 def _pos_pnl(pos, cur_price):
     """[2026-07-26 변경] price_currency=='krw'인 포지션(바이낸스 미상장 코인)은 cur_price가
@@ -6858,7 +7021,7 @@ def _liquidate_position(t, pos, cur_price, tag="강제청산", cap_loss_at_margi
     lev = pos.get('leverage', 1)
     entry = pos.get('entry_price', 0)
     pnl = _pos_pnl(pos, cur_price)
-    exit_fee = amt * lev * FEE_RATE
+    exit_fee = _exit_fee(pos, amt, cur_price)
     pnl_after_fee = pnl - exit_fee
     if cap_loss_at_margin:
         # [2026-10-08] 격리마진은 손실이 배정 증거금(amt)을 넘을 수 없다. 서버 재시작/시세 공백으로
@@ -6867,10 +7030,13 @@ def _liquidate_position(t, pos, cur_price, tag="강제청산", cap_loss_at_margi
         pnl_after_fee = max(pnl_after_fee, -amt)
     direction = "롱" if ptype == "long" else "숏"
     et = pos.get('entry_time', datetime.now())
+    # 기록은 순손익, 반환값(pnl_after_fee)은 호출부의 잔고 반영용 — 진입 수수료·펀딩은 이미 잔고에 들어가 있음
+    _, cost_fields = _close_report(pos, 1.0, pnl, exit_fee)
+    net_pnl = pnl_after_fee - cost_fields['entry_commission'] + cost_fields['funding_cashflow']
     record = {'type': tag, 'ticker': t, 'direction': direction,
               'amount': amt, 'leverage': lev,
               'entry_price': entry, 'exit_price': cur_price,
-              'pnl': round(pnl_after_fee, 2), 'pnl_rate_pct': round(pnl_after_fee / max(amt, 1) * 100, 2),
+              'pnl': round(net_pnl, 2), 'pnl_rate_pct': round(net_pnl / max(amt, 1) * 100, 2), **cost_fields,
               'entry_time': et.strftime('%Y-%m-%d %H:%M:%S') if isinstance(et, datetime) else str(et),
               'exit_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     record['entry_source'] = pos.get('entry_source', '')
@@ -7155,6 +7321,7 @@ def account_loop():
             _do_exit_request()
             check_forced_liquidation()
             check_loss_adds()
+            check_funding()
             write_account_snapshot()
             if time.time() - last_save >= 60:
                 save_to_csv()

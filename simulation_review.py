@@ -668,7 +668,7 @@ def direction_research_evidence(calibrated):
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
-                    "pool_down_short_followup", "target_horizon_replay"):
+                    "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -847,7 +847,7 @@ def compact_paper_decision(paper, *, short=False):
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
-                "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay"):
+                "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -6193,6 +6193,57 @@ def target_horizon_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def wide_horizon_snapshot(directory, parent):
+    name = "score_entry_binance_candle_wide_horizon_replay.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        plan, evidence = report["plan"], report["evidence"]
+        fit, calibration = report["wide_fit"], report["exact_calibration"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
+                or digest(evidence) != report["evidence_sha256"]
+                or not fit["latest_24h_label_kst"] < fit["fit_before_kst"] <= calibration["latest_verified_receipt_kst"] < calibration["ends_before_kst"]
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != value
+                       for file, value in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+
+        original = read_json(directory / "score_entry_binance_candle_target_horizon_replay.json")["plan"]["exact_4h"]
+        keys = [(row["signal_at"], row["contract"], row["cohort"]) for row in original]
+        if len(keys) != report["held_clocks"] or len(set(keys)) != len(keys):
+            return {"source": source, "status": "source_mismatch"}
+        for rows in plan.values():
+            if [(row["signal_at"], row["contract"], row["cohort"]) for row in rows] != keys:
+                return {"source": source, "status": "source_mismatch"}
+            for row in rows:
+                up, down = row["price_up_probability"], row["price_down_probability"]
+                if (row["signal_at"] < calibration["ends_before_kst"] or min(up, down) < 0.
+                        or up + down > 1. + 1.e-10 or not 0. <= row["probability"] <= max(up, down)
+                        or abs(row["signed_strength"] - (up - down)) >= 1.e-10
+                        or row["verdict"] != ("LONG" if up >= down else "SHORT")):
+                    return {"source": source, "status": "invalid_score_or_chronology"}
+
+        def metrics(row):
+            comparable = row["matched_count_cost"]
+            gate = row["matched_vs_exact_4h"]
+            return {**{key: row[key] for key in ("nominees", "registered_price_hits", "price_hits", "internal_alignment", "losses_below_minus_5")},
+                    **{key: row["admitted_at_55"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "matched_n": comparable["trial"]["n"], "matched_passes": comparable["passes"],
+                    "net_delta_pct_points": comparable["net_delta_pct_points"], "losses_avoided": comparable["losses_avoided"],
+                    "payoff_gate_vs_calibrated": {"n": gate["trial"]["n"], "net_delta_pct_points": gate["net_delta_pct_points"],
+                                                   "losses_avoided": gate["losses_avoided"], "passes": gate["passes"]}}
+
+        return {"source": source, "status": report["status"], "wide_fit": fit, "exact_calibration_rows": calibration["rows"],
+                "by_calendar": {name: {arm: metrics(row) for arm, row in rows.items()}
+                                for name, rows in evidence["outcomes"].items() if name != "all"},
+                "adaptive_admissions": {name: walk["positions"]["paid"]["n"] for name, walk in evidence["six_hour_rules"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6429,6 +6480,7 @@ def cross_section_direction_snapshot(root, paper):
                 "pool_score_calibration": paired_direction_snapshot(directory, report, "pool_score_calibration"),
                 "pool_down_short_followup": pool_down_short_followup_snapshot(directory, report),
                 "target_horizon_replay": target_horizon_snapshot(directory, report),
+                "wide_horizon_replay": wide_horizon_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

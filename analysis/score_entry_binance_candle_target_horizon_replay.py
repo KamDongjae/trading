@@ -30,17 +30,28 @@ REPLAY, STUDY = archive.REPLAY, archive.PARENT.STUDY
 SIDES = ("LONG", "SHORT")
 
 
-def bar_inputs(path):
-    """Use open timestamps for prices, and expose a feature only after its bar closes."""
+def read_bars(path, *, with_turnover=False):
     raw = path.read_bytes()
-    bars = pd.read_csv(BytesIO(raw), usecols=["ts_kst", "open", "high", "low", "close", "volume"])
+    columns = ["ts_kst", "open", "high", "low", "close", "volume"]
+    if with_turnover:
+        columns.append("value")
+    bars = pd.read_csv(BytesIO(raw), usecols=lambda name: name in columns)
     bars["ts_kst"] = pd.to_datetime(bars.ts_kst, format="ISO8601")
     bars = bars.drop_duplicates("ts_kst", keep="last").set_index("ts_kst").sort_index().asfreq("h")
+    return bars, sha256(raw).hexdigest()
+
+
+def closed_features(bars, traded):
+    return prob_model.build_features(bars).loc[traded, list(FIELDS[:-1])].shift(freq=HOUR)
+
+
+def bar_inputs(path):
+    """Use open timestamps for prices, and expose a feature only after its bar closes."""
+    bars, digest = read_bars(path)
     traded = bars.volume.gt(0.) & bars.close.gt(0.)
-    features = prob_model.build_features(bars).loc[traded].shift(freq=HOUR)
     close = bars.close.where(traded)
     moves = pd.DataFrame({f"moves{h}": np.sign(close.shift(-h) / close - 1.) for h in (4, 24)}).shift(freq=HOUR)
-    return features[list(FIELDS[:-1])], moves, sha256(raw).hexdigest()
+    return closed_features(bars, traded), moves, digest
 
 
 def attach(rows, directory=HISTORY):

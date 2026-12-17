@@ -13,6 +13,7 @@ MAX_PRIOR_AGE = pd.Timedelta(hours=24)
 BOUNDARY = pd.Timedelta(minutes=1)
 SIDE = {"LONG": 1, "SHORT": -1}
 LIMIT = 100
+MAX_PAGES = 200
 
 
 def epoch_ms(at):
@@ -21,7 +22,7 @@ def epoch_ms(at):
 
 def parse_events(entries, contract, start, end):
     start_ms, end_ms = epoch_ms(start), epoch_ms(end)
-    if not isinstance(entries, list) or len(entries) >= LIMIT:
+    if not isinstance(entries, list):
         raise ValueError(f"Incomplete funding response for {contract}")
     events = {}
     for event in entries:
@@ -38,18 +39,33 @@ def parse_events(entries, contract, start, end):
     return pd.DataFrame.from_dict(events, orient="index", columns=["rate", "mark"]).sort_index()
 
 
-def fetch_events(contract, start, end):
-    parameters = {"symbol": contract, "startTime": epoch_ms(start), "endTime": epoch_ms(end), "limit": LIMIT}
+def fetch_page(parameters):
     for attempt in range(2):
         response = None
         try:
             response = requests.get(FUNDING_API, params=parameters, timeout=(4, 8))
             response.raise_for_status()
-            entries = response.json()
-            return entries, parse_events(entries, contract, start, end)
+            page = response.json()
+            if not isinstance(page, list):
+                raise ValueError(f"Incomplete funding response for {parameters['symbol']}")
+            return page
         except (requests.RequestException, ValueError):
             if attempt or (response is not None and response.status_code in (418, 429)):
                 raise
+
+
+def fetch_events(contract, start, end):
+    cursor, end_ms, entries = epoch_ms(start), epoch_ms(end), []
+    for _ in range(MAX_PAGES):
+        page = fetch_page({"symbol": contract, "startTime": cursor, "endTime": end_ms, "limit": LIMIT})
+        entries.extend(page)
+        if len(page) < LIMIT:
+            return entries, parse_events(entries, contract, start, end)
+        following = max(int(event["fundingTime"]) for event in page) + 1
+        if following <= cursor:
+            break
+        cursor = following
+    raise ValueError(f"Incomplete funding response for {contract}")
 
 
 def mark_candle(contract, stamp):
