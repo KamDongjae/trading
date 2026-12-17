@@ -5549,7 +5549,7 @@ def parallel_regime_confirmation_snapshot(directory, parent):
             if reached:
                 model, cut, row = max(reached, key=lambda item: item[2]["n"])
                 summary["largest_sample_reaching_win_and_net"] = {"model": model, "cut": float(cut), **{
-                    key: row[key] for key in ("n", "wins", "sum_net_pct", "failed_checks")}}
+                    key: row[key] for key in ("n", "wins", "sum_net_pct", "by_archive", "failed_checks")}}
             by_context[context] = summary
 
         return {"source": source, "status": report["status"],

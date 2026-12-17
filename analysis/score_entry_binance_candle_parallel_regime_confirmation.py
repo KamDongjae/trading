@@ -12,7 +12,7 @@ import score_entry_binance_candle_admission_walk as walk
 import score_entry_binance_candle_cost_consensus_transfer as archive
 import score_entry_binance_candle_minute_label_refit as minute
 import score_entry_binance_candle_raw_direction_policy as policy
-from score_entry_net_policy_audit import kst_now
+from score_entry_net_policy_audit import kst_now, observed_target
 from simulation_review import write_json
 
 
@@ -170,7 +170,7 @@ def parallel_confirmation(frames):
     return {"positions": walk.settled_statistics(booked), "actions": booked, "transitions": transitions}
 
 
-def cutoff_diagnostics(frames):
+def cutoff_diagnostics(frames, archives):
     """Measure which checks fail on the fully settled archive, without selecting a rule."""
     contexts = {}
     for model, variants in frames.items():
@@ -186,6 +186,11 @@ def cutoff_diagnostics(frames):
                 sign = 1. if side == "LONG" else -1.
                 matched = proof["matched_trade_count_and_cost"]
                 omissions = proof["funded_omit_each_entry_month"]
+                by_archive = {}
+                for archive_name in ("primary_2026", "other_calendars"):
+                    net = pd.Series([row["trial_net"] for row in admitted if archives[row["signal_at"]] == archive_name], dtype=float)
+                    outcome = observed_target(net)
+                    by_archive[archive_name] = {key: outcome[key] for key in ("n", "wins", "sum_net_pct")}
                 cuts[f"{floor:.3f}"] = {
                     "n": paid["n"], "wins": paid["wins"], "sum_net_pct": paid["sum_net_pct"],
                     "months": proof["verified_trade_months"], "matched_n": matched["positions_per_arm"],
@@ -193,6 +198,7 @@ def cutoff_diagnostics(frames):
                     "meets_win_and_net": paid["meets_55_and_positive_net_in_this_sample"],
                     "direction_hits": sum(row["price_sign"] == sign for row in admitted),
                     "right_direction_without_net_win": sum(row["price_sign"] == sign and row["trial_net"] <= 0. for row in admitted),
+                    "by_archive": by_archive,
                     "without_best_trade": {key: proof["funded_without_best_trade"][key] for key in ("n", "wins", "sum_net_pct")},
                     "month_omissions_below_target": {month: {key: outcome[key] for key in ("n", "wins", "sum_net_pct")}
                                                      for month, outcome in omissions.items()
@@ -228,7 +234,9 @@ def main(*, diagnostics_only=False):
                   "parallel_pending_rules": parallel_confirmation(frames)}
     else:
         result = {}
-    diagnostics = cutoff_diagnostics(frames) if complete else {}
+    archives = {row["signal_at"]: "primary_2026" if row["cohort"] == "primary_2026" else "other_calendars"
+                for row in report["plan"][RAW]}
+    diagnostics = cutoff_diagnostics(frames, archives) if complete else {}
     write_json(OUT, {**report, "status": "historical_validation" if complete else "incomplete_pricing",
         "new_exact_receipts": [*report.get("new_exact_receipts", []), *new], "funding_coverage": coverage,
         "evidence": result, "evidence_sha256": STUDY.proof_hash(result),

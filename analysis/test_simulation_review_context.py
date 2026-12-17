@@ -105,7 +105,8 @@ class ReviewContextTest(unittest.TestCase):
             source = directory / "sealed-forecasts.json"
             source.write_bytes(b"registered inputs")
             trial = {"n": 15, "wins": 10, "sum_net_pct": 87.93, "enough_evidence": True,
-                     "meets_win_and_net": True, "failed_checks": ["each_month_omission"]}
+                     "meets_win_and_net": True, "by_archive": {"other_calendars": {"n": 4, "wins": 1, "sum_net_pct": -21.85}},
+                     "failed_checks": ["each_month_omission"]}
             insufficient = {**trial, "n": 3, "enough_evidence": False}
             details = {"range/SHORT": {"registered": {"0.600": trial}}, "up/LONG": {"registered": {"0.550": insufficient}}}
             plan = {"registered": []}
