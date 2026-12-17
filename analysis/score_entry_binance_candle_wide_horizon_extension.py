@@ -21,6 +21,7 @@ REF, STUDY, CROSS, WIDE = followup.REF, followup.STUDY, followup.CROSS, followup
 REPLAY, PICK = followup.REPLAY, followup.PICK
 BOOK, CONTROL = "unused_wide_extension", followup.REGISTERED
 FIXED_RULES = (WIDE.ARMS[1], WIDE.ARMS[2], WIDE.ARMS[3])
+NOMINEE_FIELDS = [*REF.CLOCK, "cohort", "ticker", "contract", "verdict", "probability", "price_up_probability", "price_down_probability"]
 
 
 def inputs():
@@ -61,7 +62,7 @@ def nominate(clocks, observed, catalog):
         on=["signal_at", "market_regime"], how="inner", validate="one_to_one")
     if len(leaders) != len(clocks):
         raise ValueError("Each sealed extension clock needs its original market state and a registered liquid nominee")
-    return leaders, registered["metadata"]["revision"]
+    return leaders[NOMINEE_FIELDS], registered["metadata"]["revision"]
 
 
 def paid_books(forecasts, quotes):
@@ -128,11 +129,17 @@ def main():
         catalog, catalog_proof = followup.quarterly.historical_catalog(frozen["registered_at_kst"])
         leaders, revision = nominate(clocks, observed, catalog)
         print("Nominated an incumbent before repricing or applying the wide models:", len(leaders), flush=True)
-        choices = followup.rerate(before, raw, {BOOK: leaders})[BOOK]
-        plan = {"clocks": frozen["plan"]["clocks"], "forecasts": choices}
-        report = {**terms, "sources": sources, "status": "sealed_before_pricing", "observed_at_kst": kst_now().isoformat(),
+        plan = {"clocks": frozen["plan"]["clocks"], "nominees": CROSS.RECORD(leaders, NOMINEE_FIELDS)}
+        report = {**terms, "sources": sources, "status": "nominees_sealed", "observed_at_kst": kst_now().isoformat(),
                   "calendar_seal_sha256": frozen["seal_sha256"], "nomination_revision": revision, "catalog": catalog_proof,
-                  "reproduced_original_wide_clocks": len(raw), "plan": plan, "seal_sha256": STUDY.proof_hash(plan)}
+                  "nominees_sha256": STUDY.proof_hash(plan["nominees"]), "plan": plan, "seal_sha256": STUDY.proof_hash(plan)}
+        write_json(OUT, report)
+    if "forecasts" not in report["plan"]:
+        leaders = REF.PARSE(pd.DataFrame(report["plan"]["nominees"], columns=NOMINEE_FIELDS))
+        choices = followup.rerate(before, raw, {BOOK: leaders})[BOOK]
+        plan = {**report["plan"], "forecasts": choices}
+        report = {**report, "status": "sealed_before_pricing", "reproduced_original_wide_clocks": len(raw),
+                  "plan": plan, "seal_sha256": STUDY.proof_hash(plan)}
         write_json(OUT, report)
     result, coverage, added = settle(report, carried, before, previous)
     write_json(OUT, {**report, "status": "historical_validation", "priced_at_kst": kst_now().isoformat(),

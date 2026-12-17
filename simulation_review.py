@@ -6321,6 +6321,7 @@ def wide_horizon_extension_snapshot(directory, parent):
         nominee = read_json(directory / "score_entry_binance_candle_cross_section_fresh_holds.json")
         if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
                 or digest(evidence) != report["evidence_sha256"] or digest(fixed["plan"]) != fixed["seal_sha256"]
+                or digest(plan["nominees"]) != report["nominees_sha256"]
                 or plan["clocks"] != fixed["plan"]["clocks"] or report["calendar_seal_sha256"] != fixed["seal_sha256"]
                 or report["nomination_revision"] != nominee["paper_revision"]
                 or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
@@ -6328,7 +6329,10 @@ def wide_horizon_extension_snapshot(directory, parent):
             return {"source": source, "status": "source_mismatch"}
         available = {row["signal_at"] for row in plan["clocks"]}
         taken = set()
+        nominated = {(row["signal_at"], row["contract"]) for row in plan["nominees"]}
         ids = [(row["signal_at"], row["contract"]) for row in plan["forecasts"]["registered"]]
+        if len(nominated) != len(available) or not set(ids) <= nominated:
+            return {"source": source, "status": "mismatched_nominations"}
         for arm, rows in plan["forecasts"].items():
             if [(row["signal_at"], row["contract"]) for row in rows] != ids:
                 return {"source": source, "status": "mismatched_nominations"}
