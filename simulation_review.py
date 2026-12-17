@@ -661,7 +661,7 @@ def direction_research_evidence(calibrated):
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
-                    "empirical_cost_coverage"):
+                    "empirical_cost_coverage", "disagreement_nomination"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -787,7 +787,7 @@ def compact_paper_decision(paper, *, short=False):
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
-                "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage"):
+                "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5629,6 +5629,56 @@ def empirical_cost_coverage_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def disagreement_nomination_snapshot(directory, parent):
+    name = "score_entry_binance_candle_disagreement_nomination.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        detail, sources = report["evidence"], report["sources"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (any(report[key] != parent[key] for key in terms) or "score_entry_binance_candle_parallel_regime_confirmation.json" not in sources
+                or digest(report["plan"]) != report["seal_sha256"] or digest(detail) != report["evidence_sha256"]
+                or any(Path(ref).name != ref or sha256((directory / ref).read_bytes()).hexdigest() != fingerprint
+                       for ref, fingerprint in sources.items())):
+            return {"source": source, "status": "source_mismatch"}
+
+        def summarize(row):
+            funded, matched = row["at_55"], row["same_count"]
+            return {**{key: funded[key] for key in ("n", "wins", "sum_net_pct")}, "replacements": row["admitted_replacements"],
+                    "matched": {"n": matched["trial"]["n"], **{
+                        key: matched[key] for key in ("net_delta_pct_points", "losses_avoided", "passes")}}}
+
+        calendars = ("primary_2026", "other_calendars")
+        capacity_fields = ("priced_alternative_contract_clocks", "reverse_original_contract_wins_on_losses",
+                           "other_contract_same_side_wins_on_losses", "any_priced_direction_and_contract_wins", "wins_required_for_55")
+        capacity = {archive: {key: detail["priced_choice_capacity"][archive][key] for key in capacity_fields} for archive in calendars}
+        dissent = {}
+        for archive in calendars:
+            sample = detail["opposite_side_diagnostic_by_label_votes"][archive].get("0", {})
+            dissent[archive] = {side: {key: stats[key] for key in ("n", "wins", "sum_net_pct")} for side, stats in sample.items()}
+        walk = detail["walk_forward"]
+        confirmations = {}
+        for transition in walk["transitions"]:
+            if transition["status"] not in ("confirmed", "confirmation_failed"):
+                continue
+            rule = transition["rule"]
+            context = f'{transition["regime"]}/{transition["side"]}'
+            confirmations[context] = {"checked_at_kst": transition["review_at_kst"], "status": transition["status"],
+                                      "model": rule["model"], "cut": rule["cut"], **{
+                                          key: {stat: rule[key]["funded"][stat] for stat in ("n", "wins", "sum_net_pct")}
+                                          for key in ("training", "forward")}}
+        return {"source": source, "status": report["status"], "adaptive_trades": walk["positions"]["paid"]["n"],
+                "latest_confirmations_by_context": confirmations,
+                "fixed_rules_by_archive": {archive: {name: summarize(row) for name, row in detail["fixed_rules"][archive].items()}
+                                           for archive in calendars}, "priced_choice_capacity": capacity,
+                "both_heads_dissent_opposite_side_diagnostic": dissent}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5816,6 +5866,7 @@ def cross_section_direction_snapshot(root, paper):
                 "parallel_regime_confirmation": parallel_regime_confirmation_snapshot(directory, report),
                 "residual_persistence": residual_persistence_snapshot(directory, report),
                 "empirical_cost_coverage": empirical_cost_coverage_snapshot(directory, report),
+                "disagreement_nomination": disagreement_nomination_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
