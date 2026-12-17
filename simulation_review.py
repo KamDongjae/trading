@@ -660,7 +660,7 @@ def direction_research_evidence(calibrated):
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
-                    "low_long_archive_attribution", "minute_label_transfer"):
+                    "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -785,7 +785,8 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["up_short_variance_extension"] = up_short_variance
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
-    for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer"):
+    for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
+                "parallel_regime_confirmation"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5519,6 +5520,47 @@ def minute_label_transfer_snapshot(directory, parent):
     return summary
 
 
+def parallel_regime_confirmation_snapshot(directory, parent):
+    name = "score_entry_binance_candle_parallel_regime_confirmation.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        evidence = report["evidence"]
+        diagnostics = report["fixed_cut_archive_diagnostics"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        sources = report["sources"]
+        if (any(report[key] != parent[key] for key in terms) or report["funding_coverage"]["missing_across_all_calendars"]
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or digest(diagnostics) != report["diagnostics_sha256"] or not sources
+                or any(Path(ref).name != ref or sha256((directory / ref).read_bytes()).hexdigest() != fingerprint
+                       for ref, fingerprint in sources.items())):
+            return {"source": source, "status": "source_mismatch"}
+
+        by_context = {}
+        for context, models in diagnostics.items():
+            options = [(model, cut, row) for model, cuts in models.items() for cut, row in cuts.items()]
+            adequate = [row for _, _, row in options if row["enough_evidence"]]
+            reached = [(model, cut, row) for model, cut, row in options if row["enough_evidence"] and row["meets_win_and_net"]]
+            summary = {"cuts_with_sufficient_evidence": len(adequate), "cuts_with_sample_and_win_and_net": len(reached),
+                       "max_settled_trades": max(row["n"] for _, _, row in options)}
+            if reached:
+                model, cut, row = max(reached, key=lambda item: item[2]["n"])
+                summary["largest_sample_reaching_win_and_net"] = {"model": model, "cut": float(cut), **{
+                    key: row[key] for key in ("n", "wins", "sum_net_pct", "failed_checks")}}
+            by_context[context] = summary
+
+        return {"source": source, "status": report["status"],
+                "opportunity_clocks": evidence["single_pending_rule"]["opportunity_clocks"],
+                "walk_forward": {method: {"booked": row["positions"]["paid"]["n"],
+                    "confirmed_transitions": sum(step["status"] == "confirmed" for step in row["transitions"])}
+                    for method, row in evidence.items()}, "fixed_cut_archive_diagnostics": by_context}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5703,6 +5745,7 @@ def cross_section_direction_snapshot(root, paper):
                 "low_raw_score_transfer": low_raw_score_transfer_snapshot(directory, report),
                 "low_long_archive_attribution": low_long_archive_attribution_snapshot(directory, report),
                 "minute_label_transfer": minute_label_transfer_snapshot(directory, report),
+                "parallel_regime_confirmation": parallel_regime_confirmation_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

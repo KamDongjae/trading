@@ -34,6 +34,9 @@ class ReviewContextTest(unittest.TestCase):
         minute_transfer = {"source": "results/score_entry_binance_candle_minute_label_transfer.json",
                            "status": "historical_validation", "independent_clocks": 412,
                            "independent_at_55": {"quarterly_matched_minute": {"n": 4, "wins": 1}}}
+        parallel = {"source": "results/score_entry_binance_candle_parallel_regime_confirmation.json",
+                    "status": "historical_validation", "opportunity_clocks": 1360,
+                    "walk_forward": {"parallel_pending_rules": {"booked": 0, "confirmed_transitions": 0}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
@@ -43,7 +46,8 @@ class ReviewContextTest(unittest.TestCase):
                                                  "cost_consensus_transfer": cost_consensus,
                                                  "low_raw_score_transfer": low_raw,
                                                  "low_long_archive_attribution": long_attribution,
-                                                 "minute_label_transfer": minute_transfer}}}}
+                                                 "minute_label_transfer": minute_transfer,
+                                                 "parallel_regime_confirmation": parallel}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -71,6 +75,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["low_long_archive_attribution"], long_attribution)
         self.assertEqual(cross["minute_label_transfer"], minute_transfer)
         self.assertEqual(short_cross["minute_label_transfer"], minute_transfer)
+        self.assertEqual(cross["parallel_regime_confirmation"], parallel)
+        self.assertEqual(short_cross["parallel_regime_confirmation"], parallel)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
@@ -89,6 +95,39 @@ class ReviewContextTest(unittest.TestCase):
             review.write_json(report, {**parent, "status": "historical_validation", "plan": plan, "seal_sha256": digest(plan),
                                        "evidence": evidence, "evidence_sha256": digest(original)})
             self.assertEqual(review.contract_direction_replay_snapshot(directory, parent)["status"], "source_mismatch")
+
+    def test_parallel_snapshot_distinguishes_sample_size_and_failed_checks(self):
+        terms = {"revision": "registered", "expanded_revision": "expanded", "fee_per_side": .0004, "slippage_per_side": .007,
+                 "entry_delay_minutes": 5, "hold_minutes": 240, "score_floor": .55}
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            source = directory / "sealed-forecasts.json"
+            source.write_bytes(b"registered inputs")
+            trial = {"n": 15, "wins": 10, "sum_net_pct": 87.93, "enough_evidence": True,
+                     "meets_win_and_net": True, "failed_checks": ["each_month_omission"]}
+            insufficient = {**trial, "n": 3, "enough_evidence": False}
+            details = {"range/SHORT": {"registered": {"0.600": trial}}, "up/LONG": {"registered": {"0.550": insufficient}}}
+            plan = {"registered": []}
+            evidence = {"single_pending_rule": {"opportunity_clocks": 1360, "positions": {"paid": {"n": 0}}, "transitions": []}}
+            payload = {**terms, "status": "historical_validation", "funding_coverage": {"missing_across_all_calendars": 0},
+                       "plan": plan, "evidence": evidence, "fixed_cut_archive_diagnostics": details,
+                       "seal_sha256": digest(plan), "evidence_sha256": digest(evidence), "diagnostics_sha256": digest(details),
+                       "sources": {source.name: sha256(source.read_bytes()).hexdigest()}}
+            path = directory / "score_entry_binance_candle_parallel_regime_confirmation.json"
+            review.write_json(path, payload)
+            snapshot = review.parallel_regime_confirmation_snapshot(directory, terms)
+            self.assertEqual(snapshot["status"], "historical_validation")
+            self.assertEqual(snapshot["walk_forward"]["single_pending_rule"]["booked"], 0)
+            archive = snapshot["fixed_cut_archive_diagnostics"]
+            self.assertEqual(archive["range/SHORT"]["largest_sample_reaching_win_and_net"]["failed_checks"], ["each_month_omission"])
+            self.assertEqual(archive["up/LONG"]["cuts_with_sample_and_win_and_net"], 0)
+            self.assertEqual(archive["up/LONG"]["max_settled_trades"], 3)
+            review.write_json(path, {**payload, "fixed_cut_archive_diagnostics": {}})
+            self.assertEqual(review.parallel_regime_confirmation_snapshot(directory, terms)["status"], "source_mismatch")
+            review.write_json(path, payload)
+            source.write_bytes(b"changed inputs")
+            self.assertEqual(review.parallel_regime_confirmation_snapshot(directory, terms)["status"], "source_mismatch")
 
     def test_context_limit_retries_without_masking_other_runtime_errors(self):
         full = {"result": {"run_id": "2026-12-17T06:00+09:00"}, "samples": [1, 2]}
