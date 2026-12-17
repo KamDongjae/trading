@@ -116,29 +116,52 @@ def fetch_account(api):
 
 
 def fetch_income(api, now=None):
-    """최근 7일 실현손익(USDT, 수수료·펀딩 포함)과 정리 내역(코인·분 단위로 묶음)."""
+    """최근 7일 실현손익(USDT, 수수료·펀딩 포함)과 정리 내역(코인·분 단위로 묶음).
+
+    [2026-12-17] page 번호 대신 시각 커서로 이어 받고 중복을 제거한다. 받은 내역은 api 객체에 캐시해서
+    다음 조회는 새 내역만 받는다. 한 번에 다 못 받으면 partial=True, 다음 조회가 이어서 받는다."""
     now = now or datetime.now(KST)
     today = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     start = int((now - timedelta(days=7)).timestamp() * 1000) + 60_000
-    out = {"today": 0.0, "week": 0.0, "partial": False, "closed": []}
-    closed = {}
-    for page in range(1, INCOME_MAX_PAGES + 1):
-        rows = api._req("GET", "/fapi/v1/income", {"startTime": start, "limit": 1000, "page": page}, signed=True)
+    cache = getattr(api, "_income_cache", None)
+    if cache is None:
+        cache = api._income_cache = {"rows": {}, "cursor": start}
+    seen = cache["rows"]
+    # 늦게 올라오는 내역을 위해 다 따라잡은 뒤에는 10분 겹쳐서 다시 읽음(중복은 키로 걸러짐)
+    cursor = max(start, cache["cursor"] - (600_000 if cache.get("done") else 0))
+    cache["done"] = False
+    for _ in range(INCOME_MAX_PAGES * 3):
+        rows = api._req("GET", "/fapi/v1/income", {"startTime": cursor, "limit": 1000}, signed=True)
+        last = cursor
         for r in rows:
-            if r.get("asset") != "USDT" or r.get("incomeType") not in REALIZED_TYPES:
-                continue
-            v, ms = float(r["income"]), int(r["time"])
-            out["week"] += v
-            if ms >= today:
-                out["today"] += v
-            if r["incomeType"] == "REALIZED_PNL":
-                k = (ms // 60000, r["symbol"])
-                closed[k] = closed.get(k, 0.0) + v
+            ms = int(r["time"])
+            last = max(last, ms)
+            key = (r.get("incomeType"), str(r.get("tranId", "")), r.get("symbol"), str(r.get("tradeId", "")),
+                   ms, r.get("income"), r.get("asset"))
+            seen[key] = r
+        cache["cursor"] = last
         if len(rows) < 1000:
+            cache["done"] = True
             break
-    else:
-        out["partial"] = True
-    out["closed"] = [(datetime.fromtimestamp(m * 60, KST), s, v) for (m, s), v in sorted(closed.items(), reverse=True)]
+        cursor = last if last > cursor else cursor + 1   # 경계 ms는 다시 포함. 한 ms가 1000건이면 다음 ms로
+        cache["cursor"] = cursor
+    out = {"today": 0.0, "week": 0.0, "partial": not cache["done"], "closed": []}
+    closed = {}
+    for key, r in list(seen.items()):
+        ms = int(r["time"])
+        if ms < start:
+            del seen[key]
+            continue
+        if r.get("asset") != "USDT" or r.get("incomeType") not in REALIZED_TYPES:
+            continue
+        v = float(r["income"])
+        out["week"] += v
+        if ms >= today:
+            out["today"] += v
+        if r["incomeType"] == "REALIZED_PNL":
+            k = (ms // 60000, r["symbol"])
+            closed[k] = closed.get(k, 0.0) + v
+    out["closed"] = [(datetime.fromtimestamp(m * 60, KST), s_, v) for (m, s_), v in sorted(closed.items(), reverse=True)]
     return out
 
 
