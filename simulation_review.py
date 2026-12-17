@@ -659,7 +659,7 @@ def direction_research_evidence(calibrated):
                     "vintage_cost_calibration", "capacity_cut_replay", "admission_order_fit", "capacity_confirmation",
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
-                    "local_veto_pending_confirmation", "cost_consensus_transfer"):
+                    "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -784,8 +784,9 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["up_short_variance_extension"] = up_short_variance
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
-    if cost_consensus := cross.get("cost_consensus_transfer"):
-        cross_summary["cost_consensus_transfer"] = cost_consensus
+    for key in ("cost_consensus_transfer", "low_raw_score_transfer"):
+        if study := cross.get(key):
+            cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
     result["calibrated_liquid_universe"] = {**pick(model, ("source", "status", "by_regime", "market_observation_coverage", "return_settlement_audit")),
@@ -5416,6 +5417,37 @@ def cost_consensus_transfer_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def low_raw_score_transfer_snapshot(directory, parent):
+    name = "score_entry_binance_candle_low_raw_score_transfer.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        refs = tuple(f"score_entry_binance_candle_cross_section_{arm}_paper_registration.json"
+                     for arm in ("break_even", "expanded_training", "funded_outcome"))
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        evidence, coverage = report["evidence"], report["funding_coverage"]
+        if (any(report[key] != parent[key] for key in terms) or coverage["missing_exact"]
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or any(sha256((directory / file).read_bytes()).hexdigest() != report["sources"][file] for file in refs)):
+            return {"source": source, "status": "source_mismatch"}
+
+        def paid(row):
+            view = row["low_raw_score"]
+            return {key: view[key] for key in ("n", "wins", "sum_net_pct")}
+
+        return {"source": source, "status": report["status"], "raw_low_score_interval": report["raw_low_score_interval"],
+                "exact_four_hour_contract_clocks": coverage["required_contract_clocks"],
+                "subfloor_at_funded_55": {calendar: {arm: paid(slices["all"][arm])
+                    for arm in ("break_even", "expanded_training", "funded_outcome")} for calendar, slices in evidence.items()},
+                "subfloor_down_long_break_even": {calendar: paid(slices["down/LONG"]["break_even"])
+                                                  for calendar, slices in evidence.items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5597,6 +5629,7 @@ def cross_section_direction_snapshot(root, paper):
                 "up_short_variance_extension": up_short_variance_extension_snapshot(directory, report),
                 "local_veto_pending_confirmation": local_veto_pending_confirmation_snapshot(directory, report),
                 "cost_consensus_transfer": cost_consensus_transfer_snapshot(directory, report),
+                "low_raw_score_transfer": low_raw_score_transfer_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

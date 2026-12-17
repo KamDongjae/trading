@@ -25,13 +25,17 @@ class ReviewContextTest(unittest.TestCase):
         cost_consensus = {"source": "results/score_entry_binance_candle_cost_consensus_transfer.json",
                           "status": "historical_validation", "independent_guarded": {"n": 36, "wins": 12},
                           "same_count": {"passes": False}}
+        low_raw = {"source": "results/score_entry_binance_candle_low_raw_score_transfer.json", "status": "historical_validation",
+                   "subfloor_down_long_break_even": {"additional_archives": {"n": 21, "wins": 13},
+                                                     "additional_expanded_holdout": {"n": 8, "wins": 3}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
                      "cross_section_direction": {"older": old_study, "contract_direction_replay": confirmation,
                                                  "up_short_variance_extension": up_short,
                                                  "local_veto_pending_confirmation": local_veto,
-                                                 "cost_consensus_transfer": cost_consensus}}}}
+                                                 "cost_consensus_transfer": cost_consensus,
+                                                 "low_raw_score_transfer": low_raw}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -53,6 +57,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["up_short_variance_extension"], up_short)
         self.assertEqual(short_cross["local_veto_pending_confirmation"], local_veto)
         self.assertEqual(short_cross["cost_consensus_transfer"], cost_consensus)
+        self.assertEqual(cross["low_raw_score_transfer"], low_raw)
+        self.assertEqual(short_cross["low_raw_score_transfer"], low_raw)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
