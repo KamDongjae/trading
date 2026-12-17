@@ -11,6 +11,26 @@ import simulation_review as review
 
 
 class ReviewContextTest(unittest.TestCase):
+    def test_short_review_retains_refit_and_forward_decisions(self):
+        outcome = {"n": 12, "wins": 7, "sum_net_pct": 4., "selection_rows": "x" * 5000}
+        score = {"priced": 12, "hits": 8, "funded": outcome}
+        metrics = {"directions_and_actual_win_rate": score, "at_55": score,
+                   "equal_count_month_regime_side_at_55": {"fixed": outcome, "trial": outcome, "passes": True}}
+        paper = {"cross_section_forward_paper": {"by_score": {"probability": {
+            "reserved_nonoverlapping_clocks": 12, "by_regime": {"range": {"admitted_at_55": 12, "funded_at_55": outcome}},
+            "latest": {"price_windows": "x" * 5000}}}},
+            "calibrated_liquid_universe": {"direction_research_evidence": {"cross_section_direction": {
+                "quarterly_refit": {"source": "results/refit.json", "results": {"all": {"registered": metrics}}}}}}}
+        short = review.compact_paper_decision(paper, short=True)
+        actual = short["cross_section_forward_paper"]["by_score"]["probability"]
+        self.assertEqual(actual["by_regime"]["range"]["funded_at_55"], {"n": 12, "wins": 7, "sum_net_pct": 4.})
+        study = short["calibrated_liquid_universe"]["direction_research_evidence"]["cross_section_direction"]["quarterly_refit"]
+        summary = study["results"]["all"]["registered"]
+        self.assertEqual(summary["at_55"]["hits"], 8)
+        self.assertTrue(summary["equal_count_month_regime_side_at_55"]["passes"])
+        self.assertNotIn("selection_rows", json.dumps(short))
+        self.assertIn("selection_rows", json.dumps(review.compact_paper_decision(paper)))
+
     def test_historical_details_stay_in_the_artifact(self):
         outcomes = {"outcomes": {"correct": 4, "opposite": 14}}
         thresholds = {"admissions": {"down": {"admitted": 0}}}

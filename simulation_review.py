@@ -732,6 +732,13 @@ def compact_paper_decision(paper, *, short=False):
     def pick(row, keys):
         return {key: row[key] for key in keys if key in row}
 
+    def paid_summary(row):
+        return pick(row or {}, ("n", "wins", "win_pct", "sum_net_pct", "meets_55_and_positive_net_in_this_sample"))
+
+    def direction_summary(row):
+        return {**pick(row, ("priced", "hits", "right_direction_without_net_win", "brier_three_way", "score_strength_aligned")),
+                "funded": paid_summary(row.get("funded", {}))}
+
     result = pick(paper, ("source", "status", "observed_at_kst", "same_review_slot", "full_results_file", "hold_hours", "win_floor",
                           "fee_per_side", "slippage_per_side", "all_official_observations", "independent_holdout_inventory"))
     forward = paper.get("cross_section_forward_paper", {})
@@ -739,6 +746,14 @@ def compact_paper_decision(paper, *, short=False):
         result["cross_section_forward_paper"] = pick(forward, (
             "source", "status", "revision", "observed_at_kst", "same_review_slot", "published_clocks", "settlement_coverage",
             "sealed_score_direction_alignment", "price_direction_verification", "by_score", "adaptive_thresholds", "settlement_followup"))
+        if short and "by_score" in forward:
+            result["cross_section_forward_paper"]["by_score"] = {
+                name: {**pick(row, ("reserved_nonoverlapping_clocks",)),
+                       "by_regime": {state: {**pick(cell, ("admitted_at_55", "disjoint_direction_checks",
+                                                          "actual_price_direction_hits", "actual_price_direction_hits_at_55")),
+                                             "funded_at_55": paid_summary(cell.get("funded_at_55", {}))}
+                                     for state, cell in row.get("by_regime", {}).items()}}
+                for name, row in forward["by_score"].items()}
         if prospective := forward.get("prospective_validation"):
             detail = {}
             for arm, row in prospective.get("arms", {}).items():
@@ -779,6 +794,17 @@ def compact_paper_decision(paper, *, short=False):
     cross_summary["independent"] = {cohort: {side: {state: pick(row, ("nomination_clocks", "highest_score")) | {
         "at_55": pick(row["at_55"], ("funded", "native_funded", "new_price_direction_hits", "old_price_direction_hits", "passes"))}
         for state, row in states.items()} for side, states in sides.items()} for cohort, sides in cross.get("independent", {}).items()}
+    if short:
+        for name in ("exact_2025", "extreme_2026"):
+            if study := cross_summary.get(name):
+                cross_summary[name] = pick(study, ("source", "status", "training", "coverage", "funding_coverage", "transferred_rules"))
+        for variants in cross_summary["independent"].values():
+            for contexts in variants.values():
+                for profile in contexts.values():
+                    measures = profile["at_55"]
+                    for field in ("funded", "native_funded"):
+                        if field in measures:
+                            measures[field] = paid_summary(measures[field])
     index_fields = ("source", "status", "passes_both_calendars_by_regime", "passed_contexts", "passed_regimes")
     if not short:
         cross_summary["study_index"] = {name: pick(row, index_fields) for name, row in cross.items()
@@ -786,9 +812,21 @@ def compact_paper_decision(paper, *, short=False):
     scopes = ("all",) if short else ("all", "after_first_update")
     for name in ("quarterly_refit", "minute_label_refit"):
         if study := cross.get(name):
+            results = pick(study.get("results", {}), scopes)
+            if short:
+                packed = {}
+                for mode, row in results.get("all", {}).items():
+                    matched = row.get("equal_count_month_regime_side_at_55", {})
+                    packed[mode] = {"directions_and_actual_win_rate": direction_summary(row.get("directions_and_actual_win_rate", {})),
+                                    "at_55": direction_summary(row.get("at_55", {})),
+                                    "equal_count_month_regime_side_at_55": {**pick(matched, ("net_delta_pct_points", "losses_avoided",
+                                                                                          "fixed_direction_hits", "trial_direction_hits", "passes")),
+                                                                           "fixed": paid_summary(matched.get("fixed", {})),
+                                                                           "trial": paid_summary(matched.get("trial", {}))}}
+                results = {"all": packed} if packed else {}
             cross_summary[name] = {**pick(study, ("source", "status", "coverage", "independent_clocks", "six_hour_admission",
                                                  "six_hour_candidate_transitions")),
-                                   "results": pick(study.get("results", {}), scopes)}
+                                   "results": results}
     if confirmation := cross.get("capacity_confirmation"):
         cross_summary["capacity_confirmation"] = {**pick(confirmation, ("source", "status", "reserved_by_regime", "new_exact_contracts")),
                                                   "results": pick(confirmation.get("results", {}), ("all",))}
