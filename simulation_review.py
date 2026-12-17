@@ -661,7 +661,8 @@ def direction_research_evidence(calibrated):
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
-                    "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag"):
+                    "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
+                    "market_rank_transfer"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -801,7 +802,7 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
-                "rolling_score_reliability", "market_lead_lag"):
+                "rolling_score_reliability", "market_lead_lag", "market_rank_transfer"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5835,6 +5836,51 @@ def market_lead_lag_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def market_rank_transfer_snapshot(directory, parent):
+    name = "score_entry_binance_candle_market_rank_transfer.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        evidence = report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side",
+                 "entry_delay_minutes", "hold_minutes", "score_floor")
+        expected = {"score_entry_binance_candle_parallel_regime_confirmation.json",
+                    "score_entry_binance_candle_market_lead_lag.json"}
+        digest = lambda data: sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (set(report["sources"]) != expected or any(report[key] != parent[key] for key in terms)
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or any(sha256((directory / path).read_bytes()).hexdigest() != fingerprint
+                       for path, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        stats = {}
+        for case in ("chronological_2026", "primary_2026", "other_calendars"):
+            proof = evidence[case]
+            chronology, walk = proof["chronology"], proof["six_hour_rules"]
+            if (not chronology or any(row["first_signal_kst"] <= row["review_at_kst"]
+                    or (row["most_recent_prior_receipt_kst"] and row["most_recent_prior_receipt_kst"] >= row["review_at_kst"])
+                    or case in row["reference_calendars"] for row in chronology)
+                    or len(walk["actions"]) != walk["positions"]["paid"]["n"]
+                    or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["entry_grade"] < row["rank_cut"]
+                           for row in walk["actions"])):
+                return {"source": source, "status": "invalid_validation_order"}
+            at_prior_volume = {}
+            for arm, diagnostics in proof["fixed_retention_diagnostics"].items():
+                sample = diagnostics["1.00"]
+                match = sample["same_month_regime_side_count_vs_original_55"]
+                at_prior_volume[arm] = {**{key: sample["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                                        "matched_n": match["trial"]["n"], "matched_net_delta": match["net_delta_pct_points"],
+                                        "matched_losses_avoided": match["losses_avoided"], "matched_passes": match["passes"]}
+            stats[case] = {"opportunities": proof["nominees"], "covered_by_prior_rank": proof["graded"],
+                           "at_prior_volume": at_prior_volume, "adaptive_admissions": walk["positions"]["paid"]["n"],
+                           "selected_or_confirmed_contexts": sorted({f'{item["regime"]}/{item["side"]}'
+                               for item in walk["transitions"] if item["status"] in ("awaiting_confirmation", "confirmed")})}
+        return {"source": source, "status": report["status"], "causal_reference_days": report["reference_days"], "by_replay": stats}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -6025,6 +6071,7 @@ def cross_section_direction_snapshot(root, paper):
                 "disagreement_nomination": disagreement_nomination_snapshot(directory, report),
                 "rolling_score_reliability": rolling_score_reliability_snapshot(directory, report),
                 "market_lead_lag": market_lead_lag_snapshot(directory, report),
+                "market_rank_transfer": market_rank_transfer_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
