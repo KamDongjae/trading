@@ -150,6 +150,23 @@ def eligible_slots(spec, book, observed, ready_lag):
     return rows, {"opened": opened, "sealed": len(rows), "missing_after_fill": absent, "eligible_for_settlement": sum(row["due"] for row in rows)}
 
 
+def settled_diagnosis(rows):
+    counts = {"right_direction_and_win": 0, "right_direction_but_nonpositive": 0, "opposite_or_flat_and_win": 0,
+              "opposite_or_flat_and_nonpositive": 0}
+    for row in rows:
+        right = row["price_sign"] == (1 if row["verdict"] == "LONG" else -1)
+        won = row["trial_net"] > 0.
+        if right:
+            key = "right_direction_and_win" if won else "right_direction_but_nonpositive"
+        else:
+            key = "opposite_or_flat_and_win" if won else "opposite_or_flat_and_nonpositive"
+        counts[key] += 1
+    required = (round(TARGET * 100) * len(rows) + 99) // 100
+    optimistic = len(rows) - counts["opposite_or_flat_and_nonpositive"]
+    return {**counts, "wins_needed_for_55": required, "max_wins_if_correct_direction_losses_were_rescued": optimistic,
+            "wins_still_needed_at_that_limit": max(0, required - optimistic)}
+
+
 def results(rows):
     summary, confirmed = {}, []
     for name in ARMS:
@@ -170,18 +187,22 @@ def results(rows):
                 if details["probability"] >= TARGET:
                     selected.append(details)
         paid = [row for row in selected if row["trial_net"] is not None]
-        hits = sum(row["price_sign"] == (1 if row["verdict"] == "LONG" else -1) for row in paid)
+        diagnosis = settled_diagnosis(paid)
+        hits = diagnosis["right_direction_and_win"] + diagnosis["right_direction_but_nonpositive"]
         profile = {"forecast_slots": sum(row["arms"][name] is not None for row in rows), "admitted_at_55": len(selected),
                    "admitted_awaiting_maturity": sum(not row["due"] for row in selected),
                    "admitted_due_without_receipt": sum(row["due"] for row in selected) - len(paid),
                    "settled_price_hits_at_55": hits, "settled_at_55": observed_target(pd.Series([row["trial_net"] for row in paid], dtype=float)),
+                   "settlement_diagnosis": diagnosis,
                    "by_regime_and_side": {}}
         for (state, side), group in contexts.items():
             evidence = policy.proof(group, TARGET, diagnostics=True)
             context = f"{state}/{side}"
+            admitted = [row for row in group if row["probability"] >= TARGET and row["trial_net"] is not None]
             profile["by_regime_and_side"][context] = {"settled": evidence["funded"], "months": evidence["verified_trade_months"],
                                                      "matched_n": evidence["matched_trade_count_and_cost"]["positions_per_arm"],
-                                                     "enough_evidence": evidence["enough_evidence"], "failed_checks": evidence["failed_checks"]}
+                                                     "enough_evidence": evidence["enough_evidence"], "failed_checks": evidence["failed_checks"],
+                                                     "settlement_diagnosis": settled_diagnosis(admitted)}
             if name != "registered" and evidence["passes"]:
                 confirmed.append({"arm": name, "context": context, "cut": TARGET})
         summary[name] = profile

@@ -742,7 +742,7 @@ def compact_paper_decision(paper, *, short=False):
             result["cross_section_forward_paper"]["prospective_validation"] = {
                 **pick(prospective, ("status", "source", "validation_revision", "first_signal_kst", "as_of_kst", "slots", "qualifying_contexts")),
                 "arms": {arm: pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
-                                         "settled_price_hits_at_55", "settled_at_55"))
+                                         "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis"))
                          for arm, row in prospective.get("arms", {}).items()}}
         if not short:
             result["cross_section_forward_paper"]["parallel_observers"] = {
