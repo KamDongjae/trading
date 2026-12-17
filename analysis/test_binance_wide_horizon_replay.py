@@ -35,6 +35,19 @@ class WideHorizonReplayTest(unittest.TestCase):
         pd.testing.assert_series_equal(gated.probability, calibrated.probability)
         pd.testing.assert_series_equal(gated.signed_strength, calibrated.signed_strength)
 
+    def test_settlement_reuses_the_sealed_contract_and_market_context(self):
+        signal = pd.Timestamp("2026-06-01T08:00:00")
+        held = pd.DataFrame({"signal_at": [signal], "contract": ["TESTUSDT"], "cohort": ["primary_2026"],
+                             "market_regime": ["down"], "timestamp": [signal], "complete_at": [signal + 4 * replay.HOUR],
+                             "block_start": [signal.normalize()], "long_net_pct": [-4.], "short_net_pct": [1.], "price_sign": [-1.]})
+        selection = {"signal_at": signal.isoformat(), "contract": "TESTUSDT", "cohort": "primary_2026",
+                     "market_regime": "down", "verdict": "SHORT"}
+        traded = replay.rate_plan([selection], held, ["signal_at", "contract"])
+        self.assertEqual(traded.net_pct.tolist(), [1.])
+        self.assertEqual(traded.direction_hit.tolist(), [True])
+        with self.assertRaisesRegex(ValueError, "sealed position"):
+            replay.rate_plan([{**selection, "market_regime": "up"}], held, ["signal_at", "contract"])
+
 
 if __name__ == "__main__":
     unittest.main()
