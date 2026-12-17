@@ -46,6 +46,8 @@ class ProspectiveValidationTest(unittest.TestCase):
         latest = pd.Timestamp("2026-12-17T19:08:00")
         earlier = study.audit(self.spec, (clocks, offers, {(clocks[1]["signal_at"], "BBBUSDT"): both}), latest, self.lag)
         self.assertEqual(earlier["slots"], {"opened": 3, "sealed": 2, "missing_after_fill": 1, "eligible_for_settlement": 1})
+        self.assertEqual(earlier["slots_by_regime"]["range"], {"sealed": 2, "eligible_for_settlement": 1})
+        self.assertEqual(earlier["slots_by_regime"]["surge"], {"sealed": 0, "eligible_for_settlement": 0})
         self.assertEqual(earlier["arms"]["registered"]["settled_at_55"]["n"], 0)
         receipts = {(clocks[1]["signal_at"], "AAAUSDT"): both, (clocks[-1]["signal_at"], "AAAUSDT"): both}
         after = study.audit(self.spec, (clocks, offers, receipts), latest, self.lag)

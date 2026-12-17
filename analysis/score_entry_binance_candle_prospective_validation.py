@@ -212,9 +212,14 @@ def results(rows):
 def audit(spec, book, observed, ready_lag):
     rows, counts = eligible_slots(spec, book, observed, ready_lag)
     profiles, confirmations = results(rows)
+    regimes = {state: {"sealed": 0, "eligible_for_settlement": 0} for state in policy.REGIMES}
+    for row in rows:
+        state = regimes[row["market_regime"]]
+        state["sealed"] += 1
+        state["eligible_for_settlement"] += row["due"]
     return {"status": "observing" if rows else "awaiting_first_signal", "mode": spec["mode"],
             "validation_revision": spec["validation_revision"], "first_signal_kst": spec["first_signal_kst"], "as_of_kst": observed.isoformat(),
-            "slots": counts, "arms": profiles, "qualifying_contexts": confirmations,
+            "slots": counts, "slots_by_regime": regimes, "arms": profiles, "qualifying_contexts": confirmations,
             "selection_sha256": fingerprint([{key: row[key] for key in ("signal_at", "contract", "arms")} for row in rows])}
 
 

@@ -739,11 +739,18 @@ def compact_paper_decision(paper, *, short=False):
             "source", "status", "revision", "observed_at_kst", "same_review_slot", "published_clocks", "settlement_coverage",
             "sealed_score_direction_alignment", "price_direction_verification", "by_score", "adaptive_thresholds", "settlement_followup"))
         if prospective := forward.get("prospective_validation"):
-            result["cross_section_forward_paper"]["prospective_validation"] = {
-                **pick(prospective, ("status", "source", "validation_revision", "first_signal_kst", "as_of_kst", "slots", "qualifying_contexts")),
-                "arms": {arm: pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
-                                         "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis"))
-                         for arm, row in prospective.get("arms", {}).items()}}
+            detail = {}
+            for arm, row in prospective.get("arms", {}).items():
+                profile = pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
+                                     "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis"))
+                if contexts := row.get("by_regime_and_side"):
+                    profile["by_regime_and_side"] = {state: {**pick(cell, ("months", "matched_n", "enough_evidence")),
+                                                               "settled": pick(cell["settled"], ("n", "wins", "sum_net_pct"))}
+                                                        for state, cell in contexts.items()}
+                detail[arm] = profile
+            result["cross_section_forward_paper"]["prospective_validation"] = {**pick(prospective, (
+                "status", "source", "validation_revision", "first_signal_kst", "as_of_kst", "slots", "slots_by_regime", "qualifying_contexts")),
+                "arms": detail}
         if not short:
             result["cross_section_forward_paper"]["parallel_observers"] = {
                 name: pick(row, ("status", "revision", "mode", "observational_only", "score_floor", "funded", "price_direction_hits",
