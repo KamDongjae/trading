@@ -669,7 +669,7 @@ def direction_research_evidence(calibrated):
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
                     "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay", "wide_horizon_followup", "wide_horizon_extension",
-                    "wide_horizon_vintage"):
+                    "wide_horizon_vintage", "wide_vintage_calibration"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -859,7 +859,7 @@ def compact_paper_decision(paper, *, short=False):
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
                 "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay",
-                "wide_horizon_followup", "wide_horizon_extension", "wide_horizon_vintage"):
+                "wide_horizon_followup", "wide_horizon_extension", "wide_horizon_vintage", "wide_vintage_calibration"):
         if study := cross.get(key):
             cross_summary[key] = study
     if short and (extension := cross_summary.get("wide_horizon_extension")):
@@ -869,6 +869,15 @@ def compact_paper_decision(paper, *, short=False):
                                   for arm, row in methods.items()}
                           for scope, methods in extension.get("by_sample", {}).items()
                           if scope not in ("first_half", "second_half")},
+        }
+    if short and (calibration := cross_summary.get("wide_vintage_calibration")):
+        calibration_metrics = ("price_hits", "n", "wins", "sum_net_pct", "passes_deletions",
+                               "same_count_n", "same_count_net_delta_pct_points", "same_count_losses_avoided", "same_count_passes")
+        cross_summary["wide_vintage_calibration"] = {
+            **pick(calibration, ("source", "status", "adaptive_admissions")),
+            "calibration": pick(calibration.get("calibration", {}), ("fit_before_kst", "settled_contracts", "model_agreements")),
+            "results": {scope: {arm: pick(row, calibration_metrics) for arm, row in arms.items()}
+                        for scope, arms in calibration.get("results", {}).items()},
         }
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
@@ -6459,6 +6468,50 @@ def wide_horizon_vintage_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def wide_vintage_calibration_snapshot(directory, parent):
+    name = "score_entry_binance_candle_wide_vintage_calibration.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        plan, evidence, fit = report["plan"], report["evidence"], report["calibration"]
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        fit_basis = {"fit": fit, "prior_features_sha256": report["prior_hourly_sha256"]}
+        if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
+                or digest(evidence) != report["evidence_sha256"] or digest(fit_basis) != report["calibration_sha256"]
+                or not fit["latest_exact_receipt_kst"] < fit["fit_before_kst"]
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
+                       for file, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        vintage = read_json(directory / "score_entry_binance_candle_wide_horizon_vintage.json")
+        keys = [(row["signal_at"], row["contract"]) for row in vintage["plan"]["wide_2025"]]
+        for rows in plan.values():
+            if [(row["signal_at"], row["contract"]) for row in rows] != keys:
+                return {"source": source, "status": "mismatched_calibration_calendars"}
+            for row in rows:
+                up, down = row["price_up_probability"], row["price_down_probability"]
+                if (row["signal_at"] < fit["fit_before_kst"] or row["verdict"] != ("LONG" if up >= down else "SHORT")
+                        or not 0. <= row["probability"] <= max(up, down) or abs(row["signed_strength"] - (up - down)) >= 1.e-10):
+                    return {"source": source, "status": "invalid_calibrated_direction"}
+
+        def metrics(row):
+            paid, matched = row["admitted_at_55"], row["matched_vs_wide_2025"]
+            return {**{key: row[key] for key in ("nominees", "price_hits", "internal_alignment")},
+                    **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
+                    "passes_deletions": row["stability_at_55"]["passes_deletion_checks"],
+                    "same_count_n": matched["trial"]["n"], "same_count_net_delta_pct_points": matched["net_delta_pct_points"],
+                    "same_count_losses_avoided": matched["losses_avoided"], "same_count_passes": matched["passes"]}
+
+        return {"source": source, "status": report["status"], "calibration": fit,
+                "results": {scope: {arm: metrics(row) for arm, row in arms.items()}
+                            for scope, arms in evidence["outcomes"].items() if scope in ("all", "reserved_followup", "unused_extension")},
+                "adaptive_admissions": {name: row["positions"]["paid"]["n"] for name, row in evidence["six_hour_rules"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6699,6 +6752,7 @@ def cross_section_direction_snapshot(root, paper):
                 "wide_horizon_followup": wide_horizon_followup_snapshot(directory, report),
                 "wide_horizon_extension": wide_horizon_extension_snapshot(directory, report),
                 "wide_horizon_vintage": wide_horizon_vintage_snapshot(directory, report),
+                "wide_vintage_calibration": wide_vintage_calibration_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
