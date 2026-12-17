@@ -668,7 +668,7 @@ def direction_research_evidence(calibrated):
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
-                    "pool_down_short_followup"):
+                    "pool_down_short_followup", "target_horizon_replay"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -847,7 +847,7 @@ def compact_paper_decision(paper, *, short=False):
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
-                "paired_model_pool", "pool_score_calibration", "pool_down_short_followup"):
+                "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -6147,6 +6147,52 @@ def paired_direction_snapshot(directory, parent, study):
         return {"source": source, "status": "not_available"}
 
 
+def target_horizon_snapshot(directory, parent):
+    name = "score_entry_binance_candle_target_horizon_replay.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        plan, evidence = report["plan"], report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        chrono = report["fit_chronology"]
+        if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
+                or digest(evidence) != report["evidence_sha256"]
+                or len(chrono) != 2 or any(not row["latest_label_ready_kst"] < row["boundary_kst"] for row in chrono)
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != value
+                       for file, value in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        for rows in plan.values():
+            if len(rows) != report["coverage"]["held_with_closed_features"]:
+                return {"source": source, "status": "source_mismatch"}
+            for row in rows:
+                upward = row["price_up_probability"]
+                if (row["signal_at"] < chrono[-1]["boundary_kst"]
+                        or not 0. <= row["probability"] <= max(upward, 1. - upward)
+                        or not abs(row["signed_strength"] - (2. * upward - 1.)) < 1.e-10
+                        or row["verdict"] != ("LONG" if upward >= .5 else "SHORT")):
+                    return {"source": source, "status": "invalid_score_or_chronology"}
+
+        def evidence_at_cut(row):
+            matched = row["matched_count_cost"]
+            return {**{key: row[key] for key in ("nominees", "registered_price_hits", "price_hits", "internal_alignment",
+                                                "losses_below_minus_5", "average_loss_pct")},
+                    **{key: row["admitted_at_55"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "matched_n": matched["trial"]["n"], "matched_passes": matched["passes"],
+                    "matched_net_delta_pct_points": matched["net_delta_pct_points"], "matched_losses_avoided": matched["losses_avoided"]}
+
+        return {"source": source, "status": report["status"], "coverage": report["coverage"],
+                "fit_rows": chrono[-1]["rows"], "by_calendar": {
+                    name: {arm: evidence_at_cut(row) for arm, row in item["results"].items()}
+                    for name, item in evidence["outcomes"].items() if name != "all"},
+                "adaptive_admissions": {name: walk["positions"]["paid"]["n"]
+                                        for name, walk in evidence["six_hour_rules"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6382,6 +6428,7 @@ def cross_section_direction_snapshot(root, paper):
                 "paired_model_pool": paired_direction_snapshot(directory, report, "paired_model_pool"),
                 "pool_score_calibration": paired_direction_snapshot(directory, report, "pool_score_calibration"),
                 "pool_down_short_followup": pool_down_short_followup_snapshot(directory, report),
+                "target_horizon_replay": target_horizon_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
