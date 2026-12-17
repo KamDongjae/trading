@@ -20,6 +20,12 @@ class WideHorizonReplayTest(unittest.TestCase):
         self.assertAlmostEqual(panel.at[signal, "move4"],
                                100. * (bars.at[signal + 3 * replay.HOUR, "close"] / bars.at[signal, "open"] - 1.))
         self.assertTrue((panel.index + 24 * replay.HOUR < replay.WIDE_END).all())
+        shifted = replay.panel_rows(bars, phases=(1, 3)).set_index("clock")
+        self.assertEqual(set(shifted.index.hour % 4), {1, 3})
+        self.assertEqual(shifted.at[signal + replay.HOUR, "turnover"], 1_000_230.)
+        for _, rows in shifted.groupby(shifted.index.hour % 4):
+            self.assertTrue((rows.index.to_series().diff().dropna() >= 4 * replay.HOUR).all())
+        self.assertTrue((shifted.index + 24 * replay.HOUR < replay.WIDE_END).all())
 
     def test_expected_payoff_can_veto_without_changing_the_forecast(self):
         rows = pd.DataFrame({"price_sign": [1., -1.], "long_net_pct": [2., -5.], "short_net_pct": [-4., 3.]})

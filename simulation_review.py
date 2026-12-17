@@ -669,7 +669,7 @@ def direction_research_evidence(calibrated):
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
                     "market_rank_transfer", "direction_recovery", "consensus_error", "paired_model_pool", "pool_score_calibration",
                     "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay", "wide_horizon_followup", "wide_horizon_extension",
-                    "wide_horizon_vintage", "wide_vintage_calibration"):
+                    "wide_horizon_vintage", "wide_vintage_calibration", "wide_clock_offsets"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -860,7 +860,7 @@ def compact_paper_decision(paper, *, short=False):
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
                 "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error",
                 "paired_model_pool", "pool_score_calibration", "pool_down_short_followup", "target_horizon_replay", "wide_horizon_replay",
-                "wide_horizon_followup", "wide_horizon_extension", "wide_horizon_vintage", "wide_vintage_calibration"):
+                "wide_horizon_followup", "wide_horizon_extension", "wide_horizon_vintage", "wide_vintage_calibration", "wide_clock_offsets"):
         if study := cross.get(key):
             cross_summary[key] = study
     if short and (extension := cross_summary.get("wide_horizon_extension")):
@@ -879,6 +879,12 @@ def compact_paper_decision(paper, *, short=False):
             "calibration": pick(calibration.get("calibration", {}), ("fit_before_kst", "settled_contracts", "model_agreements")),
             "results": {scope: {arm: pick(row, calibration_metrics) for arm, row in arms.items()}
                         for scope, arms in calibration.get("results", {}).items()},
+        }
+    if short and (offsets := cross_summary.get("wide_clock_offsets")):
+        cross_summary["wide_clock_offsets"] = {
+            **pick(offsets, ("source", "status", "training_grids", "adaptive_admissions")),
+            "by_calendar": pick(offsets.get("by_calendar", {}), ("all", "unused_extension", "extension_offset_3")),
+            "by_evaluation_offset": pick(offsets.get("by_evaluation_offset", {}), ("3",)),
         }
     if not short and (walk := cross.get("admission_walk")):
         cross_summary["admission_walk"] = walk
@@ -6547,6 +6553,55 @@ def wide_vintage_calibration_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def wide_clock_offsets_snapshot(directory, parent):
+    name = "score_entry_binance_candle_wide_clock_offsets.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        plan, evidence = report["plan"], report["evidence"]
+        fits, before = report["training_grids"], report["training_before_kst"]
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if (any(report[key] != parent[key] for key in terms) or digest(plan) != report["seal_sha256"]
+                or digest(evidence) != report["evidence_sha256"] or set(fits) != {"1", "2", "3"}
+                or any(row["latest_24h_label_kst"] >= before or not row["clocks"] for row in fits.values())
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
+                       for file, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+        baseline = read_json(directory / "score_entry_binance_candle_wide_horizon_vintage.json")
+        if baseline["current_model_revision"] != report["frozen_baseline_revision"] or baseline["plan"]["wide_2025"] != plan["wide_2025"]:
+            return {"source": source, "status": "changed_baseline"}
+        keys = ("signal_at", "contract", "market_regime", "cohort")
+        identity = [tuple(row[key] for key in keys) for row in plan["wide_2025"]]
+        for rows in plan.values():
+            if [tuple(row[key] for key in keys) for row in rows] != identity:
+                return {"source": source, "status": "mismatched_offset_calendars"}
+            for row in rows:
+                up, down = row["price_up_probability"], row["price_down_probability"]
+                if (row["signal_at"] < before or row["verdict"] != ("LONG" if up >= down else "SHORT")
+                        or not 0. <= row["probability"] <= max(up, down) or abs(row["signed_strength"] - (up - down)) >= 1.e-10):
+                    return {"source": source, "status": "invalid_offset_direction"}
+
+        def metrics(row):
+            paid, matched = row["admitted_at_55"], row["matched_vs_wide_2025"]
+            stability = row["stability_at_55"]
+            return {**{key: row[key] for key in ("nominees", "price_hits", "price_misses_corrected_vs_base", "price_hits_lost_vs_base")},
+                    **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
+                    "without_best": {key: stability["without_best"][key] for key in ("n", "wins", "sum_net_pct")},
+                    "passes_deletions": stability["passes_deletion_checks"], "same_count_n": matched["trial"]["n"],
+                    "same_count_net_delta_pct_points": matched["net_delta_pct_points"],
+                    "same_count_losses_avoided": matched["losses_avoided"], "same_count_passes": matched["passes"]}
+
+        return {"source": source, "status": report["status"], "training_grids": fits,
+                **{key: {scope: {arm: metrics(row) for arm, row in arms.items()} for scope, arms in evidence[key].items()}
+                   for key in ("by_calendar", "by_evaluation_offset")},
+                "adaptive_admissions": {name: row["positions"]["paid"]["n"] for name, row in evidence["six_hour_rules"].items()}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def pool_down_short_followup_snapshot(directory, parent):
     name = "score_entry_binance_candle_pool_down_short_followup.json"
     source = f"results/{name}"
@@ -6788,6 +6843,7 @@ def cross_section_direction_snapshot(root, paper):
                 "wide_horizon_extension": wide_horizon_extension_snapshot(directory, report),
                 "wide_horizon_vintage": wide_horizon_vintage_snapshot(directory, report),
                 "wide_vintage_calibration": wide_vintage_calibration_snapshot(directory, report),
+                "wide_clock_offsets": wide_clock_offsets_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
