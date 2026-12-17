@@ -12,6 +12,7 @@ from threadpoolctl import threadpool_limits
 import register_binance_cross_section_paper as registration
 import score_entry_binance_candle_prospective_validation as prospective
 import score_entry_binance_candle_raw_direction_policy as policy
+import score_entry_binance_candle_wide_vintage_consensus_paper as consensus
 from score_entry_binance_candle_forward import save_once
 from score_entry_net_policy_audit import kst_now, observed_target
 from simulation_review import write_json
@@ -114,6 +115,14 @@ def score(rows, plan):
                        signed_strength=up - down, probability=probability)
 
 
+def closed_forecast(feature, plan):
+    row = score(feature, plan).iloc[0]
+    forecast = {"verdict": row.verdict, "score": float(row.probability), "price_up": float(row.price_up_probability),
+                "price_down": float(row.price_down_probability), "strength": float(row.signed_strength)}
+    prospective.forecast(forecast["verdict"], forecast["score"], forecast["price_up"], forecast["price_down"], forecast["strength"])
+    return forecast
+
+
 def bars_through(ticker, live, signal, directory):
     local = pd.read_csv(directory / f"binance_{ticker}_1h.csv", usecols=["ts_kst", *BAR_COLUMNS])
     local["ts_kst"] = pd.to_datetime(local.ts_kst, format="ISO8601")
@@ -144,11 +153,16 @@ def nominated_forecast(plan, choices, frames, signal, state, *, directory=HISTOR
         feature[f"market_{regime}"] = float(state == regime)
     if not np.isfinite(feature[plan["features"]].to_numpy()).all():
         raise ValueError("The chosen contract has incomplete wide pre-fill features")
-    row = score(feature, plan).iloc[0]
-    forecast = {"verdict": row.verdict, "score": float(row.probability), "price_up": float(row.price_up_probability),
-                "price_down": float(row.price_down_probability), "strength": float(row.signed_strength)}
-    prospective.forecast(forecast["verdict"], forecast["score"], forecast["price_up"], forecast["price_down"], forecast["strength"])
-    return choice, {"revision": plan["metadata"]["revision"], "trial": forecast}
+    forecast = closed_forecast(feature, plan)
+    entry = {"revision": plan["metadata"]["revision"], "trial": forecast}
+    if (previous := plan.get("consensus")) is not None and due(previous, signal):
+        try:
+            older = closed_forecast(feature, previous)
+            entry[consensus.TRIAL_KEY] = {"revision": previous["metadata"]["revision"], "older": older,
+                                         "trial": consensus.agreement(older, forecast)}
+        except (KeyError, ValueError, TypeError) as error:
+            entry["vintage_consensus_error"] = str(error)
+    return choice, entry
 
 
 def policy_revision(metadata, side):

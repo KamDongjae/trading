@@ -22,6 +22,7 @@ import score_entry_binance_candle_raw_direction_policy as entry_policy
 import score_entry_binance_candle_raw_short_paper as raw_short_paper
 import score_entry_binance_candle_cross_section_regime_models as regime_models
 import score_entry_binance_candle_wide_horizon_paper as wide_horizon
+import score_entry_binance_candle_wide_vintage_consensus_paper as consensus
 from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
@@ -191,6 +192,11 @@ def rank_universe(plan, signal, catalog, warm, symbols, *, deadline=None, wide_p
                     choice, trial = wide_horizon.nominated_forecast(wide_plan, forecasts, frames, signal, rated.market_regime.iat[0])
                     choice[wide_horizon.TRIAL_KEY] = trial
                     scan[wide_horizon.KEY] = "candidate_scored"
+                    if consensus.TRIAL_KEY in trial:
+                        scan[consensus.KEY] = "candidate_scored"
+                    elif issue := trial.get("vintage_consensus_error"):
+                        scan[consensus.KEY] = "scoring_error"
+                        scan[f"{consensus.KEY}_error"] = issue
                 except (KeyError, TypeError, ValueError, OSError) as error:
                     scan[wide_horizon.KEY] = "scoring_error"
                     scan[f"{wide_horizon.KEY}_error"] = str(error)
@@ -244,6 +250,9 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
                 trial = entry["trial"]
                 context = wide_horizon.policy_revision(wide_plan["metadata"], trial["verdict"])
                 entry["paper_entry"] = entry_policy.admission(db, context, signal, state, trial["score"])
+                if (pair := entry.get(consensus.TRIAL_KEY)) and (agreement := pair["trial"]):
+                    context = consensus.policy_revision(wide_plan["consensus"]["metadata"], agreement["verdict"])
+                    pair["paper_entry"] = entry_policy.admission(db, context, signal, state, agreement["score"])
     if move_size_plan is not None:
         import score_entry_binance_candle_move_size_paper as move_size
 
@@ -310,6 +319,8 @@ def publish(db, plan, source, now, clock, specialist=None, move_size_plan=None, 
         scan[EXTREME_PRICE_KEY] = "sealed_before_fill"
     if scan.get(wide_horizon.KEY) == "candidate_scored":
         scan[wide_horizon.KEY] = "sealed_before_fill"
+    if scan.get(consensus.KEY) == "candidate_scored":
+        scan[consensus.KEY] = "sealed_before_fill"
     return {**scan, "status": "sealed_before_fill", "sealed_at_kst": sealed.isoformat()}
 
 
@@ -768,7 +779,7 @@ def settle_after_maturity(db, revisions, observed, now, clock, quote, payments, 
 def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetch_closed, payments=fetch_events,
             model_path=registration.PLAN, specialist_path=regime_models.PAPER_PLAN, wait_for_maturing=False,
             move_size_path=None, break_even_path=None, expanded_training_path=None, funded_outcome_path=None,
-            wide_model_path=wide_horizon.FROZEN):
+            wide_model_path=wide_horizon.FROZEN, vintage_consensus_path=consensus.FROZEN):
     import score_entry_binance_candle_break_even_paper as break_even
     import score_entry_binance_candle_funded_outcome_offsets_paper as funded_outcome
     import score_entry_binance_candle_move_size_paper as move_size
@@ -782,6 +793,14 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
             wide_plan = wide_horizon.load(plan["metadata"], wide_model_path)
     except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
         wide_error = str(error)
+    consensus_plan, consensus_error = None, None
+    if wide_plan is not None and vintage_consensus_path is not None:
+        try:
+            consensus_plan = consensus.load(wide_plan["metadata"], vintage_consensus_path)
+            if consensus_plan is not None:
+                wide_plan["consensus"] = consensus_plan
+        except (KeyError, TypeError, ValueError, OSError, EOFError) as error:
+            consensus_error = str(error)
     specialist, specialist_error = None, None
     try:
         if specialist_path is not None:
@@ -841,6 +860,13 @@ def refresh(source, clock, *, now=kst_now, journal=DB, output=REPORT, quote=fetc
                 wide_error = str(error)
         if wide_error is not None:
             result[wide_horizon.KEY] = {"status": "unavailable", "error": wide_error}
+        if consensus_plan is not None:
+            try:
+                result[consensus.KEY] = consensus.audit(db, consensus_plan, wide_plan["metadata"], parent_book, observed, READY_LAG)
+            except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+                consensus_error = str(error)
+        if consensus_error is not None:
+            result[consensus.KEY] = {"status": "unavailable", "error": consensus_error}
         if followup is not None:
             result["settlement_followup"] = followup
         try:

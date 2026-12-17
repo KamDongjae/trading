@@ -461,9 +461,10 @@ def refresh_hour(observers):
         if rank := cross_section.get(name):
             report["cross_section_paper"][name] = {key: rank[key] for key in (
                 "status", "revision", "primary_clocks_by_regime", "secondary_published_clocks", "invalid_pairs", "observational_only") if key in rank}
-    if wide := cross_section.get("wide_horizon_paper"):
-        report["cross_section_paper"]["wide_horizon_paper"] = {key: wide[key] for key in (
-            "status", "revision", "first_signal_kst", "slots", "qualifying_contexts", "sealed_paper_admissions") if key in wide}
+    for name in ("wide_horizon_paper", "wide_vintage_consensus_paper"):
+        if observer := cross_section.get(name):
+            report["cross_section_paper"][name] = {key: observer[key] for key in (
+                "status", "revision", "first_signal_kst", "slots", "qualifying_contexts", "sealed_paper_admissions") if key in observer}
     write_json(REPORT, report)
     if cached is not None:
         try:
