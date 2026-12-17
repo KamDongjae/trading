@@ -74,6 +74,8 @@ class ReviewContextTest(unittest.TestCase):
                        "status": "historical_validation", "by_replay": {"other_calendars": {"adaptive_admissions": 0}}}
         recovery = {"source": "results/score_entry_binance_candle_direction_recovery.json",
                     "status": "historical_validation", "operational_admissions": 0}
+        consensus = {"source": "results/score_entry_binance_candle_consensus_error.json",
+                     "status": "historical_validation", "by_replay": {"primary_2026": {"adaptive_admissions": 0}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds,
                                                  "prospective_validation": prospective},
@@ -90,7 +92,8 @@ class ReviewContextTest(unittest.TestCase):
                                                  "empirical_cost_coverage": cost_coverage,
                                                  "disagreement_nomination": disagreement,
                                                  "rolling_score_reliability": rolling, "market_lead_lag": lead_lag,
-                                                 "market_rank_transfer": market_rank, "direction_recovery": recovery}}}}
+                                                 "market_rank_transfer": market_rank, "direction_recovery": recovery,
+                                                 "consensus_error": consensus}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -135,6 +138,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["market_rank_transfer"], market_rank)
         self.assertEqual(cross["direction_recovery"], recovery)
         self.assertEqual(short_cross["direction_recovery"], recovery)
+        self.assertEqual(cross["consensus_error"], consensus)
+        self.assertEqual(short_cross["consensus_error"], consensus)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)

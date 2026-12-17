@@ -662,7 +662,7 @@ def direction_research_evidence(calibrated):
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
                     "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence",
                     "empirical_cost_coverage", "disagreement_nomination", "rolling_score_reliability", "market_lead_lag",
-                    "market_rank_transfer", "direction_recovery"):
+                    "market_rank_transfer", "direction_recovery", "consensus_error"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -840,7 +840,7 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
                 "parallel_regime_confirmation", "residual_persistence", "empirical_cost_coverage", "disagreement_nomination",
-                "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery"):
+                "rolling_score_reliability", "market_lead_lag", "market_rank_transfer", "direction_recovery", "consensus_error"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5995,6 +5995,55 @@ def direction_recovery_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def consensus_error_snapshot(directory, parent):
+    name = "score_entry_binance_candle_consensus_error.json"
+    source = f"results/{name}"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        evidence = report["evidence"]
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side",
+                 "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda item: sha256(json.dumps(item, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        reference = "score_entry_binance_candle_market_lead_lag.json"
+        if (reference not in report["sources"] or any(report[key] != parent[key] for key in terms)
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or any(Path(file).name != file or sha256((directory / file).read_bytes()).hexdigest() != fingerprint
+                       for file, fingerprint in report["sources"].items())):
+            return {"source": source, "status": "source_mismatch"}
+
+        def metrics(row):
+            paid = row["admitted_at_55"]
+            comparison = row["registered_volume_diagnostic"]
+            return {"price_hits": row["actual_direction_hits"], "nominees": row["nominees"],
+                    **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
+                    "matched_n": comparison["trial"]["n"], "net_delta_pct_points": comparison["net_delta_pct_points"],
+                    "losses_avoided": comparison["losses_avoided"], "matched_passes": comparison["passes"]}
+
+        replays = {}
+        for calendar in ("chronological_2026", "primary_2026", "other_calendars"):
+            record = evidence[calendar]
+            chronology = record["fit_chronology"]
+            walk = record["six_hour_rules"]
+            if (not chronology or any(row["first_forecast"] <= row["fit_boundary"]
+                    or (row["latest_training_receipt"] and row["latest_training_receipt"] >= row["fit_boundary"])
+                    or calendar in row["sources"] for row in chronology)
+                    or any(row["latest_prior_settlement_kst"] and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                           for row in walk["transitions"])
+                    or len(walk["actions"]) != walk["positions"]["paid"]["n"]
+                    or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["probability"] < row["cut"]
+                           for row in walk["actions"])):
+                return {"source": source, "status": "invalid_validation_order"}
+            replays[calendar] = {"weeks_with_correction": sum(row["fit_correction"] for row in chronology),
+                                 "adaptive_admissions": walk["positions"]["paid"]["n"],
+                                 "unanimous_input": {method: metrics(score) for method, score in
+                                                     record["results"]["unanimous_input"].items()}}
+        return {"source": source, "status": report["status"], "by_replay": replays}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -6187,6 +6236,7 @@ def cross_section_direction_snapshot(root, paper):
                 "market_lead_lag": market_lead_lag_snapshot(directory, report),
                 "market_rank_transfer": market_rank_transfer_snapshot(directory, report),
                 "direction_recovery": direction_recovery_snapshot(directory, report),
+                "consensus_error": consensus_error_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
