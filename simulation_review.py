@@ -20,7 +20,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
-from auto_entry_loss_review import collect_auto_entry_losses
+from auto_entry_loss_review import DOCUMENTS, collect_auto_entry_losses
 from strategy_rules import DEFAULT_RULE, FEATURES, RULE_PATH, normalize_rule, read_rule, rule_source
 from strategy_rules import SHORT_TUNING_PATH, short_tuning
 
@@ -101,6 +101,8 @@ RETURN_REVIEW_FOCUS = (
     "제공된 이번 회차 JSON의 수치로 판단하세요. 같은 데이터와 비용에서 활성 전략과 후보의 순손익, 건당 수익률, "
     "거래 수, 최대 낙폭을 비교하고 결정에 영향을 준 근거를 적으세요. "
     "장기 숏 백테스트와 binance_funded_four_hour_paper의 4시간 모의 검증을 별도로 다루세요. "
+    "binance_operational_readback의 현재 클라이언트 확률필터 상태와 원판정 진입 근거를 확인하세요. "
+    "확인된 모의 진입의 4시간 분봉 재생과 계좌 청산 손익을 구분하세요. "
     "4시간 검증은 관측 시각, 진입 전 점수와 강도의 방향 일치, 실제 가격 방향 적중, 비용 차감 후 순승률을 각각 확인하세요. "
     "실제 가격이 반대로 움직인 건수와 방향은 맞았지만 비용 차감 후 손실인 건수를 따로 제시하세요. "
     "현행 55점 이상 결과와 월·장세·방향별 거래 수를 맞춘 진단을 구분하고 순손익, 손실 건수, 월별 민감도를 확인하세요. "
@@ -877,7 +879,8 @@ def final_review_evidence(payload, *, short=False):
     account_summary = {key: account[key] for key in ("window_start_kst", "window_end_kst", "account_snapshot_fresh", "account_snapshot_kst", "matched_records",
                                                     "realized_loss_count", "unrealized_loss_count") if key in account}
     basis = {key: result[key] for key in ("date", "run_id", "data_start", "data_end", "prediction_end", "server_profile",
-                                          "entry_rule", "candidates", "binance_funded_four_hour_paper") if key in result}
+                                          "entry_rule", "candidates", "binance_funded_four_hour_paper", "binance_operational_readback")
+             if key in result}
     if "binance_funded_four_hour_paper" in basis:
         basis["binance_funded_four_hour_paper"] = compact_paper_decision(basis["binance_funded_four_hour_paper"], short=short)
     basis["loss_cases"] = loss_summary
@@ -930,6 +933,41 @@ def proposal_review_evidence(payload, *, short=False):
         evidence["account_refresh"] = loss["account_refresh"]
     trimmed_account = {key: value[:detail_limit] if isinstance(value, list) else value for key, value in account.items()}
     return {"result": compact, "auto_entry_losses": trimmed_account}
+
+
+def binance_operational_readback(root):
+    local = {}
+    # The client's saved setting can be more recent than the operational outcome sample.
+    for base in (DOCUMENTS, root):
+        path = base / "prob_filter.json"
+        if path.is_file():
+            try:
+                setting = read_json(path).get("on")
+                if type(setting) is bool:
+                    local["current_client_probability_filter"] = setting
+                break
+            except (OSError, ValueError, TypeError, AttributeError):
+                break
+    source = "results/score_entry_binance_operational_readback.json"
+    try:
+        report = read_json(root / source)
+        if report["status"] != "historical_operational_audit" or report["hold_minutes"] != 240:
+            return {**local, "source": source, "status": "source_mismatch"}
+        fields = ("n", "wins", "win_pct", "sum_net_pct")
+        rows = {name: {"confirmed_in_replay": row["confirmed"], "correct_price_directions": row["price_directions_correct"],
+                       "correct_direction_but_lost": row["price_direction_correct_but_lost"],
+                       "aligned_direction_fields": row["direction_fields_aligned"],
+                       "with_direction_fields": row["with_comparable_direction_fields"],
+                       "entry_matches_higher_display_score": row["higher_side_score_matches_entry"],
+                       "with_distinct_display_side_scores": row["with_distinct_side_scores"],
+                       "paid": {key: row["paid"][key] for key in fields}}
+                for name, row in report["four_hour_replay"].items()}
+        return {**local, "source": source, "status": report["status"], "observed_at_kst": report["observed_at_kst"],
+                "classification_basis": "Pre-request client verdict compared with the raw and filtered server verdicts. "
+                                        "A four-hour replay uses the first full minute after a successful paper entry acknowledgment.",
+                "confirmed_entry_paths": report["confirmed_entry_paths"], "four_hour_replay": rows}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**local, "source": source, "status": "not_available"}
 
 
 class ReviewAgentTimeout(RuntimeError):
@@ -1477,6 +1515,7 @@ def review(root, result, strategy_path, pending_path):
     critic = author if solo else "codex"
     note = solo_note(author, critic)
     reviewed_result = review_result_evidence(result)
+    reviewed_result = {**reviewed_result, "binance_operational_readback": binance_operational_readback(root)}
     paper_basis = return_review_basis(reviewed_result)
     proposal = read_json(proposal_path) if proposal_path.exists() else {}
     refreshed_account = (result.get("loss_cases") or {}).get("account_refresh")

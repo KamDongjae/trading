@@ -197,9 +197,10 @@ def weekly_admissions():
     return pd.concat(selected), reference
 
 
-def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=False, observed=None):
-    symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
-    symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
+def load_quote_windows(signals, *, market_contract=None, ranges=False, flow=False, observed=None, symbol_map=None):
+    if symbol_map is None:
+        symbol_map_path = archive.ROOT / "history_binance/_symbols.json"
+        symbol_map = {record["coin"]: symbol for symbol, record in json.loads(symbol_map_path.read_text(encoding="utf-8-sig")).items()}
     rows = signals.assign(contract=signals.ticker.map(symbol_map))
     keys = windows(rows.loc[rows.contract.notna()])
     needed = {day for group in keys.values() for day in group}
