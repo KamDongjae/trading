@@ -5805,6 +5805,27 @@ def market_lead_lag_snapshot(directory, parent):
                             "training": {key: training[key] for key in ("n", "wins", "sum_net_pct")},
                             "later_candidates_at_cut": future})
 
+        followup_path = directory / "score_entry_binance_candle_market_lead_lag_followup.json"
+        if followup_path.is_file():
+            try:
+                followup = read_json(followup_path)
+                proof = followup["evidence"]
+                identity = ("regime", "side", "model", "cut", "selected_at_kst")
+                matching = [item for item in pending if all(item[key] == followup[key] for key in identity)]
+                fingerprints = followup["sources"]
+                if (len(matching) == 1 and followup["status"] == "historical_followup"
+                        and all(followup[key] == report[key] for key in terms)
+                        and fingerprints[name] == sha256((directory / name).read_bytes()).hexdigest()
+                        and all(Path(path).name == path and sha256((directory / path).read_bytes()).hexdigest() == value
+                                for path, value in fingerprints.items())
+                        and digest(proof) == followup["evidence_sha256"]):
+                    paid = proof["combined"]
+                    matching[0]["historical_followup"] = {"source": f"results/{followup_path.name}",
+                                                          **{key: paid[key] for key in ("n", "wins", "sum_net_pct")},
+                                                          "entry_months": proof["unique_entry_months"]}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+
         arms = ("registered", "market_impulse", "market_lead_lag", "registered_with_lead_lag_confirmation")
         return {"source": source, "status": report["status"], "known_closed_features": evidence["closed_feature_coverage"],
                 "adaptive_admissions": admission["positions"]["paid"]["n"], "pending_confirmations": pending,
