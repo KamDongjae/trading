@@ -75,6 +75,18 @@ class ProspectiveValidationTest(unittest.TestCase):
                                "wins_needed_for_55": 4, "max_wins_if_correct_direction_losses_were_rescued": 3,
                                "wins_still_needed_at_that_limit": 1})
 
+    def test_low_score_direction_settles_without_an_entry(self):
+        clock = self.clock(11)
+        key = clock["signal_at"]
+        quote = {**self.forecasts()[1], "probability": .54}
+        receipt = {"price_change_pct": 3., "net_by_side": {"LONG": 1.5, "SHORT": -4.5}, "all_in_net_pct": 1.5}
+        report = study.audit(self.spec, ([clock], {key: [quote]}, {(key, quote["contract"]): receipt}),
+                             pd.Timestamp("2026-12-17T15:07:01"), self.lag)
+        raw = report["arms"]["registered"]
+        self.assertEqual(raw["price_directions_including_below_55"], {"settled": 1, "correct": 1, "opposite": 0, "flat": 0})
+        self.assertEqual(raw["admitted_at_55"], 0)
+        self.assertEqual(raw["settled_at_55"]["n"], 0)
+
     def test_scheduled_paper_refresh_exports_pending_then_settled_results(self):
         import score_entry_binance_candle_break_even_paper as break_even
         import score_entry_binance_candle_cross_section_paper as paper

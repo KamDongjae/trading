@@ -742,7 +742,7 @@ def compact_paper_decision(paper, *, short=False):
             detail = {}
             for arm, row in prospective.get("arms", {}).items():
                 profile = pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
-                                     "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis"))
+                                     "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis", "price_directions_including_below_55"))
                 if contexts := row.get("by_regime_and_side"):
                     profile["by_regime_and_side"] = {state: {**pick(cell, ("months", "matched_n", "enough_evidence")),
                                                                "settled": pick(cell["settled"], ("n", "wins", "sum_net_pct"))}

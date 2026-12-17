@@ -167,11 +167,17 @@ def settled_diagnosis(rows):
             "wins_still_needed_at_that_limit": max(0, required - optimistic)}
 
 
+def price_direction_counts(rows):
+    hits = sum(row["price_sign"] == (1 if row["verdict"] == "LONG" else -1) for row in rows)
+    flat = sum(row["price_sign"] == 0 for row in rows)
+    return {"settled": len(rows), "correct": hits, "opposite": len(rows) - hits - flat, "flat": flat}
+
+
 def results(rows):
     summary, confirmed = {}, []
     for name in ARMS:
         contexts = {}
-        selected = []
+        selected, directional = [], []
         for row in rows:
             trial, fixed = (row["arms"][key] for key in (name, "registered"))
             fixed_side, trial_side = fixed["verdict"], trial["verdict"] if trial is not None else fixed["verdict"]
@@ -184,6 +190,8 @@ def results(rows):
                            "fixed_net": row["net_by_side"].get(fixed_side), "verdict": side, "fixed_side": fixed_side}
                 if row["due"]:
                     contexts.setdefault((row["market_regime"], side), []).append(details)
+                if has_trial and row["price_sign"] is not None:
+                    directional.append(details)
                 if details["probability"] >= TARGET:
                     selected.append(details)
         paid = [row for row in selected if row["trial_net"] is not None]
@@ -193,15 +201,18 @@ def results(rows):
                    "admitted_awaiting_maturity": sum(not row["due"] for row in selected),
                    "admitted_due_without_receipt": sum(row["due"] for row in selected) - len(paid),
                    "settled_price_hits_at_55": hits, "settled_at_55": observed_target(pd.Series([row["trial_net"] for row in paid], dtype=float)),
+                   "price_directions_including_below_55": price_direction_counts(directional),
                    "settlement_diagnosis": diagnosis,
                    "by_regime_and_side": {}}
         for (state, side), group in contexts.items():
             evidence = policy.proof(group, TARGET, diagnostics=True)
             context = f"{state}/{side}"
             admitted = [row for row in group if row["probability"] >= TARGET and row["trial_net"] is not None]
+            priced = [row for row in group if row["score_valid"] and row["price_sign"] is not None]
             profile["by_regime_and_side"][context] = {"settled": evidence["funded"], "months": evidence["verified_trade_months"],
                                                      "matched_n": evidence["matched_trade_count_and_cost"]["positions_per_arm"],
                                                      "enough_evidence": evidence["enough_evidence"], "failed_checks": evidence["failed_checks"],
+                                                     "price_directions_including_below_55": price_direction_counts(priced),
                                                      "settlement_diagnosis": settled_diagnosis(admitted)}
             if name != "registered" and evidence["passes"]:
                 confirmed.append({"arm": name, "context": context, "cut": TARGET})
