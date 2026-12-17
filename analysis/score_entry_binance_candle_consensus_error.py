@@ -128,12 +128,12 @@ def rates_with_funding(forecasts):
     return frame
 
 
-def attribution(raw, rows, comparison, mask):
+def attribution(raw, rows, comparison, mask, *, baseline_name=STACK):
     pilot, default, baseline = rows.loc[mask], raw.loc[mask], comparison.loc[mask]
-    proof = CONFIDENCE.summarize(pilot, baseline, default, baseline_name=STACK)
+    proof = CONFIDENCE.summarize(pilot, baseline, default, baseline_name=baseline_name)
     anchor, chosen = REPLAY.matched_entries(default, pilot, strata=REPLAY.GROUPS, trial_cut=0.)
     return {**proof, "registered_volume_diagnostic": REPLAY.robust_comparison(anchor, chosen),
-            "direction_changes_vs_stack": int(pilot.verdict.ne(baseline.verdict).sum())}
+            f"direction_changes_vs_{'stack' if baseline_name == STACK else baseline_name}": int(pilot.verdict.ne(baseline.verdict).sum())}
 
 
 def evaluate(raw, rated, target):
