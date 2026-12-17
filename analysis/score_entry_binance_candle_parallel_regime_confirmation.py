@@ -87,7 +87,7 @@ def inputs():
     return predictions, [*receipts, *known_paid], terms, {**hashes, **known}
 
 
-def book_predictions(report, carry):
+def settled_predictions(report, carry):
     plan = {arm: REF.PARSE(pd.DataFrame(rows)) for arm, rows in report["plan"].items()}
     fixed = plan[RAW]
     existing = CROSS.depth.leaders.receipt_rows([*carry, *report.get("new_exact_receipts", [])])
@@ -102,17 +102,20 @@ def book_predictions(report, carry):
     coverage["missing_across_all_calendars"] = int((~complete).sum())
     coverage["excluded_before_replay"] = CROSS.RECORD(actual.loc[~complete], REF.KEYS)
     frames = {}
-    baseline = None
     for arm, offers in plan.items():
         if not offers[REF.KEYS].equals(fixed[REF.KEYS]):
             raise ValueError("Match all forecasts and actual outcomes by the same contract and clock")
         priced = offers.loc[complete].merge(paid, on=REF.KEYS, how="left", validate="one_to_one")
         long = priced.verdict.eq("LONG")
-        scored = priced.assign(net_pct=priced.long_net_pct.where(long, priced.short_net_pct), cohort=PANEL)
-        if baseline is None:
-            baseline = scored
-        frames[arm] = archive.REPLAY.admission_frames(baseline, scored)
+        frames[arm] = priced.assign(net_pct=priced.long_net_pct.where(long, priced.short_net_pct))
     return frames, coverage, added
+
+
+def book_predictions(report, carry):
+    frames, coverage, added = settled_predictions(report, carry)
+    baseline = frames[RAW].assign(cohort=PANEL)
+    return {arm: archive.REPLAY.admission_frames(baseline, rows.assign(cohort=PANEL))
+            for arm, rows in frames.items()}, coverage, added
 
 
 def parallel_confirmation(frames):

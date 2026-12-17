@@ -660,7 +660,7 @@ def direction_research_evidence(calibrated):
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
-                    "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation"):
+                    "low_long_archive_attribution", "minute_label_transfer", "parallel_regime_confirmation", "residual_persistence"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -786,7 +786,7 @@ def compact_paper_decision(paper, *, short=False):
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
     for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer",
-                "parallel_regime_confirmation"):
+                "parallel_regime_confirmation", "residual_persistence"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5561,6 +5561,42 @@ def parallel_regime_confirmation_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def residual_persistence_snapshot(directory, parent):
+    name = "score_entry_binance_candle_residual_persistence.json"
+    source = f"results/{name}"
+    previous = "score_entry_binance_candle_parallel_regime_confirmation.json"
+    try:
+        report = read_json(directory / name)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+        digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        sources = report["sources"]
+        evidence, budgets = report["evidence"], report["fixed_capacity_diagnostic"]
+        if (any(report[key] != parent[key] for key in terms) or previous not in sources
+                or digest(report["plan"]) != report["seal_sha256"] or digest(evidence) != report["evidence_sha256"]
+                or digest(budgets) != report["capacity_sha256"]
+                or any(Path(ref).name != ref or sha256((directory / ref).read_bytes()).hexdigest() != fingerprint
+                       for ref, fingerprint in sources.items())):
+            return {"source": source, "status": "source_mismatch"}
+
+        def profiles(archive):
+            return {arm: {"price_hits": row["actual_direction_hits"], **{
+                key: row["admitted_at_55"][key] for key in ("n", "wins", "sum_net_pct")}} for arm, row in evidence[archive].items()}
+
+        archives = report["feature_coverage"]
+        capacity = {}
+        for archive in archives:
+            budget = budgets[archive]
+            capacity[archive] = {"matched_n": budget["matched_n"], **{
+                control: {key: budget[control][key] for key in ("net_delta_pct_points", "losses_avoided", "passes")}
+                for control in ("against_registered", "against_calibrated")}}
+        return {"source": source, "status": report["status"], "feature_coverage": report["feature_coverage"],
+                "same_55_point_floor": {archive: profiles(archive) for archive in archives}, "fixed_capacity_diagnostic": capacity}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5746,6 +5782,7 @@ def cross_section_direction_snapshot(root, paper):
                 "low_long_archive_attribution": low_long_archive_attribution_snapshot(directory, report),
                 "minute_label_transfer": minute_label_transfer_snapshot(directory, report),
                 "parallel_regime_confirmation": parallel_regime_confirmation_snapshot(directory, report),
+                "residual_persistence": residual_persistence_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),
