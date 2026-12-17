@@ -58,8 +58,7 @@ def verify_plan(plan, original):
     universe = REF.PARSE(pd.DataFrame(plan["candidate_scores"]))
     if universe.duplicated(REF.KEYS).any() or not universe.groupby("signal_at")[list(RANKS)].apply(lambda group: group.eq(1).sum()).eq(1).all(axis=None):
         raise ValueError("Each independent clock must retain the original top-ranked long and short contracts")
-    symbols = {row["coin"]: symbol for symbol, row in json.loads(REF.CATALOG.read_bytes()).items()}
-    if (not universe.ticker.map(symbols).eq(universe.contract).all()
+    if (not REF.archived_contracts_match(universe)
             or not universe.verdict.eq(np.where(universe.price_up_probability.ge(universe.price_down_probability), "LONG", "SHORT")).all()
             or not universe.probability.between(0., 1.).all()):
         raise ValueError("Use USD-M contract identity and the direction of the closed price-strength forecast")

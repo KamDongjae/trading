@@ -177,13 +177,12 @@ def settle(report, book, identities, clocks):
     choices = {side: {key: REF.PARSE(pd.DataFrame(rows, columns=FIELDS)) for key, rows in pairs.items()}
                for side, pairs in report["plan"].items()}
     known = [*book["new_exact_receipts"], *identities["new_exact_receipts"]]
-    symbols = {row["coin"]: symbol for symbol, row in json.loads(REF.CATALOG.read_bytes()).items()}
     marks = pd.MultiIndex.from_frame(clocks[[*REF.CLOCK, "cohort"]])
     requested = {}
     for side, pairs in choices.items():
         wide = pairs["wide"]
         for rows in pairs.values():
-            if (not rows.signal_at.is_unique or not rows.verdict.eq(side).all() or not rows.ticker.map(symbols).eq(rows.contract).all()
+            if (not rows.signal_at.is_unique or not rows.verdict.eq(side).all() or not REF.archived_contracts_match(rows)
                     or not pd.MultiIndex.from_frame(rows[[*REF.CLOCK, "cohort"]]).isin(marks).all()):
                 raise ValueError("Each plan must retain a unique physical USD-M forecast per side and reserved clock")
         direction = np.where(wide.price_up_probability.ge(wide.price_down_probability), "LONG", "SHORT")

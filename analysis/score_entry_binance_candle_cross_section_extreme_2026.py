@@ -126,8 +126,7 @@ def settle(report, reference, prior_receipts):
     books = {name: REF.PARSE(pd.DataFrame(offers, columns=columns)) for name, offers in report["plan"].items()}
     marks = pd.MultiIndex.from_frame(clocks[[*REF.CLOCK, "cohort"]])
     raw = books[METHODS[0]]
-    symbols = {item["coin"]: contract for contract, item in json.loads(REF.CATALOG.read_bytes()).items()}
-    if (raw.duplicated(["signal_at", "verdict"]).any() or not raw.ticker.map(symbols).eq(raw.contract).all()
+    if (raw.duplicated(["signal_at", "verdict"]).any() or not REF.archived_contracts_match(raw)
             or not pd.MultiIndex.from_frame(raw[[*REF.CLOCK, "cohort"]]).isin(marks).all()
             or not raw.verdict.eq(np.where(raw.price_up_probability.ge(raw.price_down_probability), "LONG", "SHORT")).all()):
         raise ValueError("The candidate and direction must match the original clock and the physical exchange contract")

@@ -35,6 +35,21 @@ PARSE = STUDY.CALIBRATION.history.intervals
 CATALOG = paper.ROOT / "history_binance/_symbols.json"
 
 
+def archived_contracts_match(rows, catalog_path=None):
+    """Validate already-sealed pairs, including retired USD-M candle archives."""
+    path = CATALOG if catalog_path is None else catalog_path
+    catalog = json.loads(path.read_bytes())
+    by_ticker = {entry["coin"]: symbol for symbol, entry in catalog.items()}
+    for ticker, contract in rows[["ticker", "contract"]].drop_duplicates().itertuples(index=False, name=None):
+        if ticker in by_ticker:
+            if by_ticker[ticker] != contract:
+                return False
+        elif (not isinstance(ticker, str) or not ticker.isalnum() or contract in catalog
+              or contract != f"{ticker}USDT" or not path.with_name(f"binance_{ticker}_1h.csv").is_file()):
+            return False
+    return True
+
+
 def registered_models():
     expanded_parent = joblib.load(TOP.pairs.paper.PLAN)["metadata"]
     expanded = expanded_paper.load(expanded_parent)
@@ -161,8 +176,7 @@ def verified_plan(report, price, baseline):
             or not np.allclose(rated[["price_up_probability", "price_down_probability", "price_flat_probability"]].sum(axis=1), 1., atol=1.e-10, rtol=0.)
             or not rated.verdict.eq(np.where(rated.price_up_probability.ge(rated.price_down_probability), "LONG", "SHORT")).all()):
         raise ValueError("The price direction must agree with the sealed strength on every replayed clock")
-    exchange_symbols = {entry["coin"]: symbol for symbol, entry in json.loads(CATALOG.read_bytes()).items()}
-    if not rated.ticker.map(exchange_symbols).eq(rated.contract).all():
+    if not archived_contracts_match(rated):
         raise ValueError("The minute quote lookup must resolve every ticker to its sealed USD-M contract")
     return clocks, rated
 

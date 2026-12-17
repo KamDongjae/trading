@@ -117,7 +117,9 @@ RETURN_REVIEW_FOCUS = (
 MANUAL_CLEANUP_MARKERS = ("hold_cap", "close_tracked", "_auto_close_check", "_auto_close_wait", "_auto_hold_for",
                           "_auto_pos_matches", "auto_entry_hold_h", "auto_entry_binance_long_hold_h",
                           "보유시간상한", "포지션매칭", "자동정리")
-MANUAL_CLEANUP_EXCLUSIONS = ("건드리지않습니다", "수정하지않습니다", "변경하지않습니다", "수정대상에서제외합니다", "변경대상에서제외합니다")
+MANUAL_CLEANUP_EXCLUSIONS = ("건드리지않습니다", "수정하지않습니다", "변경하지않습니다",
+                             "건드리지않는다", "수정하지않는다", "변경하지않는다",
+                             "수정대상에서제외합니다", "변경대상에서제외합니다")
 MANUAL_CLEANUP_ACTION = re.compile(r"(?:변경|수정|적용|편집|활성화|복구|수행|추가|제거|삭제|교체)(?:하고|하며|하되|합니다|하세요|한다|하도록)")
 MANUAL_CLEANUP_EXCLUDED_ITEM = re.compile(
     r"(?:\d+시간)?자동정리|보유시간상한|포지션매칭(?:복구)?|" + "|".join(re.escape(marker) for marker in MANUAL_CLEANUP_MARKERS if marker.isascii()), re.IGNORECASE)
@@ -130,6 +132,7 @@ def mentions_manual_cleanup(text):
 
 def is_manual_cleanup_plan(plan):
     for sentence in re.split(r"(?<=[.!?])\s+|[\r\n]+", str(plan)):
+        sentence = re.sub(r"^\s*[-*+]\s+", "", sentence)
         normalized = "".join(sentence.split()).rstrip(".!?")
         if not mentions_manual_cleanup(sentence):
             continue
@@ -144,11 +147,11 @@ def is_manual_cleanup_plan(plan):
                             and (not mentions_manual_cleanup(item)
                                  or MANUAL_CLEANUP_EXCLUDED_ITEM.fullmatch(item.removesuffix("코드"))) for item in items)):
                 continue
-        if (separator and any(heading == prefix + ending for prefix in ("아래는", "다음은", "아래항목은", "다음항목은")
+        if (separator and any(heading.strip("*") == prefix + ending for prefix in ("아래는", "다음은", "아래항목은", "다음항목은")
                               for ending in MANUAL_CLEANUP_EXCLUSIONS)
                 and not MANUAL_CLEANUP_ACTION.search(listed)
                 and all(re.fullmatch(r"[\w.·/-]+", item)
-                        and (not mentions_manual_cleanup(item) or MANUAL_CLEANUP_EXCLUDED_ITEM.fullmatch(item))
+                        and (not mentions_manual_cleanup(item) or MANUAL_CLEANUP_EXCLUDED_ITEM.fullmatch(item.removesuffix("코드")))
                         for item in listed.split(","))):
             continue
         exclusion = next((suffix for suffix in MANUAL_CLEANUP_EXCLUSIONS if normalized.endswith(suffix)), None)
@@ -1208,6 +1211,9 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
         edit_rule = ("명령 실행 없이 Read와 Edit만 사용하세요." if editor_name == "claude" else
                      "작업 폴더의 지정 파일 하나만 편집하세요. 다른 파일을 만들거나 지우지 말고, 네트워크·git·"
                      "서비스 실행이나 재시작 명령은 쓰지 마세요. " + ISOLATED_IMPORT_GUIDANCE)
+        edit_rule += (" 진단만 추가하는 경우 기존 로그 경로 상수의 자료형과 기존 CSV 포맷을 보존하세요. "
+                      "합의안의 옵션 이름이 이미 쓰이고 있으면 새 옵션에 고유한 이름을 쓰고, "
+                      "검증 보고에 기존 진단과 새 진단이 함께 동작하는지 적으세요.")
         feedback = initial_feedback
         report_fields = {"summary": "string", "verification": "string"}
         evidence_instruction = (" verification에는 실제로 실행한 검증 명령과 결과를 적으세요. "

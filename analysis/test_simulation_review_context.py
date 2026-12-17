@@ -215,6 +215,12 @@ class ReviewContextTest(unittest.TestCase):
         self.assertTrue(review.is_manual_cleanup_plan(exclusions.replace("자동 정리", "자동 정리 삭제")))
         self.assertTrue(review.is_manual_cleanup_plan(exclusions + "\n포지션 매칭 코드를 수정합니다."))
 
+    def test_diagnostic_plan_can_exclude_cleanup_in_plain_korean(self):
+        exclusions = "- 아래는 건드리지 않는다: _auto_hold_for, _auto_close_check, 정리·보유시간 관련 코드, 포지션 매칭 코드."
+        self.assertFalse(review.is_manual_cleanup_plan(exclusions))
+        self.assertTrue(review.is_manual_cleanup_plan(exclusions.replace("포지션 매칭 코드", "포지션 매칭 코드도 변경한다")))
+        self.assertTrue(review.is_manual_cleanup_plan(exclusions + "\n- _auto_close_check에 진입 차단을 추가한다."))
+
     def test_prepared_patch_still_requires_the_independent_diff_review(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

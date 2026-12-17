@@ -64,8 +64,7 @@ def verified_plan(report, original, sources):
     pinned = [f"price_{key}" for key in components]
     if not np.allclose(fixed[pinned], original[components], rtol=0., atol=1.e-9) or not fixed.price_verdict.eq(original.verdict).all():
         raise ValueError("Reproduce the original raw-price forecast before evaluating its new contract choice")
-    symbols = {entry["coin"]: symbol for symbol, entry in json.loads(REF.CATALOG.read_bytes()).items()}
-    if not plan.ticker.map(symbols).eq(plan.contract).all():
+    if not REF.archived_contracts_match(plan):
         raise ValueError("Price each archived ticker only on its original USD-M contract")
     for family in FAMILIES:
         values = plan[[f"{family}_{key}" for key in components]]

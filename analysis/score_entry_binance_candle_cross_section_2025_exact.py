@@ -79,12 +79,11 @@ def check_plan(report):
             or not clocks.complete_at.eq(clocks.timestamp + STUDY.ROTATION.HOLD).all()
             or not (clocks.complete_at + STUDY.AUDIT.SETTLEMENT_LAG).lt(REF.START).all()):
         raise ValueError("The 2025 holding windows must be distinct and finish before 2026")
-    symbols = {row["coin"]: contract for contract, row in json.loads(REF.CATALOG.read_bytes()).items()}
     recognized = pd.MultiIndex.from_frame(clocks[[*REF.CLOCK, "cohort"]])
     choices = {side: REF.PARSE(pd.DataFrame(rows, columns=cross.FIELDS)) for side, rows in saved.items()}
     for side, rows in choices.items():
         direction = np.where(rows.price_up_probability.ge(rows.price_down_probability), "LONG", "SHORT")
-        if (not rows.signal_at.is_unique or not rows.ticker.map(symbols).eq(rows.contract).all()
+        if (not rows.signal_at.is_unique or not REF.archived_contracts_match(rows)
                 or not rows.verdict.eq(side).all() or not rows.verdict.eq(direction).all()
                 or not rows.probability.between(0., 1.).all()
                 or not pd.MultiIndex.from_frame(rows[[*REF.CLOCK, "cohort"]]).isin(recognized).all()):
