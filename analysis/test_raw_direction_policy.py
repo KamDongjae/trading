@@ -145,13 +145,15 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
             signal = pd.Timestamp(f"2026-06-01T{hour:02d}:00:00")
             fill = signal + pd.Timedelta(minutes=5)
             return {"signal_at": signal.isoformat(), "fill_at": fill.isoformat(),
-                    "complete_at": (fill + pd.Timedelta(hours=4)).isoformat(), "probability": score,
+                    "complete_at": (fill + pd.Timedelta(hours=4)).isoformat(), "probability": score, "fixed_score": score,
                     "trial_net": net, "price_sign": 1 if net is not None else None, "score_valid": supported}
 
         rows = [nominee(1, .56, None), nominee(2, .59, 3.), nominee(6, .56, 2.), nominee(7, .56, 3.),
                 nominee(10, .55, None), nominee(11, 0., None, False)]
-        found = cross_paper.adaptive_readiness(rows, pd.Timestamp("2026-06-01T12:00:00"))
+        found = cross_paper.adaptive_readiness(rows, pd.Timestamp("2026-06-01T12:00:00"), .525)
         self.assertEqual(found["published_nominations"], 6)
+        self.assertEqual(found["highest_raw_score"], .59)
+        self.assertEqual(found["at_raw_calibration_floor"], 5)
         self.assertEqual(found["with_funded_score"], 5)
         self.assertEqual(found["at_55_nonoverlapping"], 3)
         self.assertEqual(found["at_55_awaiting_maturity"], 1)

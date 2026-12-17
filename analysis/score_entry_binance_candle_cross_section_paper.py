@@ -348,18 +348,20 @@ def settle(db, revision, checked, quote, payments):
     return errors
 
 
-def adaptive_readiness(rows, observed):
+def adaptive_readiness(rows, observed, calibration_floor):
     with_score = [row for row in rows if row["score_valid"]]
     reserved = entry_policy.disjoint_entries([row for row in with_score if row["probability"] >= TARGET])
     due = [row for row in reserved if pd.Timestamp(row["complete_at"]) + READY_LAG <= observed]
     settled = [row for row in due if row["trial_net"] is not None and row["price_sign"] is not None]
-    return {"published_nominations": len(rows), "with_funded_score": len(with_score),
+    raw_scores = [row["fixed_score"] for row in rows if row["fixed_score"] is not None]
+    return {"published_nominations": len(rows), "highest_raw_score": max(raw_scores, default=None),
+            "at_raw_calibration_floor": sum(score >= calibration_floor for score in raw_scores), "with_funded_score": len(with_score),
             "at_55_nonoverlapping": len(reserved), "at_55_awaiting_maturity": len(reserved) - len(due),
             "at_55_missing_receipts": len(due) - len(settled), "at_55_exact_settlements": len(settled),
             "at_55_settled_months": len({row["signal_at"][:7] for row in settled})}
 
 
-def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
+def adaptive_paper(db, revision, clocks, snapshots, exact, observed, *, calibration_floor):
     rules, readiness = {}, {}
     for side in cross.SIDES:
         inputs = {state: [] for state in entry_policy.REGIMES}
@@ -379,10 +381,11 @@ def adaptive_paper(db, revision, clocks, snapshots, exact, observed):
                                   "fixed_score": choice["probability"], "price_sign": int(np.sign(change)) if change is not None else None,
                                   "trial_net": funded, "fixed_net": funded, "verdict": side, "fixed_side": side})
         rules[side] = entry_policy.review(db, f"{revision}/{side}", inputs, observed)
-        readiness[side] = {state: adaptive_readiness(rows, observed) for state, rows in inputs.items()}
+        readiness[side] = {state: adaptive_readiness(rows, observed, calibration_floor) for state, rows in inputs.items()}
     return {"rules_by_side": rules, "comparison_scope": "Apply each arm's score cutoff before reserving non-overlapping four-hour "
             "positions within each side and regime. Match monthly counts among those positions.",
-            "current_evidence": {"as_of_kst": observed.isoformat(), "minimum_positions": entry_policy.MIN_CALIBRATION,
+            "current_evidence": {"as_of_kst": observed.isoformat(), "raw_calibration_floor": calibration_floor,
+                                 "funded_entry_floor": TARGET, "minimum_positions": entry_policy.MIN_CALIBRATION,
                                  "minimum_months": entry_policy.MIN_CONFIRMATION_MONTHS, "by_side": readiness},
             "admissions": adaptive_admissions(clocks, snapshots, exact)}
 
@@ -700,7 +703,8 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
             "price_direction_verification": verification,
             "latest_forecasts": snapshots[clocks[-1]["signal_at"]] if clocks else [], "by_score": sides}
     if report_adaptive:
-        result["adaptive_thresholds"] = adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed)
+        result["adaptive_thresholds"] = adaptive_paper(db, meta["revision"], clocks, snapshots, exact, observed,
+                                                       calibration_floor=meta["calibration_floor"])
     return result
 
 
