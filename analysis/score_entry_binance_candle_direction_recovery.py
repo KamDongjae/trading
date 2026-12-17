@@ -16,7 +16,7 @@ OUT = PARENT.OUT.with_stem("score_entry_binance_candle_direction_recovery")
 WINDOW = pd.Timedelta(days=180)
 
 
-def reversal_forecast(parent, labels):
+def paired_label_forecasts(parent, labels):
     raw = PARENT.REF.PARSE(pd.DataFrame(parent["plan"][dissent.RAW]))
     columns = ["verdict", "probability", "price_up_probability", "price_down_probability", "signed_strength"]
     forecasts = []
@@ -36,6 +36,11 @@ def reversal_forecast(parent, labels):
     identity = [*PARENT.REF.KEYS, *columns]
     if not established[identity].equals(second[identity]):
         raise ValueError("Use the original minute-label forecasts from the archived comparison")
+    return raw, first, second
+
+
+def reversal_forecast(parent, labels):
+    raw, first, second = paired_label_forecasts(parent, labels)
     agree = first.verdict.eq(second.verdict) & first.verdict.ne(raw.verdict)
     return raw.assign(cohort=raw.cohort.where(raw.cohort.eq("primary_2026"), "other_calendars"),
                       two_opposite_votes=agree, proposed_side=first.verdict.where(agree),
