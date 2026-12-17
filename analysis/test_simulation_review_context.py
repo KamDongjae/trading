@@ -48,6 +48,8 @@ class ReviewContextTest(unittest.TestCase):
                         "priced_choice_capacity": {"other_calendars": {"wins_required_for_55": 23}}}
         rolling = {"source": "results/score_entry_binance_candle_rolling_score_reliability.json",
                    "status": "historical_validation", "strict_review_updates": 400, "adaptive_admissions": 0}
+        lead_lag = {"source": "results/score_entry_binance_candle_market_lead_lag.json",
+                    "status": "historical_validation", "known_closed_features": 1100, "adaptive_admissions": 0}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds,
                                                  "prospective_validation": prospective},
@@ -63,7 +65,7 @@ class ReviewContextTest(unittest.TestCase):
                                                  "residual_persistence": persistence,
                                                  "empirical_cost_coverage": cost_coverage,
                                                  "disagreement_nomination": disagreement,
-                                                 "rolling_score_reliability": rolling}}}}
+                                                 "rolling_score_reliability": rolling, "market_lead_lag": lead_lag}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -102,6 +104,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["disagreement_nomination"], disagreement)
         self.assertEqual(cross["rolling_score_reliability"], rolling)
         self.assertEqual(short_cross["rolling_score_reliability"], rolling)
+        self.assertEqual(cross["market_lead_lag"], lead_lag)
+        self.assertEqual(short_cross["market_lead_lag"], lead_lag)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
