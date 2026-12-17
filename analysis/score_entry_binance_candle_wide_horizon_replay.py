@@ -15,7 +15,7 @@ import score_entry_binance_candle_funded_regime_transition_direction as regimes
 import score_entry_binance_candle_target_horizon_replay as replay
 from score_entry_context import entry_returns
 from score_entry_binance_candle_probability_readback import temperature
-from score_entry_net_policy_audit import kst_now
+from score_entry_net_policy_audit import kst_now, observed_target
 from simulation_review import write_json
 
 
@@ -162,6 +162,37 @@ def comparisons(held, estimates, calibration):
     return dict(zip(ARMS, (base24, base4, exact, gated), strict=True))
 
 
+def rate_plan(records, held, keys):
+    forecasts = pd.DataFrame(records)
+    forecasts["signal_at"] = pd.to_datetime(forecasts.signal_at, format="ISO8601")
+    columns = [*keys, "timestamp", "complete_at", "block_start", "long_net_pct", "short_net_pct", "price_sign"]
+    rows = forecasts.join(held[columns].set_index(keys), on=keys, validate="one_to_one")
+    identity = [*keys, "cohort", "market_regime"]
+    if (not rows[identity].reset_index(drop=True).equals(held[identity].reset_index(drop=True))
+            or rows[["long_net_pct", "short_net_pct", "price_sign"]].isna().any(axis=None)):
+        raise ValueError("Preserve each sealed position on the common funded calendar")
+    long = rows.verdict.eq("LONG")
+    return rows.set_axis(held.index).assign(net_pct=rows.long_net_pct.where(long, rows.short_net_pct).to_numpy(),
+                                            direction_hit=rows.price_sign.eq(np.where(long, 1., -1.)).to_numpy())
+
+
+def summarize(rows, trial, exact, narrow):
+    outcome = replay.evidence(rows, trial, exact)
+    eligible = trial.loc[trial.passes_loss_gate]
+    entered = METRICS.entries(eligible)
+    outcome["matched_vs_narrow_4h"] = METRICS.robust_comparison(*METRICS.matched_entries(narrow, eligible, strata=METRICS.GROUPS))
+    outcome["by_regime_and_side_at_55"] = {
+        f"{state}/{side}": {**observed_target(group.net_pct), "price_hits": int(group.direction_hit.sum()),
+                            "traded_contracts": int(group.contract.nunique())}
+        for (state, side), group in entered.groupby(["market_regime", "verdict"])
+    }
+    outcome["omit_each_repeated_contract_at_55"] = {
+        contract: observed_target(entered.loc[entered.contract.ne(contract), "net_pct"])
+        for contract, count in entered.contract.value_counts().items() if count >= 2
+    }
+    return outcome
+
+
 def main():
     previous_bytes = replay.OUT.read_bytes()
     previous = json.loads(previous_bytes)
@@ -171,39 +202,49 @@ def main():
             or replay.STUDY.proof_hash(previous["plan"]) != previous["seal_sha256"]):
         raise ValueError("Preserve the preceding narrow-trained archive")
     upstream = {**prior_hashes, **source_hashes, replay.OUT.name: sha256(previous_bytes).hexdigest()}
-    panel, hourly_hashes, candidates = build_panel(replay.HISTORY)
-    book, offer_hashes = replay.attach(pd.concat([actual, raw], ignore_index=True))
-    earlier = book.loc[book.signal_at.ge(WIDE_END) & book.signal_at.lt(replay.START)
-                       & (book.complete_at + replay.STUDY.AUDIT.SETTLEMENT_LAG).lt(replay.START)]
-    held = book.loc[book.signal_at.ge(replay.START)]
     keys = replay.archive.PARENT.REF.KEYS
-    if not held[keys].reset_index(drop=True).equals(raw[keys].reset_index(drop=True)):
-        raise ValueError("Preserve every exact held-out contract and signal clock")
-    with threadpool_limits(limits=2):
-        frozen = fit_panel(panel)
-        calibration = calibrate(earlier, predict_offers(earlier, frozen))
-        forecasts = comparisons(held, predict_offers(held, frozen), calibration)
+    if OUT.exists():
+        report = json.loads(OUT.read_bytes())
+        if (report["sources"] != upstream or any(report[key] != value for key, value in terms.items())
+                or replay.STUDY.proof_hash(report["plan"]) != report["seal_sha256"]):
+            raise ValueError("Refresh settlement diagnostics without changing the original fit or choices")
+        held = raw
+    else:
+        panel, hourly_hashes, candidates = build_panel(replay.HISTORY)
+        book, offer_hashes = replay.attach(pd.concat([actual, raw], ignore_index=True))
+        earlier = book.loc[book.signal_at.ge(WIDE_END) & book.signal_at.lt(replay.START)
+                           & (book.complete_at + replay.STUDY.AUDIT.SETTLEMENT_LAG).lt(replay.START)]
+        held = book.loc[book.signal_at.ge(replay.START)]
+        if not held[keys].reset_index(drop=True).equals(raw[keys].reset_index(drop=True)):
+            raise ValueError("Preserve every exact held-out contract and signal clock")
+        with threadpool_limits(limits=2):
+            frozen = fit_panel(panel)
+            calibration = calibrate(earlier, predict_offers(earlier, frozen))
+            estimates = comparisons(held, predict_offers(held, frozen), calibration)
+        fields = [*keys, "cohort", "market_regime", "verdict", "price_up_probability", "price_down_probability", "signed_strength", "probability",
+                  "expected_net_proxy", "passes_loss_gate"]
+        plan = {name: cross.RECORD(rows, fields) for name, rows in estimates.items()}
+        report = {**terms, "sources": upstream, "hourly_sha256": hourly_hashes, "offer_hourly_sha256": offer_hashes, "held_clocks": len(held),
+            "wide_fit": {"rows": len(panel), "clocks": int(panel.clock.nunique()), "tickers": int(panel.ticker.nunique()),
+                         "selected_before_missing_quotes": candidates, "latest_24h_label_kst": (panel.clock.max() + 24 * HOUR).isoformat(),
+                         "fit_before_kst": WIDE_END.isoformat(), "top_by_previous_24h_turnover": TOP_TURNOVER},
+            "exact_calibration": {"rows": len(earlier), "ends_before_kst": replay.START.isoformat(),
+                                  "latest_verified_receipt_kst": (earlier.complete_at.max() + replay.STUDY.AUDIT.SETTLEMENT_LAG).isoformat(),
+                                  "parameters": calibration},
+            "plan": plan, "seal_sha256": replay.STUDY.proof_hash(plan)}
+    forecasts = {name: rate_plan(rows, held, keys) for name, rows in report["plan"].items()}
+    narrow = rate_plan(previous["plan"]["exact_4h"], held, keys)
     exact = forecasts[ARMS[2]]
     outcomes = {}
     for calendar, base in [("all", held), *held.groupby("cohort")]:
         rows = base.index
-        outcomes[calendar] = {name: replay.evidence(base, trial.loc[rows], exact.loc[rows]) for name, trial in forecasts.items()}
+        outcomes[calendar] = {name: summarize(base, trial.loc[rows], exact.loc[rows], narrow.loc[rows]) for name, trial in forecasts.items()}
     frames = {name: METRICS.admission_frames(held, trial.loc[trial.passes_loss_gate]) for name, trial in forecasts.items() if name in ARMS[1:]}
     adaptive = {name: replay.archive.PARENT.walk.observe(frames, name, cross_calendar=True, cuts=replay.archive.PARENT.policy.CUTS)
                 for name in sorted(held.cohort.unique())}
-    fields = [*keys, "cohort", "market_regime", "verdict", "price_up_probability", "price_down_probability", "signed_strength", "probability",
-              "expected_net_proxy", "passes_loss_gate"]
-    plan = {name: cross.RECORD(rows, fields) for name, rows in forecasts.items()}
     evidence = {"outcomes": outcomes, "six_hour_rules": adaptive}
-    write_json(OUT, {**terms, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(), "sources": upstream,
-        "hourly_sha256": hourly_hashes, "offer_hourly_sha256": offer_hashes, "held_clocks": len(held),
-        "wide_fit": {"rows": len(panel), "clocks": int(panel.clock.nunique()), "tickers": int(panel.ticker.nunique()),
-                     "selected_before_missing_quotes": candidates, "latest_24h_label_kst": (panel.clock.max() + 24 * HOUR).isoformat(),
-                     "fit_before_kst": WIDE_END.isoformat(), "top_by_previous_24h_turnover": TOP_TURNOVER},
-        "exact_calibration": {"rows": len(earlier), "ends_before_kst": replay.START.isoformat(),
-                              "latest_verified_receipt_kst": (earlier.complete_at.max() + replay.STUDY.AUDIT.SETTLEMENT_LAG).isoformat(),
-                              "parameters": calibration},
-        "plan": plan, "seal_sha256": replay.STUDY.proof_hash(plan), "evidence": evidence, "evidence_sha256": replay.STUDY.proof_hash(evidence)})
+    write_json(OUT, {**report, "status": "historical_validation", "observed_at_kst": kst_now().isoformat(),
+                     "evidence": evidence, "evidence_sha256": replay.STUDY.proof_hash(evidence)})
     for calendar, methods in outcomes.items():
         for name, row in methods.items():
             paid = row["admitted_at_55"]

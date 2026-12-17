@@ -6229,16 +6229,25 @@ def wide_horizon_snapshot(directory, parent):
         def metrics(row):
             comparable = row["matched_count_cost"]
             gate = row["matched_vs_exact_4h"]
+            narrow = row.get("matched_vs_narrow_4h")
             return {**{key: row[key] for key in ("nominees", "registered_price_hits", "price_hits", "internal_alignment", "losses_below_minus_5")},
                     **{key: row["admitted_at_55"][key] for key in ("n", "wins", "sum_net_pct")},
                     "matched_n": comparable["trial"]["n"], "matched_passes": comparable["passes"],
                     "net_delta_pct_points": comparable["net_delta_pct_points"], "losses_avoided": comparable["losses_avoided"],
                     "payoff_gate_vs_calibrated": {"n": gate["trial"]["n"], "net_delta_pct_points": gate["net_delta_pct_points"],
-                                                   "losses_avoided": gate["losses_avoided"], "passes": gate["passes"]}}
+                                                   "losses_avoided": gate["losses_avoided"], "passes": gate["passes"]},
+                    **({"matched_vs_narrow_4h": {"n": narrow["trial"]["n"], "net_delta_pct_points": narrow["net_delta_pct_points"],
+                                                 "losses_avoided": narrow["losses_avoided"], "passes": narrow["passes"]}} if narrow else {})}
+
+        calendars = {name: {arm: metrics(row) for arm, row in rows.items()}
+                     for name, rows in evidence["outcomes"].items() if name != "all"}
+        payoff_arm = "wide_4h_exact_with_payoff_gate"
+        payoff_context = {name: {context: {key: row[key] for key in ("n", "wins", "sum_net_pct", "price_hits", "traded_contracts")}
+                                 for context, row in evidence["outcomes"][name][payoff_arm].get("by_regime_and_side_at_55", {}).items()}
+                          for name in calendars}
 
         return {"source": source, "status": report["status"], "wide_fit": fit, "exact_calibration_rows": calibration["rows"],
-                "by_calendar": {name: {arm: metrics(row) for arm, row in rows.items()}
-                                for name, rows in evidence["outcomes"].items() if name != "all"},
+                "by_calendar": calendars, "payoff_gate_by_regime_and_side": payoff_context,
                 "adaptive_admissions": {name: walk["positions"]["paid"]["n"] for name, walk in evidence["six_hour_rules"].items()}}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}

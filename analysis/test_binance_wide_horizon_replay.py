@@ -12,7 +12,7 @@ class WideHorizonReplayTest(unittest.TestCase):
         clocks = pd.date_range(start, "2025-10-01", freq="h")
         price = 100. + np.arange(len(clocks)) * .01 + np.sin(np.arange(len(clocks)))
         bars = pd.DataFrame({"open": price, "close": price, "high": price + .1,
-                             "low": price - .1, "volume": 1., "value": 10.}, index=clocks)
+                             "low": price - .1, "volume": 1. + np.arange(len(clocks)) % 4, "value": 10.}, index=clocks)
         signal = pd.Timestamp("2025-09-15T00:00:00")
         bars.loc[signal, "value"] = 1_000_000.
         panel = replay.panel_rows(bars).set_index("clock")
@@ -27,9 +27,9 @@ class WideHorizonReplayTest(unittest.TestCase):
         cost = {side: np.array([.9, .9]) for side in replay.replay.SIDES}
         expected = {"LONG": np.array([-.3, -1.]), "SHORT": np.array([-1., 2.])}
         identity = (1., 0.)
-        calibrated, gated = (replay.comparisons(rows, ({4: probabilities, 24: probabilities}, cost, expected),
-                            (identity, {side: identity for side in replay.replay.SIDES}))[name]
-                            for name in replay.ARMS[2:])
+        offers = replay.comparisons(rows, ({4: probabilities, 24: probabilities}, cost, expected),
+                                    (identity, {side: identity for side in replay.replay.SIDES}))
+        calibrated, gated = [offers[name] for name in replay.ARMS[2:]]
         self.assertEqual(gated.verdict.tolist(), ["LONG", "SHORT"])
         self.assertEqual(gated.passes_loss_gate.tolist(), [False, True])
         pd.testing.assert_series_equal(gated.probability, calibrated.probability)
