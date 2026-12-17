@@ -962,10 +962,14 @@ def binance_operational_readback(root):
                        "with_distinct_display_side_scores": row["with_distinct_side_scores"],
                        "paid": {key: row["paid"][key] for key in fields}}
                 for name, row in report["four_hour_replay"].items()}
+        disjoint = {name: {"reserved": item["confirmed"], "paid": {key: item["paid"][key] for key in fields},
+                           "entry_months": item["settled_entry_months"],
+                           "without_largest_trade": {key: item["paid_omitting_largest_trade"][key] for key in fields}}
+                    for name, item in report["nonoverlapping_replay"].items()}
         return {**local, "source": source, "status": report["status"], "observed_at_kst": report["observed_at_kst"],
                 "classification_basis": "Pre-request client verdict compared with the raw and filtered server verdicts. "
                                         "A four-hour replay uses the first full minute after a successful paper entry acknowledgment.",
-                "confirmed_entry_paths": report["confirmed_entry_paths"], "four_hour_replay": rows}
+                "confirmed_entry_paths": report["confirmed_entry_paths"], "four_hour_replay": rows, "nonoverlapping_replay": disjoint}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {**local, "source": source, "status": "not_available"}
 

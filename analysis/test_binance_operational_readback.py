@@ -70,6 +70,23 @@ class OperationalReadbackTest(unittest.TestCase):
         self.assertTrue(bool(replayed.price_direction_correct.iat[0]))
         self.assertEqual(coverage["matured"], 1)
 
+    def test_nonoverlapping_replay_reserves_the_first_trade_before_checking_its_outcome(self):
+        times = pd.to_datetime(["2026-12-17 09:00:00", "2026-12-17 12:00:00", "2026-12-17 13:00:00"])
+        rows = pd.DataFrame({"ticker": ["BTC", "ETH", "BTC"], "timestamp": times, "acknowledged_at": times,
+                             "complete_at": times + pd.Timedelta(hours=4), "net_pct": [None, 2., -1.]})
+        picked = audit.nonoverlapping(rows)
+        self.assertEqual(picked.index.tolist(), [0, 2])
+        self.assertTrue(pd.isna(picked.net_pct.iloc[0]))
+
+    def test_leave_day_out_removes_the_corresponding_trades(self):
+        rows = pd.DataFrame({"signal_at": pd.to_datetime(["2026-12-16", "2026-12-17", "2026-12-17"]),
+                             "verdict": "SHORT", "p_up": .4, "exp4": -.6, "long_score": 50, "short_score": 70,
+                             "price_direction_correct": [True, True, False], "net_pct": [3., 2., -1.]})
+        result = audit.metrics(rows)
+        self.assertEqual(result["paid_omitting_each_entry_day"]["2026-12-16"]["sum_net_pct"], 1.)
+        self.assertEqual(result["paid_omitting_each_entry_day"]["2026-12-17"]["sum_net_pct"], 3.)
+        self.assertEqual(result["paid_omitting_largest_trade"]["sum_net_pct"], 1.)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,6 @@ from collections import defaultdict
 from datetime import timedelta
 from hashlib import sha256
 from io import StringIO
-from pathlib import Path
 import csv
 import json
 import re
@@ -199,13 +198,24 @@ def metrics(rows):
     consistent = aligned & p_up.ne(.5) & exp4.ne(0.) & sign.eq(p_up.gt(.5)) & sign.eq(exp4.gt(0.))
     paid = rows.net_pct.dropna()
     correct = rows.price_direction_correct.eq(True)
+    days = rows.loc[paid.index, "signal_at"].dt.strftime("%Y-%m-%d")
     return {"confirmed": len(rows), "exact_prices_and_funding": len(paid), "price_directions_correct": int(correct.sum()),
             "price_direction_correct_but_lost": int((correct & rows.net_pct.le(0.)).sum()),
             "with_comparable_direction_fields": int(aligned.sum()), "direction_fields_aligned": int(consistent.sum()),
             "with_distinct_side_scores": int(display.sum()),
             "higher_side_score_matches_entry": int((display & sign.eq(long_score.gt(short_score))).sum()),
-            "paid": observed_target(paid), "paid_omitting_each_entry_day": {day: observed_target(sample.net_pct.dropna())
-                for day, sample in rows.groupby(rows.signal_at.dt.strftime("%Y-%m-%d"))}}
+            "paid": observed_target(paid), "paid_omitting_each_entry_day": {day: observed_target(paid.loc[days.ne(day)])
+                for day in sorted(days.unique())}, "paid_omitting_largest_trade": observed_target(paid.drop(paid.idxmax()) if len(paid) else paid),
+            "settled_entry_months": int(rows.loc[paid.index, "signal_at"].dt.to_period("M").nunique())}
+
+
+def nonoverlapping(rows):
+    booked, available = [], pd.Timestamp.min
+    for row in rows.sort_values(["timestamp", "acknowledged_at", "ticker"]).itertuples():
+        if row.timestamp >= available:
+            booked.append(row.Index)
+            available = row.complete_at
+    return rows.loc[booked]
 
 
 def main():
@@ -222,6 +232,8 @@ def main():
             book[name] = None
     rows, coverage = settle(book, checked)
     groups = {"all": metrics(rows), **{path: metrics(group) for path, group in rows.groupby("gate_path")}}
+    disjoint = {"all": metrics(nonoverlapping(rows)),
+                "raw_only": metrics(nonoverlapping(rows.loc[rows.gate_path.eq("raw_only")]))}
     by_context = {f"{state}/{side}": metrics(group) for (state, side), group in rows.groupby(["market_regime", "verdict"])}
     flag = next((folder / "prob_filter.json" for folder in ROOTS if (folder / "prob_filter.json").is_file()), None)
     current = json.loads(flag.read_bytes()).get("on") if flag is not None else None
@@ -233,6 +245,7 @@ def main():
                      "confirmed_entry_paths": book.gate_path.value_counts().to_dict(),
                      "confirmed_entries_linked_to_server_results": int(book.server_result_linked.sum()),
                      "regular_requests_linked": int(book.regular_request.sum()), "four_hour_replay": groups, "by_context": by_context,
+                     "nonoverlapping_replay": disjoint,
                      "method": "Use successful Binance paper open acknowledgments only. The first complete minute after the "
                      "acknowledgment anchors a four-hour public quote and funding replay. This is an execution proxy. Resolve the "
                      "historical client signal against pre-request diagnostics; when both verdicts agree the route is not inferable. "
