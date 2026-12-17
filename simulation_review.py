@@ -660,7 +660,7 @@ def direction_research_evidence(calibrated):
                     "vintage_contract_selection", "refitted_candidate_pool", "replacement_loss_risk", "quarterly_refit", "minute_label_refit",
                     "frozen_down_short_confirmation", "contract_direction_replay", "up_short_variance_extension",
                     "local_veto_pending_confirmation", "cost_consensus_transfer", "low_raw_score_transfer",
-                    "low_long_archive_attribution"):
+                    "low_long_archive_attribution", "minute_label_transfer"):
             overlay = cross.get(key, {})
             if overlay.get("status") == "historical_validation":
                 section[key] = overlay
@@ -785,7 +785,7 @@ def compact_paper_decision(paper, *, short=False):
         cross_summary["up_short_variance_extension"] = up_short_variance
     if local_veto := cross.get("local_veto_pending_confirmation"):
         cross_summary["local_veto_pending_confirmation"] = local_veto
-    for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution"):
+    for key in ("cost_consensus_transfer", "low_raw_score_transfer", "low_long_archive_attribution", "minute_label_transfer"):
         if study := cross.get(key):
             cross_summary[key] = study
     if not short and (walk := cross.get("admission_walk")):
@@ -5474,6 +5474,51 @@ def low_long_archive_attribution_snapshot(directory, parent):
         return {"source": source, "status": "not_available"}
 
 
+def minute_label_transfer_snapshot(directory, parent):
+    name = "score_entry_binance_candle_minute_label_transfer.json"
+    source = f"results/{name}"
+    original_name = "score_entry_binance_candle_minute_label_refit.json"
+    delayed = "quarterly_matched_minute"
+    hourly = "quarterly_matched_hourly"
+    frozen = "frozen_2025_minute_labels"
+    digest = lambda value: sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    terms = ("revision", "expanded_revision", "fee_per_side", "slippage_per_side", "entry_delay_minutes", "hold_minutes", "score_floor")
+
+    def verified(report):
+        return (report["status"] == "historical_validation" and all(report[key] == parent[key] for key in terms)
+                and not report["funding_coverage"]["missing_exact"] and digest(report["plan"]) == report["seal_sha256"]
+                and digest(report["evidence"]) == report["evidence_sha256"])
+
+    def paid(row):
+        return {key: row[key] for key in ("n", "wins", "win_pct", "sum_net_pct")}
+
+    try:
+        raw = (directory / name).read_bytes()
+        report = json.loads(raw)
+        if report["status"] != "historical_validation":
+            return {"source": source, "status": report["status"]}
+        original = (directory / original_name).read_bytes()
+        if not verified(report) or sha256(original).hexdigest() != report["sources"][original_name]:
+            return {"source": source, "status": "source_mismatch"}
+        initial = json.loads(original)["evidence"]["comparisons"]["all"][delayed]["at_55"]["funded"]
+        results = report["evidence"]["all"]
+        summary = {"source": source, "status": report["status"], "independent_clocks": len(report["plan"][delayed]),
+                   "discovery_minute_label_at_55": paid(initial),
+                   "independent_at_55": {arm: paid(results[arm]["funded"]) for arm in ("registered", hourly, delayed)},
+                   "equal_count_delayed_vs_hourly_passes": results["same_count_delayed_vs_hourly"]["passes"]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"source": source, "status": "not_available"}
+    try:
+        comparison = read_json(directory / "score_entry_binance_candle_minute_label_transfer_frozen_minute.json")
+        if (verified(comparison) and comparison["sources"][name] == sha256(raw).hexdigest()
+                and comparison["model_sha256"] == report["model_sha256"]
+                and all(comparison["plan"][arm] == rows for arm, rows in report["plan"].items())):
+            summary["independent_at_55"][frozen] = paid(comparison["evidence"]["all"][frozen]["funded"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return summary
+
+
 def direction_context_snapshot(directory, parent, study):
     name = f"score_entry_binance_candle_{study}.json"
     source = f"results/{name}"
@@ -5657,6 +5702,7 @@ def cross_section_direction_snapshot(root, paper):
                 "cost_consensus_transfer": cost_consensus_transfer_snapshot(directory, report),
                 "low_raw_score_transfer": low_raw_score_transfer_snapshot(directory, report),
                 "low_long_archive_attribution": low_long_archive_attribution_snapshot(directory, report),
+                "minute_label_transfer": minute_label_transfer_snapshot(directory, report),
                 "context_analog_replay": analog, "contract_transfer": contract_transfer_snapshot(root, report, analog),
                 "prefill_direction": prefill_direction_snapshot(root, report, analog),
                 "horizon_direction": horizon_direction_snapshot(root, report, analog),

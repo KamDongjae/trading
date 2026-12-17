@@ -31,6 +31,9 @@ class ReviewContextTest(unittest.TestCase):
         long_attribution = {"source": "results/score_entry_binance_candle_low_long_archive_attribution.json",
                             "status": "historical_validation", "matched_by_month": {"primary_2026": {"n": 10}},
                             "passing_screens": {"primary_2026": []}}
+        minute_transfer = {"source": "results/score_entry_binance_candle_minute_label_transfer.json",
+                           "status": "historical_validation", "independent_clocks": 412,
+                           "independent_at_55": {"quarterly_matched_minute": {"n": 4, "wins": 1}}}
         paper = {"full_results_file": "results/2026-12-17.json",
                  "cross_section_forward_paper": {"price_direction_verification": outcomes, "adaptive_thresholds": thresholds},
                  "calibrated_liquid_universe": {"direction_research_evidence": {
@@ -39,7 +42,8 @@ class ReviewContextTest(unittest.TestCase):
                                                  "local_veto_pending_confirmation": local_veto,
                                                  "cost_consensus_transfer": cost_consensus,
                                                  "low_raw_score_transfer": low_raw,
-                                                 "low_long_archive_attribution": long_attribution}}}}
+                                                 "low_long_archive_attribution": long_attribution,
+                                                 "minute_label_transfer": minute_transfer}}}}
         result = {"run_id": "2026-12-17T06:00+09:00", "binance_funded_four_hour_paper": paper}
         payload = {"result": result, "auto_entry_losses": {}}
         full = review.proposal_review_evidence(payload)
@@ -65,6 +69,8 @@ class ReviewContextTest(unittest.TestCase):
         self.assertEqual(short_cross["low_raw_score_transfer"], low_raw)
         self.assertEqual(cross["low_long_archive_attribution"], long_attribution)
         self.assertEqual(short_cross["low_long_archive_attribution"], long_attribution)
+        self.assertEqual(cross["minute_label_transfer"], minute_transfer)
+        self.assertEqual(short_cross["minute_label_transfer"], minute_transfer)
         self.assertEqual(len(old_study["historical_rows"]), 2_000_000)
         self.assertLess(len(json.dumps(short)), len(json.dumps(full)))
         self.assertLess(len(json.dumps(full)), 10_000)
