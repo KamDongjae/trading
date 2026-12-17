@@ -342,6 +342,8 @@ class LivePanel(tk.Frame):
         tk.Button(top, text="API 키 등록", font=fb, bg="#b36b00", fg="white", padx=8, pady=2,
                   command=self.open_key_dialog).pack(side="left", padx=4, pady=2)
         tk.Button(top, text="새로고침", font=f, padx=6, pady=2, command=self.refresh_now).pack(side="left", padx=2)
+        tk.Button(top, text="모두 정리", font=fb, bg="#e04040", fg="white", padx=8, pady=2,
+                  command=self.request_close_all).pack(side="left", padx=2)
         self.info_label = tk.Label(self, text="", anchor="w", font=f, fg="#555555")
         self.info_label.pack(side="top", fill="x", padx=4)
 
@@ -800,6 +802,67 @@ class LivePanel(tk.Frame):
             messagebox.showinfo("실전 청산", "이미 청산 중이야.")
             return
         self._close(key, "수동", "사용자 청산")
+
+    def request_close_all(self):
+        """[2026-12-17] 확인창에 띄운 실전 포지션을 전부 시장가 청산."""
+        api = self._order_ready()
+        if api is None:
+            return
+        snap = {k: p for k, p in self._positions.items() if k not in self._closing}
+        if not snap:
+            messagebox.showinfo("모두 정리", "정리할 실전 포지션이 없어.")
+            return
+        lines = [f"{p['symbol']} {'롱' if p['side'] == 'long' else '숏'}  {p['upnl']:+,.2f}" for p in snap.values()]
+        more = f"\n… 외 {len(lines) - 15}개" if len(lines) > 15 else ""
+        if not messagebox.askyesno(
+                "실전 모두 정리 확인",
+                f"⚠️ 실제 포지션 {len(snap)}개를 전부 시장가로 청산해.\n\n" + "\n".join(lines[:15]) + more +
+                f"\n\n미실현 손익 합계 약 {sum(p['upnl'] for p in snap.values()):+,.2f} USDT\n"
+                "자동주문이 켜져 있으면 다음 신호에 다시 진입할 수 있어.\n\n모두 청산할까?",
+                icon="warning", default=messagebox.NO) or api is not self.api:
+            return
+        if self._ordering:      # 확인창이 떠 있는 동안 자동 주문이 시작됐을 수 있음
+            messagebox.showwarning("모두 정리", "방금 다른 주문이 시작됐어. 끝난 뒤에 다시 눌러줘.")
+            return
+        keys = [k for k in snap if k not in self._closing]
+        if not keys:
+            return
+        for _, source, ticker, side, _strong in self._signals:   # 정리 직후 대기 신호로 다시 사지 않게
+            self._auto_skip(source, ticker, side, "모두 정리로 취소")
+        self._signals.clear()
+        self._ordering = True
+        self._closing.update(keys)
+        self._set_order_info(f"[수동] {len(keys)}개 모두 정리 중...", "#b36b00")
+
+        def work():
+            out = []
+            for key in keys:      # 하나가 실패해도 나머지는 계속
+                try:
+                    out.append((key, execute_close(api, *key.split("|")), None))
+                except Exception as e:
+                    out.append((key, None, e))
+            return out
+        self._order_run(work, (), lambda res, err: self._close_all_done(keys, res, err))
+
+    def _close_all_done(self, keys, results, err):
+        self._closing.difference_update(keys)
+        failed = []
+        for key, res, e in results or [(k, None, err) for k in keys]:
+            symbol, side = key.split("|")
+            what = f"{symbol} {'롱' if side == 'long' else '숏'}"
+            if e is None:
+                self._tracked.pop(key, None)
+                self._log("수동", what, "청산", f"모두 정리 · 수량 {res[0]:g} · 평균가 {_price(res[1])}")
+            else:
+                self._close_retry[key] = time.time() + 60
+                self._log("수동", what, "청산 실패", f"모두 정리 · {self._why(e)}")
+                failed.append(f"{what}: {self._why(e)}")
+        self._try_save()
+        done = len(keys) - len(failed)
+        self._order_end(f"[수동] 모두 정리 · {done}개 청산" + (f" · {len(failed)}개 실패" if failed else ""),
+                        "#e04040" if failed else "#2fa84f")
+        if failed:
+            messagebox.showerror("모두 정리 — 일부 실패", f"{done}개 청산, {len(failed)}개 실패\n\n" + "\n".join(failed[:15]))
 
     # ── 청산·자동 정리 ──
     def _close(self, key, src, why):
