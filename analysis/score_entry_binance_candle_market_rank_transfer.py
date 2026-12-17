@@ -106,10 +106,13 @@ def main():
     raw = sealed[lead.RAW]
     if not raw[PARENT.REF.KEYS].equals(PARENT.REF.PARSE(pd.DataFrame(reference["plan"][lead.RAW]))[PARENT.REF.KEYS]):
         raise ValueError("Use all original four-hour clocks on the exact same contracts")
+    identity = [*PARENT.REF.CLOCK, "contract", "cohort"]
     for arm in sealed.values():
-        if (not arm[PARENT.REF.CLOCK + ["contract", "cohort"]].equals(raw[PARENT.REF.CLOCK + ["contract", "cohort"]])
+        if (not arm[identity].equals(raw[identity])
+                or not np.allclose(arm.signed_strength, arm.price_up_probability - arm.price_down_probability,
+                                   rtol=0., atol=1.e-10)
                 or not arm.verdict.eq(np.where(arm.signed_strength.ge(0.), "LONG", "SHORT")).all()
-                or not arm.probability.le(arm[["price_up_probability", "price_down_probability"]].max(axis=1) + 1.e-10).all()):
+                or not arm.probability.between(0., arm[["price_up_probability", "price_down_probability"]].max(axis=1) + 1.e-10).all()):
             raise ValueError("Each trade rank must be backed by a separate aligned physical forecast and paid score")
     forecasts = {name: arm.assign(cohort=arm.cohort.where(arm.cohort.eq("primary_2026"), "other_calendars"))
                  for name, arm in sealed.items()}

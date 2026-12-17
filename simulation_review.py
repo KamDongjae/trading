@@ -5855,12 +5855,15 @@ def market_rank_transfer_snapshot(directory, parent):
                        for path, fingerprint in report["sources"].items())):
             return {"source": source, "status": "source_mismatch"}
         stats = {}
+        paid_fields = ("n", "wins", "sum_net_pct")
         for case in ("chronological_2026", "primary_2026", "other_calendars"):
             proof = evidence[case]
             chronology, walk = proof["chronology"], proof["six_hour_rules"]
             if (not chronology or any(row["first_signal_kst"] <= row["review_at_kst"]
                     or (row["most_recent_prior_receipt_kst"] and row["most_recent_prior_receipt_kst"] >= row["review_at_kst"])
                     or case in row["reference_calendars"] for row in chronology)
+                    or any(row["latest_prior_settlement_kst"] and row["latest_prior_settlement_kst"] >= row["review_at_kst"]
+                           for row in walk["transitions"])
                     or len(walk["actions"]) != walk["positions"]["paid"]["n"]
                     or any(row["sealed_review_at_kst"] >= row["signal_at"] or row["entry_grade"] < row["rank_cut"]
                            for row in walk["actions"])):
@@ -5869,13 +5872,31 @@ def market_rank_transfer_snapshot(directory, parent):
             for arm, diagnostics in proof["fixed_retention_diagnostics"].items():
                 sample = diagnostics["1.00"]
                 match = sample["same_month_regime_side_count_vs_original_55"]
-                at_prior_volume[arm] = {**{key: sample["paid"][key] for key in ("n", "wins", "sum_net_pct")},
+                at_prior_volume[arm] = {**{key: sample["paid"][key] for key in paid_fields},
                                         "matched_n": match["trial"]["n"], "matched_net_delta": match["net_delta_pct_points"],
                                         "matched_losses_avoided": match["losses_avoided"], "matched_passes": match["passes"]}
+            half = proof["fixed_retention_diagnostics"]["calibrated_direction"]["0.50"]
+            half_match = half["same_month_regime_side_count_vs_original_55"]
+            failures = [item for item in walk["transitions"] if item["status"] == "confirmation_failed"]
+            last_failure = {}
+            if failures:
+                transition = max(failures, key=lambda item: item["review_at_kst"])
+                rule = transition["rule"]
+                checks = rule["confirmation_checks"]
+                months = checks["omit_each_month"]
+                last_failure = {"regime": transition["regime"], "side": transition["side"],
+                                "model": rule["model"], "checked_at_kst": transition["review_at_kst"],
+                                "failed_checks": checks["failed_checks"],
+                                "forward": {key: rule["forward"]["funded"][key] for key in paid_fields},
+                                "failed_month_exclusions": sorted(month for month, item in months.items() if not item["passes"])}
             stats[case] = {"opportunities": proof["nominees"], "covered_by_prior_rank": proof["graded"],
                            "at_prior_volume": at_prior_volume, "adaptive_admissions": walk["positions"]["paid"]["n"],
-                           "selected_or_confirmed_contexts": sorted({f'{item["regime"]}/{item["side"]}'
-                               for item in walk["transitions"] if item["status"] in ("awaiting_confirmation", "confirmed")})}
+                           "calibrated_half_volume": {**{key: half["paid"][key] for key in paid_fields},
+                                                      "matched_n": half_match["trial"]["n"],
+                                                      "matched_net_delta": half_match["net_delta_pct_points"],
+                                                      "matched_losses_avoided": half_match["losses_avoided"],
+                                                      "matched_passes": half_match["passes"]},
+                           "last_failed_confirmation": last_failure}
         return {"source": source, "status": report["status"], "causal_reference_days": report["reference_days"], "by_replay": stats}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {"source": source, "status": "not_available"}
