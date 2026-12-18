@@ -1675,10 +1675,6 @@
   "coin": "EVAA",
   "onboard": 1759487400000
  },
- "LYNUSDT": {
-  "coin": "LYN",
-  "onboard": 1759735800000
- },
  "KGENUSDT": {
   "coin": "KGEN",
   "onboard": 1759847400000
@@ -1838,10 +1834,6 @@
  "ZKPUSDT": {
   "coin": "ZKP",
   "onboard": 1766311200000
- },
- "GUAUSDT": {
-  "coin": "GUA",
-  "onboard": 1766312100000
  },
  "LITUSDT": {
   "coin": "LIT",
