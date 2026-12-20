@@ -1,0 +1,36 @@
+[2026-12-20 20:28:15.74] start 
+        1개 파일이 복사되었습니다.
+        1개 파일이 복사되었습니다.
+--- fetch 
+fetch code 0 
+--- unstage 
+reset code 0 
+--- checkout remote strategy 
+checkout code 0 
+--- pull 
+Already up to date.
+pull code 0 
+--- after 
+ M claude_view/auto_entry_positions.json
+ M git_push_log.txt
+ M history/_download_log.txt
+ M history/_status.json
+ M history_binance/_download_log.txt
+ M history_binance/_status.json
+ M models/chart_forecast_v2_lite.json
+ M models/prob_model.pkl
+ M models/prob_model_lite.json
+ M models/train_log.txt
+ M reports/CHANGELOG.md
+ M reports/chart_forecast_train_log.txt
+ M reports/service_watchdog.log
+ M reports/simulation_review/candidates.json
+ M reports/simulation_review/chart_48h_daily.json
+ M reports/simulation_review/decisions.json
+ M reports/simulation_review/runs.json
+8ad4e5d Update simulation strategy to -0.5 (2026-12-18T12:00+09:00)
+3d72c93 auto: update 2026-12-18 10:51:37.72
+5f4b06d auto: update 2026-12-18  9:41:43.15
+edcf19d auto: update 2026-12-18  7:36:38.95
+a2bc3ce auto: update 2026-12-18  6:26:45.02
+[2026-12-20 20:28:19.80] end 
