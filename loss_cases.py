@@ -13,6 +13,8 @@ simulation_review.py 토론(Claude·GPT)에 넘길 요약을 만든다. 백테�
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 
+from heapq import heappop, heappush
+
 import numpy as np
 import pandas as pd
 
@@ -270,9 +272,105 @@ def _account_model_mismatches(pairs, threshold_roi=-0.3, lev_model=5):
     return rows, key_miss_counts
 
 
+def simulate_reentry_block(trades, block_h=72, threshold_roi=-0.30, lev=5, *, split=None, exit_offset=None):
+    """Compare original trades with a ticker-level cooldown on realized 5x losses.
+
+    Pass an exit offset when exit_ts labels the opening of the settlement candle.
+    """
+    if lev != LEV5:
+        raise ValueError("reentry simulation requires existing 5x results")
+
+    t = pd.DataFrame(trades).copy()
+    if t.empty:
+        t = pd.DataFrame(columns=["ticker", "ts", "entry_ts", "exit_ts", "pnl", "roi5", "pnl5", "liq5"])
+    if "liq5" not in t:
+        raise ValueError("liq5 missing")
+    if "roi5" not in t:
+        t["roi5"] = t["pnl5"] / t["amount"]
+    if "pnl5" not in t:
+        t["pnl5"] = t["roi5"] * t["amount"]
+
+    entry = pd.to_datetime(t["entry_ts"] if "entry_ts" in t else t["ts"])
+    candle = pd.to_datetime(t["ts"]) if "ts" in t else entry
+    exit_time = pd.to_datetime(t["exit_ts"]) if "exit_ts" in t else entry.where(entry.isna())
+    if entry.isna().any():
+        raise ValueError("missing entry timestamp")
+    exit_time_basis = "exit_ts as recorded"
+    if exit_offset is not None:
+        offset = pd.Timedelta(exit_offset)
+        exit_time = exit_time + offset
+        exit_time_basis = f"exit_ts is the candle open; settlement uses exit_ts + {offset}"
+
+    t = t.assign(entry_ts=entry, ts=candle, exit_ts=exit_time, big_loss5=t["roi5"].le(threshold_roi))
+    t = t.sort_values("entry_ts", kind="stable").reset_index(drop=True)
+    duration = pd.Timedelta(hours=block_h)
+    pending_exits, blocked_until, blocked_indices = [], {}, []
+    for i, row in enumerate(t.itertuples(index=False)):
+        while pending_exits and pending_exits[0][0] <= row.entry_ts:
+            exit_ts, ticker = heappop(pending_exits)
+            expiry = exit_ts + duration
+            blocked_until[ticker] = max(expiry, blocked_until.get(ticker, expiry))
+        until = blocked_until.get(row.ticker)
+        if until is not None and row.entry_ts < until:
+            blocked_indices.append(i)
+        elif row.big_loss5 and pd.notna(row.exit_ts):
+            if row.exit_ts <= row.entry_ts:
+                expiry = row.exit_ts + duration
+                blocked_until[row.ticker] = max(expiry, blocked_until.get(row.ticker, expiry))
+            else:
+                heappush(pending_exits, (row.exit_ts, row.ticker))
+
+    blocked = t.loc[blocked_indices]
+    kept = t.drop(index=blocked_indices)
+
+    def stats(group):
+        # Follow the backtest's realized-PnL order, with entry time as a fallback.
+        settlement = group["exit_ts"].fillna(group["entry_ts"])
+        equity = group.loc[settlement.sort_values(kind="stable").index, "pnl"].cumsum()
+        drawdown = (equity - equity.cummax().clip(lower=0)).min() if len(group) else 0.0
+        return {"n": len(group), "loss_n": int(group["big_loss5"].sum()),
+                "liq5_n": int(group["liq5"].sum()), "pnl3": float(group["pnl"].sum()),
+                "pnl5": float(group["pnl5"].sum()), "max_drawdown_pnl3": float(drawdown)}
+
+    def compare(base, sim):
+        return {"base": stats(base), "sim": stats(sim)}
+
+    if split is None:
+        first, last = t["ts"].min(), t["ts"].max()
+        split = first + (last - first) / 2
+    halves = {
+        "h1": compare(t[t["ts"] < split], kept[kept["ts"] < split]),
+        "h2": compare(t[t["ts"] >= split], kept[kept["ts"] >= split]),
+    }
+    by_month = {
+        month: compare(group, kept.loc[kept.index.intersection(group.index)])
+        for month, group in t.groupby(t["ts"].dt.strftime("%Y-%m"))
+    }
+    result = compare(t, kept)
+    base, sim = result["base"], result["sim"]
+    return {
+        **result, "blocked_n": len(blocked), "blocked_loss_n": int(blocked["big_loss5"].sum()),
+        "blocked_pnl3": float(blocked["pnl"].sum()), "missing_exit_n": int(t["exit_ts"].isna().sum()),
+        "halves": halves, "by_month": by_month,
+        "loss_definition": f"roi5<={threshold_roi:.2f}" if threshold_roi == LOSS_ROI else f"roi5<={threshold_roi}",
+        "exit_time_basis": exit_time_basis,
+        "passes": (base["loss_n"] > 0 and 10 * sim["loss_n"] <= 9 * base["loss_n"]
+                   and sim["pnl3"] >= 0.9 * base["pnl3"]
+                   and all(half["sim"]["pnl3"] > 0 for half in halves.values())),
+    }
+
+
+def _reentry_block_report(trades, split, *, exit_offset=None):
+    try:
+        return simulate_reentry_block(trades, split=split, exit_offset=exit_offset)
+    except Exception as exc:
+        return {"status": "error", "reason": str(exc)}
+
+
 def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
     result = summarize(trades, preds, split)
     if trades is None or trades.empty:
+        result["reentry_block_sim"] = _reentry_block_report(trades, split)
         return result
     legacy = with_5x(trades)
     records = legacy.to_dict("records")
@@ -326,6 +424,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
                                   account_model_mismatch_key_misses=misses)
     except Exception as exc:
         report["model_5x"]["account_model_mismatch_error"] = type(exc).__name__
+    report["reentry_block_sim"] = _reentry_block_report(legacy, split, exit_offset=pd.Timedelta(hours=1))
     return report
 
 
