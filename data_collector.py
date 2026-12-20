@@ -794,8 +794,8 @@ def _maybe_background_jobs(force=False):
                         print("🧠 바이낸스 모델 학습 시작")
                         pm.train(profile='binance')
                     if _v3 and pm.due('binance_v3') and _ensure_sklearn():
-                        print("🧠 바이낸스 V3 모델 학습 시작")
-                        pm.train(profile='binance_v3')
+                        print("🧠 바이낸스 V3 모델 후보 학습 시작")
+                        pm.train(profile='binance_v3', only_if_due=True)
             except Exception as e:
                 print(f"⚠️ 바이낸스 history/모델 작업 실패: {e}")
             # [2026-12-09 사용자 요청] 예측 탭(chart_forecast) 모델도 20시간마다 재학습. 위 바이낸스 1시간봉 이어받기 뒤라 최신 데이터 사용.

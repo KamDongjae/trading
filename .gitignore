@@ -3,6 +3,7 @@ __pycache__/
 *.pdf0
 /results/
 /discussion/
+/models/candidates/
 /strategies/binance_v3_short.json
 /strategies/binance_v3_short_entry.py
 

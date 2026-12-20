@@ -132,7 +132,7 @@ def add_cross_section(X):
 
 
 # ───────────────────────── 학습 ─────────────────────────
-def _load_history(history_dir=HISTORY_DIR, with_value=False):
+def _load_history(history_dir=HISTORY_DIR, with_value=False, *, v3_closed_before=None):
     frames = {}
     for f in sorted(glob.glob(os.path.join(history_dir, '*_1h.csv'))):
         base = os.path.basename(f)
@@ -145,6 +145,12 @@ def _load_history(history_dir=HISTORY_DIR, with_value=False):
         try:
             d = pd.read_csv(f)
             d['ts'] = pd.to_datetime(d['ts_kst'])
+            if v3_closed_before is not None:
+                if d['ts'].isna().any() or d['ts'].duplicated().any():
+                    raise ValueError(f'invalid or duplicate V3 candle timestamps: {base}')
+                d = d.loc[d['ts'] < v3_closed_before]
+                if d.empty:
+                    continue
             cols = ['open', 'high', 'low', 'close', 'volume'] + (['value'] if with_value and 'value' in d.columns else [])
             d = d.set_index('ts').sort_index()[cols].astype(float)
             d = d[~d.index.duplicated()].asfreq('1h')
@@ -157,6 +163,8 @@ def _load_history(history_dir=HISTORY_DIR, with_value=False):
             if len(d) >= MIN_ROWS_PER_TICKER:
                 frames[tk] = d
         except Exception:
+            if v3_closed_before is not None:
+                raise
             continue
     return frames
 
@@ -207,7 +215,7 @@ def v3_is_multiplier(c):
     return c[:1].isdigit() and any(c.startswith(p) for p in ("1000000", "10000", "1000", "100", "1M"))
 
 
-def v3_meta(history_dir=BINANCE_HISTORY_DIR):
+def v3_meta(history_dir=BINANCE_HISTORY_DIR, *, strict=False):
     """history_binance/_symbols.json(상장시각) · _subtypes.json(밈 분류) → (onboard: 코인→KST Timestamp, 밈 코인 집합)."""
     onboard, meme = {}, set()
     try:
@@ -217,32 +225,38 @@ def v3_meta(history_dir=BINANCE_HISTORY_DIR):
             if m.get('onboard'):
                 onboard[m['coin']] = pd.Timestamp(int(m['onboard']), unit='ms') + pd.Timedelta(hours=9)
     except Exception as e:
+        if strict:
+            raise
         _log(f"[V3] _symbols.json 읽기 실패: {e}")
     try:
         with open(os.path.join(history_dir, '_subtypes.json'), encoding='utf-8') as fp:
             sub = json.load(fp)
         meme = {c for c, v in sub.items() if any('meme' in str(x).lower() for x in (v or []))}
     except Exception as e:
+        if strict:
+            raise
         _log(f"[V3] _subtypes.json 읽기 실패: {e}")
     return onboard, meme
 
 
+def v3_ref_inputs(d):
+    c = d['close']
+    tr = pd.concat([d['high'] - d['low'], (d['high'] - c.shift()).abs(), (d['low'] - c.shift()).abs()], axis=1).max(axis=1)
+    a = (tr.rolling(14).mean() / c * 100).rolling(24, min_periods=12).mean()
+    v24 = d['value'].rolling(24, min_periods=12).sum()
+    rr = (c / c.shift(168) - 1) * 100
+    at8 = d.index.hour == 8
+    idx = d.index[at8].normalize()
+    return tuple(pd.Series(s[at8].values, index=idx) for s in (v24, a, rr)) + (c.resample('1D').last(),)
+
+
 def v3_ref_members(frames, onboard, meme_set, top_n=V3_REF_N):
-    """매일 09시 REF 목록. 반환: DataFrame(날짜 × 코인, bool). 날짜 d의 목록은 d 09:00 ~ d+1 09:00 에 쓴다.
-    값은 그날 08시 1h봉(09시에 마감)까지의 정보만 사용(binance_backtest4.daily_metrics / backtest8.band_universe 와 같은 정의)."""
-    m24, atr, r7, dc = {}, {}, {}, {}
-    for tk, d in frames.items():
-        c = d['close']
-        tr = pd.concat([d['high'] - d['low'], (d['high'] - c.shift()).abs(), (d['low'] - c.shift()).abs()], axis=1).max(axis=1)
-        a = (tr.rolling(14).mean() / c * 100).rolling(24, min_periods=12).mean()
-        v24 = d['value'].rolling(24, min_periods=12).sum()
-        rr = (c / c.shift(168) - 1) * 100
-        at8 = d.index.hour == 8
-        idx = d.index[at8].normalize()
-        m24[tk] = pd.Series(v24[at8].values, index=idx)
-        atr[tk] = pd.Series(a[at8].values, index=idx)
-        r7[tk] = pd.Series(rr[at8].values, index=idx)
-        dc[tk] = c.resample('1D').last()
+    """매일 09시 REF 목록. 날짜 d의 목록은 d 09:00 ~ d+1 09:00 에 쓴다."""
+    return v3_rank_ref({tk: v3_ref_inputs(d) for tk, d in frames.items()}, onboard, meme_set, top_n)
+
+
+def v3_rank_ref(daily_inputs, onboard, meme_set, top_n=V3_REF_N):
+    m24, atr, r7, dc = ({tk: daily[i] for tk, daily in daily_inputs.items()} for i in range(4))
     V24 = pd.DataFrame(m24).sort_index()
     A = pd.DataFrame(atr).sort_index().reindex(index=V24.index, columns=V24.columns)
     R7 = pd.DataFrame(r7).sort_index().reindex(index=V24.index, columns=V24.columns)
@@ -259,13 +273,13 @@ def v3_ref_members(frames, onboard, meme_set, top_n=V3_REF_N):
     return (rank <= top_n).fillna(False)
 
 
-def build_dataset_v3(history_dir=BINANCE_HISTORY_DIR):
+def build_dataset_v3(history_dir=BINANCE_HISTORY_DIR, *, closed_before=None):
     """[2026-11-25] V3 학습 데이터: REF 코인 4시간마다 행 + BTC(BTC 특성용). is_ref 열로 학습 행 구분.
     x4/x24 는 같은 시각 REF 평균 대비. (binance_backtest11.build_ref_table 과 같은 정의)"""
-    frames = _load_history(history_dir, with_value=True)
+    frames = _load_history(history_dir, with_value=True, v3_closed_before=closed_before)
     if not frames:
         return None
-    onboard, meme = v3_meta(history_dir)
+    onboard, meme = v3_meta(history_dir, strict=closed_before is not None)
     R = v3_ref_members(frames, onboard, meme)
     out = []
     for tk, d in frames.items():
@@ -326,9 +340,15 @@ def _log(msg):
     print(f"[prob_model] {msg}")
 
 
-def train(history_dir=None, holdout_days=60, profile='krw'):
+def train(history_dir=None, holdout_days=60, profile='krw', *, only_if_due=False):
     """전체 history로 학습. 마지막 holdout_days는 먼저 검증용으로 떼서 성능을 기록한 뒤 전체로 재학습.
     [2026-11-23] profile='binance'면 history_binance/ 로 학습해서 prob_model_binance.pkl(+경량 JSON)에 저장."""
+    if profile == 'binance_v3':
+        from v3_model_guard import stage_candidate
+
+        stage_candidate(history_dir, holdout_days, only_if_due=only_if_due)
+        return False  # True means the active model was replaced.
+
     t0 = time.time()
     model_path, lite_path, default_dir = _paths(profile)
     history_dir = history_dir or default_dir
@@ -337,19 +357,13 @@ def train(history_dir=None, holdout_days=60, profile='krw'):
     except Exception:
         _log("scikit-learn 없음 — 학습 건너뜀")
         return False
-    FEATURES = _features(profile)  # [2026-11-25] V3는 코인+BTC 특성만(이 함수 안에서만 가림)
-    if profile == 'binance_v3':
-        X = build_dataset_v3(history_dir)
-    else:
-        X = build_dataset(history_dir, profile=profile)
+    FEATURES = _features(profile)
+    X = build_dataset(history_dir, profile=profile)
     if X is None or len(X) < 10000:
         _log("history 데이터 부족 — 학습 건너뜀")
         return False
     L = X[X['f24'].notna()]
-    if profile == 'binance_v3':
-        L = L[L['is_ref']]   # 학습은 REF 행만(BTC가 REF 밖인 날 행은 BTC 특성용)
-    else:
-        L = L[L['ts'].dt.hour % 2 == 0]
+    L = L[L['ts'].dt.hour % 2 == 0]
     cut = L['ts'].max() - pd.Timedelta(days=holdout_days)
     tr = L[L['ts'] < cut - pd.Timedelta(days=3)]; te = L[L['ts'] >= cut]
     meta = {}
@@ -404,8 +418,12 @@ def model_age_hours(profile='krw'):
 
 
 def due(profile='krw'):
+    if profile == 'binance_v3':
+        from v3_model_guard import candidate_due
+
+        return candidate_due(_paths(profile)[0])
     a = model_age_hours(profile)
-    if a is None or a >= (V3_RETRAIN_HOURS if profile == 'binance_v3' else RETRAIN_HOURS):
+    if a is None or a >= RETRAIN_HOURS:
         return True
     try:
         o = load_model(profile)
@@ -615,4 +633,9 @@ def predict(results, key='_pmf', profile='krw', eligible_tickers=None):
 if __name__ == '__main__':
     import sys as _sys
     _args = _sys.argv[1:]
-    train(profile='binance_v3' if 'binance_v3' in _args else ('binance' if 'binance' in _args else 'krw'))
+    if 'binance_v3' in _args:
+        from v3_model_guard import stage_candidate
+
+        _result = stage_candidate()
+        _sys.exit({'STAGED_AWAITING_COMMON_OOS': 0, 'REJECTED': 2}.get(_result['status'], 3))
+    train(profile='binance' if 'binance' in _args else 'krw')
