@@ -58,15 +58,30 @@ def closed_inputs(rows, early):
     return pd.concat(parts).sort_index(), hashes
 
 
+def frozen_benchmark(records, receipts):
+    return WIDE.rate_plan(records, receipts, REF.KEYS).assign(ticker=receipts.ticker)
+
+
+def settle_plan(records, reference):
+    planned = REF.PARSE(pd.DataFrame(records))
+    frozen = reference.set_index(REF.KEYS).reindex(pd.MultiIndex.from_frame(planned[REF.KEYS])).reset_index()
+    fields = ["timestamp", "complete_at", "block_start"]
+    if not planned[fields].equals(frozen[fields]):
+        raise ValueError("The sealed wide forecasts must preserve the original entry, exit and calendar block")
+    # Use the verified receipt for the execution fields after checking the sealed copy.
+    compact = planned.drop(columns=fields).to_dict(orient="records")
+    return frozen, WIDE.rate_plan(compact, frozen, REF.KEYS)
+
+
 def establish(reference, history, archive_hash):
-    panel, training_hashes, _ = WIDE.build_panel(history, start=START, fit_before=FIT_BEFORE)
-    last = panel.clock.max() + 24 * WIDE.HOUR
-    if not last < FIT_BEFORE < reference.signal_at.min():
-        raise ValueError("All model outcomes must mature in 2023 before any tested position opens")
     features, offer_hashes = closed_inputs(reference, history)
     covered = reference.loc[features.index]
     if set(covered.signal_at.dt.year) != {2024, 2025, 2026}:
         raise ValueError("Every tested calendar year needs closed feature coverage")
+    panel, training_hashes, _ = WIDE.build_panel(history, start=START, fit_before=FIT_BEFORE)
+    last = panel.clock.max() + 24 * WIDE.HOUR
+    if not last < FIT_BEFORE < reference.signal_at.min():
+        raise ValueError("All model outcomes must mature in 2023 before any tested position opens")
     with threadpool_limits(limits=2):
         price, cost, _ = WIDE.fit_panel(panel, widths=(4,), fit_payoff=False)
         model = {"features": WIDE.INPUTS, "price_model": price[4], "cost_models": cost}
@@ -101,7 +116,9 @@ def main(history):
     bank, _, terms, hashes, _ = vintage.sources()
     old_bytes, comparison_bytes = FIRST_YEAR.read_bytes(), vintage.OUT.read_bytes()
     old, comparison = json.loads(old_bytes), json.loads(comparison_bytes)
-    archive_hash = sha256((history / "hourly_2023_manifest.json").read_bytes()).hexdigest()
+    archive_bytes = (history / "hourly_2023_manifest.json").read_bytes()
+    archive_hash = sha256(archive_bytes).hexdigest()
+    archive_files = json.loads(archive_bytes)["files"]
     if (archive_hash != old["training_archive_sha256"] or comparison["status"] != "historical_validation"
             or comparison["sources"] != hashes or STUDY.proof_hash(comparison["plan"]) != comparison["seal_sha256"]
             or any(comparison[key] != value for key, value in terms.items())):
@@ -109,8 +126,8 @@ def main(history):
     reference_24 = fixed_2024(old, terms)
     source_25 = bank.loc[bank.cohort.eq("exact_2025")]
     source_26 = bank.loc[bank.signal_at.ge(WIDE.replay.START)]
-    reference_25 = WIDE.rate_plan(comparison["plan"]["older_2025_test"], source_25, REF.KEYS)
-    reference_26 = WIDE.rate_plan(comparison["plan"]["wide_2025"], source_26, REF.KEYS)
+    reference_25 = frozen_benchmark(comparison["plan"]["older_2025_test"], source_25)
+    reference_26 = frozen_benchmark(comparison["plan"]["wide_2025"], source_26)
     reference = pd.concat([reference_24, reference_25, reference_26], ignore_index=True).sort_values("signal_at", ignore_index=True)
     if (not reference.signal_at.is_unique or reference.timestamp.shift(-1).lt(reference.complete_at).any()
             or not reference.timestamp.eq(reference.signal_at + STUDY.ROTATION.ENTRY).all()
@@ -124,9 +141,11 @@ def main(history):
             raise ValueError("Keep the earlier training and forecasts frozen when refreshing their sealed outcomes")
     else:
         report = {**terms, "sources": manifest, **establish(reference, history, archive_hash)}
-    planned = REF.PARSE(pd.DataFrame(report["plan"]))[REF.KEYS]
-    frozen = reference.set_index(REF.KEYS).reindex(pd.MultiIndex.from_frame(planned)).reset_index()
-    trial = WIDE.rate_plan(report["plan"], frozen, REF.KEYS)
+    if any(archive_files.get(name, {}).get("sha256") != checksum for name, checksum in report["training_hourly_sha256"].items()):
+        raise ValueError("The training files must match the archived 2023 candle manifest")
+    if not OUT.is_file():
+        write_json(OUT, {**report, "status": "sealed_before_comparison", "observed_at_kst": kst_now().isoformat()})
+    frozen, trial = settle_plan(report["plan"], reference)
     combined = {str(year): rows for year, rows in frozen.groupby(frozen.signal_at.dt.year)}
     outcomes = {label: metrics(rows, trial.loc[rows.index]) for label, rows in combined.items()}
     by_regime = {f"{year}/{state}/{side}": metrics(rows, trial.loc[rows.index])
