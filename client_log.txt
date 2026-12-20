@@ -71,3 +71,4 @@ BTC 추세 갱신 실패: HTTPSConnectionPool(host='api.upbit.com', port=443): R
 BTC 추세 갱신 실패: HTTPSConnectionPool(host='api.upbit.com', port=443): Read timed out. (read timeout=8)
 [2026-12-20 20:51:26.06] client start 
 주문용 클라이언트 시작 | 데이터 폴더: /storage/emulated/0/Documents
+claude_view 저장 실패: [WinError 5] 액세스가 거부되었습니다: 'C:\\Users\\K\\Desktop\\trading\\claude_view\\auto_entry.json.tmp' -> 'C:\\Users\\K\\Desktop\\trading\\claude_view\\auto_entry.json'
