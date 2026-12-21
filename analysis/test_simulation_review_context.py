@@ -237,6 +237,60 @@ class ReviewContextTest(unittest.TestCase):
             self.assertTrue(result["independent_cross_review"])
             self.assertEqual(target.read_text(encoding="utf-8"), prepared[0])
 
+    def test_stop_report_evidence_reaches_reviewer_before_publication(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "results").mkdir()
+            (root / "auto_entry_loss_review.py").write_text("", encoding="utf-8")
+            target = root / "loss_cases.py"
+            target.write_text("metric = 1\n", encoding="utf-8")
+            run = "2026-12-21T18:00+09:00"
+            aggregate = dict(n=707, loss_n=151, touch_n=365, liq5_n=114, pnl5=1041.48)
+            model = dict(account_matches=0, touch_n=366, matched_account_examples=[])
+            review.write_json(root / "results/2026-12-21.json", {"runs": {run: {"loss_cases": {"all": aggregate, "model_5x": model}}}})
+            prepared = ("metric = 1\n\ndef stop_sim():\n    return {}\n", {"summary": "Diagnostic", "verification": "Pending"})
+            observed = []
+
+            def verifier(root, run, candidate, baseline, source):
+                observed.append("replay")
+                path = root / "results/verification/binance_loss_case_candidate_2026-12-21_1800.json"
+                path.parent.mkdir()
+                digest = sha256(source.encode()).hexdigest()
+                review.write_json(path, {"status": "actual_replay_passed", "run_id": run, "baseline_statistics": baseline,
+                                        "candidate_text_sha256": digest, "candidate_sha256": digest, "verified_at_kst": run,
+                                        "existing_output_identical": True, "separate_isolated_import_passed": True,
+                                        "candidate_self_check_completed": True, "actual_anonymized_row_confirmed": True,
+                                        "diagnostics": {}, "pipeline_execution": {"exit_code": 0, "stdout": "OK\n"}})
+
+            def reviewer(name, instruction, payload, fields, **kwargs):
+                self.assertEqual(name, review.CODE_REVIEWER)
+                observed.append("review")
+                evidence = payload["verification_evidence"]["loss_report_context"]["executed_replay_verification"]
+                self.assertEqual(evidence["pipeline_execution"]["stdout"], "OK\n")
+                return {"decision": "APPROVE", "reason": "Independent evidence", "fix": "없음"}
+
+            with (patch.object(review, "run_stop_report_replay", side_effect=verifier), patch.object(review, "ask", side_effect=reviewer),
+                  patch.object(review, "publish_files", return_value="commit")):
+                published = review.apply_code_change(root, run, target.name, "손실 진단 추가", prepared_patch=prepared)
+            self.assertEqual(observed, ["replay", "review"])
+            self.assertEqual(published["commit"], "commit")
+
+    def test_stop_report_with_unavailable_replay_never_reaches_publication(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "results").mkdir()
+            (root / "auto_entry_loss_review.py").write_text("", encoding="utf-8")
+            target = root / "loss_cases.py"
+            target.write_text("metric = 1\n", encoding="utf-8")
+            prepared = ("metric = 1\n\ndef stop_sim():\n    return {}\n", {"summary": "Diagnostic", "verification": "Pending"})
+            with (patch.object(review, "ask", return_value=prepared[1]) as ask,
+                  patch.object(review, "publish_files") as publish):
+                with self.assertRaisesRegex(ValueError, "original simulation statistics were not saved"):
+                    review.apply_code_change(root, "2026-12-21T18:00+09:00", target.name, "손실 진단 추가", prepared_patch=prepared)
+            self.assertEqual([call.args[0] for call in ask.call_args_list], [review.CODE_EDITOR])
+            publish.assert_not_called()
+            self.assertEqual(target.read_text(encoding="utf-8"), "metric = 1\n")
+
 
 if __name__ == "__main__":
     unittest.main()
