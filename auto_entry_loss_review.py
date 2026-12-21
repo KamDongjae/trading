@@ -1,4 +1,4 @@
-"""Build evidence for the scheduled review from closed paper trades."""
+"""Build loss review evidence from the paper trade journal and account snapshots."""
 
 import csv
 from datetime import datetime, timedelta
@@ -25,17 +25,86 @@ def timestamp(value):
         return None
 
 
-def account_positions(path):
-    if path.is_file():
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            rows = csv.reader(stream)
-            for row in rows:
-                if row and row[0] == "positions":
-                    for position in rows:
-                        if len(position) < len(row):
-                            break
-                        yield dict(zip(row, position))
-                    break
+def _read_account_snapshot(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream, strict=True)
+        stamp = None
+        for row in rows:
+            if len(row) > 1 and row[0] == "ts":
+                stamp = timestamp(row[1])
+            if row and row[0] == "positions":
+                if stamp is None or not {"type", "entry_time", "leverage", "pnl_rate_pct"}.issubset(row):
+                    raise ValueError("incomplete account snapshot header")
+                positions = []
+                for position in rows:
+                    if not position:
+                        continue
+                    if len(position) != len(row):
+                        raise ValueError("incomplete account position row")
+                    positions.append(dict(zip(row, position)))
+                return stamp, positions
+    raise ValueError("missing account positions section")
+
+
+def _latest_account_snapshot(root, end):
+    candidates = (("documents", DOCUMENTS / "server_account.csv"), ("root", root / "server_account.csv"),
+                  ("mirror", root / "claude_view/server_account.csv"))
+    available = False
+    snapshots = []
+    for source, path in candidates:
+        try:
+            stamp, positions = _read_account_snapshot(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError, csv.Error, ValueError):
+            available = True
+            continue
+        available = True
+        if stamp <= end:
+            snapshots.append((stamp, source, positions))
+    stamp, source, positions = max(snapshots, key=lambda item: item[0], default=(None, None, []))
+    fresh = stamp is not None and end - timedelta(minutes=15) <= stamp
+    return (positions if fresh else []), {"account_available": available, "account_snapshot_fresh": fresh,
+                                         "account_snapshot_kst": str(stamp) if stamp else None,
+                                         "account_snapshot_source": source}
+
+
+def paper_open_drawdowns(root, now, threshold_roi_pct=-20.0):
+    """Read currently held USD paper positions using the snapshot's displayed margin ROI."""
+    if not math.isfinite(threshold_roi_pct) or threshold_roi_pct >= 0:
+        raise ValueError("open loss threshold must be a finite negative percentage")
+    positions, source = _latest_account_snapshot(root, now.replace(tzinfo=None))
+    eligible, invalid, unknown_currency = 0, 0, 0
+    losses = []
+    for row in positions:
+        currency = row.get("price_currency")
+        if not currency:
+            unknown_currency += 1
+        if currency != "usd":
+            continue
+        try:
+            roi, leverage = float(row["pnl_rate_pct"]), float(row["leverage"])
+            if not math.isfinite(roi) or not math.isfinite(leverage) or leverage <= 0:
+                raise ValueError("invalid paper position ROI or leverage")
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        eligible += 1
+        if roi <= threshold_roi_pct:
+            loss = {"exchange": "binance", "ticker": row["positions"], "side": row["type"],
+                    "entry_time": row["entry_time"], "displayed_margin_roi_pct": roi, "leverage": leverage,
+                    "entry_price": row.get("entry_price"), "current_price": row.get("current_price"),
+                    "entry_source": row.get("entry_source"), "entry_score": row.get("entry_score")}
+            entered = timestamp(row["entry_time"])
+            observed = timestamp(source["account_snapshot_kst"])
+            if entered is not None and observed is not None and entered <= observed:
+                loss["held_hours"] = (observed - entered).total_seconds() / 3600
+            losses.append(loss)
+    attach_entry_features(root, losses)
+    return {**source, "threshold_margin_roi_pct": threshold_roi_pct,
+            "usd_positions_observed": eligible, "usd_positions_with_invalid_roi": invalid,
+            "positions_with_unknown_currency": unknown_currency,
+            "open_losses": sorted(losses, key=lambda loss: loss["displayed_margin_roi_pct"])}
 
 
 def entry_exchanges(entries, ticker, side, entered):
@@ -49,8 +118,8 @@ def paper_account_records(root, now):
     history = next((p for p in (DOCUMENTS / "trade_history_usd.csv",
                                root / "trade_history_usd.csv",
                                root / "claude_view/trade_history_usd.csv") if p.is_file()), None)
-    log = next((p for p in (DOCUMENTS / "auto_entry_log.csv",
-                           root / "auto_entry_log.csv") if p.is_file()), None)
+    log = next((p for p in (DOCUMENTS / "auto_entry_log.csv", root / "auto_entry_log.csv",
+                           root / "claude_view/auto_entry_log.csv") if p.is_file()), None)
     entries = {}
     for row in csv_rows(log) if log else ():
         if row.get("status") == "ok" and row.get("mode") in ("잔고내", "잔고무시"):
@@ -95,15 +164,9 @@ def paper_account_records(root, now):
                       "actual_roi": position["raw_roi"] / position["margin"],
                       "liquidation_recorded": position["liquidated"],
                       "roi_at_5x": position["weighted_roi"] / position["margin"]})
-    account = next((p for p in (DOCUMENTS / "server_account.csv", root / "server_account.csv",
-                               root / "claude_view/server_account.csv") if p.is_file()), None)
-    account_time = None
-    if account:
-        with account.open(encoding="utf-8-sig", newline="") as stream:
-            account_time = next((timestamp(row[1]) for row in csv.reader(stream)
-                                 if len(row) > 1 and row[0] == "ts"), None)
-    fresh_account = account_time is not None and end - timedelta(minutes=15) <= account_time <= end
-    for row in account_positions(account) if fresh_account else ():
+    open_positions, account_source = _latest_account_snapshot(root, end)
+    account_time = timestamp(account_source["account_snapshot_kst"])
+    for row in open_positions:
         ticker, side = row.get("positions"), row.get("type")
         entered = timestamp(row.get("entry_time"))
         if not ticker or side not in ("long", "short") or not entered or entered > account_time:
@@ -124,8 +187,7 @@ def paper_account_records(root, now):
                       "status": "unrealized", "roi_at_5x": roi * 5 / leverage})
     return cases, {"window_start_kst": str(start), "window_end_kst": str(end),
                    "history_available": history is not None, "auto_log_available": log is not None,
-                   "account_available": account is not None, "account_snapshot_fresh": fresh_account,
-                   "account_snapshot_kst": str(account_time) if account_time else None}
+                   **account_source}
 
 
 def attach_entry_features(root, samples):
