@@ -227,6 +227,7 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         for missing in (None, {"n": 12, "wins": 6, "mean_net_pct": .5}, {"n": 12, "wins": 7, "mean_net_pct": -.5}):
             result = policy.recent_performance([10.] * 6 + [-1.] * 6, missing)
             self.assertFalse(result["passes"])
+            self.assertTrue(result["performance_gate"]["awaiting_reference"])
             self.assertIsNone(result["performance_gate"]["product_threshold_exclusive"])
 
     def test_win_return_product_uses_the_strict_threshold_and_inclusive_lower_win_bound(self):
@@ -262,6 +263,10 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertFalse(policy.admission(self.db, "rev", review_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
         forward = training + returns(("2026-04", "2026-05", "2026-06"))
         confirmed_at = pd.Timestamp("2026-06-10T12:02:00")
+        weak_control = training + [{**row, "fixed_net": -1.} for row in forward[len(training):]]
+        waiting = policy.next_state(weak_control, rule, confirmed_at)
+        self.assertEqual(waiting["status"], "awaiting_matched_reference")
+        self.assertTrue(waiting["forward"]["enough_evidence"])
         self.assertEqual(self.check_up(forward, confirmed_at)["status"], "confirmed")
         self.assertTrue(policy.admission(self.db, "rev", confirmed_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
         later = forward + returns(("2026-07", "2026-08", "2026-09"))

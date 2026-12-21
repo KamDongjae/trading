@@ -98,18 +98,20 @@ def funded_performance_gate(paid, reference=None):
     n, wins = paid["n"], paid["wins"]
     mean_pct = paid["mean_net_pct"]
     product, criterion = None, None
+    awaiting_reference = False
     if n and mean_pct is not None and isfinite(mean_pct):
         weighted_return = Decimal(str(mean_pct)) * (100 * wins)
         product = float(weighted_return / n)
         if 100 * wins >= round(TARGET * 100) * n and mean_pct > 0.:
             criterion = "win_rate_at_least_55_with_positive_return"
-        elif (MIN_COMPENSATED_WIN_PCT * n <= 100 * wins < round(TARGET * 100) * n
-              and reference_product is not None
-              and weighted_return * reference_n > WIN_RETURN_PREMIUM * reference_product * n):
-            criterion = "win_rate_times_mean_net_return"
+        elif MIN_COMPENSATED_WIN_PCT * n <= 100 * wins < round(TARGET * 100) * n and mean_pct > 0.:
+            awaiting_reference = reference_product is None
+            if not awaiting_reference and weighted_return * reference_n > WIN_RETURN_PREMIUM * reference_product * n:
+                criterion = "win_rate_times_mean_net_return"
     return {"passes": criterion is not None, "criterion": criterion,
             "win_rate_times_mean_net_pct": product, "product_threshold_exclusive": threshold,
-            "reference": benchmark, "reference_qualifies": reference_product is not None}
+            "reference": benchmark, "reference_qualifies": reference_product is not None,
+            "awaiting_reference": awaiting_reference}
 
 
 def matched_reference(matched):
@@ -201,14 +203,17 @@ def next_state(rows, previous, checked, *, cuts=CUTS):
         forward = proof(expected, cut, diagnostics=True)
         status = "awaiting_confirmation"
         if forward["enough_evidence"]:
-            status = "confirmed" if forward["passes"] else "confirmation_failed"
+            if forward["performance_gate"]["awaiting_reference"]:
+                status = "awaiting_matched_reference"
+            else:
+                status = "confirmed" if forward["passes"] else "confirmation_failed"
         confirmation = previous.get("confirmed_at_kst")
         result = {**previous, "status": status, "forward": forward}
         if confirmation is not None:
             recent = monitor_rule(rows, cut, confirmation)
             result["post_confirmation"] = recent
             if recent["enough_evidence"] and not recent["passes"]:
-                result["status"] = "performance_failed"
+                result["status"] = "awaiting_matched_reference" if recent["performance_gate"]["awaiting_reference"] else "performance_failed"
         elif status == "confirmed":
             result["confirmed_at_kst"] = checked.isoformat()
         return result
