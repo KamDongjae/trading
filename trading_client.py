@@ -4449,15 +4449,11 @@ class TradingClient:
         rows_by_t = {}  # [2026-11-22 수동] 바이낸스 선물 여부(liq_risk NOFUT) 확인용
         for row in data_list:
             rows_by_t[row['ticker']] = row
+            v = row.get('verdict')
             if ex == 'bithumb':
-                v = row.get('verdict')
                 expected = row.get(f'{v.lower()}_net4') if v in ('LONG', 'SHORT') else None
                 if expected is None or not isfinite(expected) or expected <= 0:
                     v = ''
-            elif not getattr(self, 'prob_filter_on', True) and row.get('verdict_raw') is not None:
-                v = row.get('verdict_raw')
-            else:
-                v = row.get('verdict')
             cur[row['ticker']] = v if v in ("LONG", "SHORT") else ""
         primed = ex in self._auto_primed
         self._auto_primed.add(ex)
@@ -4615,8 +4611,6 @@ class TradingClient:
                     item.update(zip(AUTO_DIAG_SNAPSHOT_FIELDS, row_t.get('_auto_diag', ())))
                     item.update(ticker=t, side=v)
                     cut = item.get('short_cut_applied')
-                    if not getattr(self, 'prob_filter_on', True) and row_t.get('verdict_raw') is not None:
-                        cut = None  # 확률필터 적용 전 판정으로 주문
                     _bt_gate_record(item, ex, cut if cut != '' else None)
             except Exception as exc:
                 _bt_gate_warn(exc)
