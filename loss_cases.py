@@ -11,9 +11,14 @@ simulation_review.py 토론(Claude·GPT)에 넘길 요약을 만든다. 백테�
 """
 
 from collections import Counter
+import csv
 from decimal import Decimal, InvalidOperation
-
+from functools import lru_cache
+from hashlib import sha256
 from heapq import heappop, heappush
+from io import TextIOWrapper
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 import pandas as pd
@@ -28,6 +33,7 @@ FEATURES = ("exp4", "p_up", "rsi", "atr_pct", "r24", "r168", "mkt_r4", "mkt_r24"
 QUANTILES = (0.2, 0.4, 0.6, 0.8)
 LOSS_BOUNDARY = Decimal("-0.30")
 LIQUIDATION_PCT = Decimal("18")
+MINUTE_STOP_SIM_ENABLED = False
 ESTIMATE_METHOD = "시간봉 원가격 기반 추정, 원가격 누락 시 0.1%p 반올림 구간 사용"
 
 
@@ -431,10 +437,187 @@ def _stop_sim_report(trades, split):
         return {"status": "error", "reason": type(exc).__name__}
 
 
+def _minute_cache_dir():
+    for parent in Path(__file__).resolve().parents:
+        cache = parent / "results" / ".cache" / "binance_marginal_minute_klines"
+        if cache.is_dir():
+            return cache
+    return None
+
+
+def _minute_cache_day(cache, ticker, day):
+    if cache is None:
+        return None
+    filename = f"{ticker}USDT-1m-{day}.zip"
+    archive_path = cache / (sha256(filename.encode()).hexdigest() + ".zip")
+    try:
+        with ZipFile(archive_path) as archive:
+            files = [name for name in archive.namelist() if name.endswith(".csv")]
+            if len(files) != 1:
+                return {}
+            with archive.open(files[0]) as raw, TextIOWrapper(raw, encoding="utf-8-sig") as stream:
+                prices = {}
+                for row in csv.reader(stream):
+                    if row and row[0] == "open_time":
+                        continue
+                    stamp = int(row[0])
+                    if stamp in prices or len(row) < 5:
+                        return {}
+                    prices[stamp] = row[1:5]
+                return prices
+    except FileNotFoundError:
+        return None
+    except (BadZipFile, OSError, ValueError, IndexError, RuntimeError, csv.Error):
+        return {}
+
+
+def _minute_stop_input(row, read_day=None):
+    """Read every minute from entry through the end of the labeled exit hour."""
+    try:
+        entry, exit_hour = (pd.Timestamp(row[key]) for key in ("entry_ts", "exit_ts"))
+        entry, exit_hour = [
+            (stamp.tz_localize("Asia/Seoul") if stamp.tzinfo is None else stamp).tz_convert("UTC")
+            for stamp in (entry, exit_hour)
+        ]
+        ticker = row["ticker"]
+        if (pd.isna(entry) or pd.isna(exit_hour) or not isinstance(ticker, str) or not ticker
+                or exit_hour < entry or entry != entry.floor("min") or exit_hour != exit_hour.floor("h")):
+            return None, "invalid_trade"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "invalid_trade"
+    if read_day is None:
+        cache = _minute_cache_dir()
+        read_day = lambda symbol, day: _minute_cache_day(cache, symbol, day)
+    end = exit_hour + pd.Timedelta(hours=1)
+    days = pd.date_range(entry.normalize(), (end - pd.Timedelta(minutes=1)).normalize())
+    archives = {day.date(): read_day(ticker, day.date()) for day in days}
+    if any(prices is None for prices in archives.values()):
+        return None, "cache_missing"
+    minutes = []
+    for stamp in pd.date_range(entry, end, freq="min", inclusive="left"):
+        prices = archives[stamp.date()].get(stamp.value // 1_000_000)
+        if prices is None:
+            return None, "no_minute"
+        minutes.append((stamp, prices))
+    return (exit_hour, minutes), None
+
+
+def _checked_minute_stop(row, replay):
+    """Return the simulated 3x PnL for a 5x stop signal, or an exclusion reason."""
+    exit_hour, minutes = replay
+    reason = row.get("exit_reason")
+    side = row.get("side")
+    if side not in ("short", "long") or reason not in ("take_profit", "timeout", "liquidation"):
+        return None, "invalid_trade"
+    direction = 1 if side == "short" else -1
+    try:
+        entry, leverage, entry_fee, exit_fee, amount = (
+            Decimal(str(row[key])) for key in ("entry_price", "original_leverage", "entry_fee_pct", "exit_fee_pct", "amount")
+        )
+        if (not all(v.is_finite() for v in (entry, leverage, entry_fee, exit_fee, amount))
+                or min(entry, leverage, amount) <= 0 or min(entry_fee, exit_fee) < 0):
+            return None, "invalid_trade"
+        entry_fee, exit_fee = entry_fee / 100, exit_fee / 100
+        stop_move = -Decimal(str(LOSS_BOUNDARY)) / LEV5 - entry_fee
+        liq5_move = Decimal(str(LIQUIDATION_PCT)) / 100
+        original_liq = Decimal(1) / leverage - Decimal("0.02")
+        stop_price = entry * (1 + direction * stop_move)
+        target_move = None
+        if reason == "take_profit":
+            target_move = Decimal(str(row["take_profit_pct"])) / 100 / leverage + entry_fee + exit_fee
+            if not target_move.is_finite() or target_move <= 0:
+                return None, "invalid_trade"
+        closing_price = Decimal(str(row["exit_price"])) if reason == "timeout" else None
+    except (KeyError, InvalidOperation, ZeroDivisionError):
+        return None, "invalid_trade"
+
+    first_exit = None
+    stop_fill = None
+    stop_exclusion = None
+    for stamp, prices in minutes:
+        try:
+            opened, high, low, close = (Decimal(str(price)) for price in prices)
+            if not all(price.is_finite() for price in (opened, high, low, close)):
+                return None, "no_minute"
+            if not 0 < low <= min(opened, close) <= max(opened, close) <= high:
+                return None, "no_minute"
+        except (InvalidOperation, ValueError):
+            return None, "no_minute"
+        adverse, favorable = (high, low) if side == "short" else (low, high)
+        adverse_move = direction * (adverse - entry) / entry
+        favorable_move = direction * (entry - favorable) / entry
+        open_move = direction * (opened - entry) / entry
+        target_hit = target_move is not None and favorable_move >= target_move - Decimal("1e-12") / leverage
+        liq_hit = adverse_move >= original_liq
+        if first_exit is None:
+            stop_hit = adverse_move >= stop_move
+            target_on_open = target_hit and -open_move >= target_move - Decimal("1e-12") / leverage
+            if stop_fill is None and stop_exclusion is None and stop_hit and not target_on_open:
+                if open_move >= liq5_move or (target_hit and open_move < stop_move):
+                    stop_exclusion = "ambiguous"
+                else:
+                    stop_fill = opened if open_move >= stop_move else stop_price
+            if target_hit or liq_hit:
+                first_exit = (stamp.floor("h"), "liquidation" if liq_hit else "take_profit")
+    if reason == "timeout":
+        if first_exit is not None or close != closing_price:
+            return None, "replay_mismatch"
+    elif first_exit != (exit_hour, reason):
+        return None, "replay_mismatch"
+    if stop_exclusion is not None:
+        return None, stop_exclusion
+    if stop_fill is None:
+        return None, None
+    price_return = direction * (entry - stop_fill) / entry
+    return float((price_return - entry_fee - exit_fee) * leverage * amount), None
+
+
+def _stop_sim(trades, split):
+    """Report replay coverage and stop outcomes for the whole sample and both halves."""
+    cache = _minute_cache_dir()
+    read_day = lru_cache(maxsize=128)(lambda ticker, day: _minute_cache_day(cache, ticker, day))
+    groups = {label: dict(n=0, stopped_n=0, covered_unstopped_n=0, no_minute_n=0, replay_mismatch_n=0,
+                          pnl3_excluded=0.0, missed_rebound_pnl3=0.0, pnl3=0.0, reason_counts=Counter())
+              for label in ("all", "h1", "h2")}
+    records = [] if trades is None else trades.to_dict("records")
+    for row in records:
+        replay, reason = _minute_stop_input(row, read_day)
+        fill = None
+        if reason is None:
+            fill, reason = _checked_minute_stop(row, replay)
+        if reason in ("cache_missing", "no_minute"):
+            bucket = "no_minute_n"
+        elif reason is not None:
+            bucket = "replay_mismatch_n"
+        else:
+            bucket = "covered_unstopped_n" if fill is None else "stopped_n"
+        pnl = float(row.get("pnl", 0))
+        half = "h1" if pd.Timestamp(row.get("ts", row.get("entry_ts"))) < split else "h2"
+        for group in (groups["all"], groups[half]):
+            group["n"] += 1
+            group[bucket] += 1
+            if reason is not None:
+                group["reason_counts"][reason] += 1
+                group["pnl3_excluded"] += pnl
+            else:
+                group["pnl3"] += pnl if fill is None else fill
+                if fill is not None:
+                    group["missed_rebound_pnl3"] += max(0, pnl)
+    for group in groups.values():
+        covered = group["stopped_n"] + group["covered_unstopped_n"]
+        group["unstopped_n"] = group["covered_unstopped_n"] + group["replay_mismatch_n"]
+        group["covered_ratio"] = covered / group["n"] if group["n"] else 0.0
+        group["representative"] = False
+        group["reason_counts"] = dict(group["reason_counts"])
+    return groups
+
+
 def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
     result = summarize(trades, preds, split)
     if trades is None or trades.empty:
         result["reentry_block_sim"] = _reentry_block_report(trades, split)
+        if MINUTE_STOP_SIM_ENABLED:
+            result["minute_stop_sim"] = _stop_sim(trades, split)
         return result
     legacy = with_5x(trades)
     records = legacy.to_dict("records")
@@ -489,6 +672,8 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
     except Exception as exc:
         report["model_5x"]["account_model_mismatch_error"] = type(exc).__name__
     report["reentry_block_sim"] = _reentry_block_report(legacy, split, exit_offset=pd.Timedelta(hours=1))
+    if MINUTE_STOP_SIM_ENABLED:
+        report["minute_stop_sim"] = _stop_sim(trades, split)
     return report
 
 
