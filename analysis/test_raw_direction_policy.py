@@ -211,26 +211,36 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         self.assertEqual(pending["forward"]["verified_clocks"], 0)
 
     def test_performance_allows_a_high_return_to_compensate_a_lower_win_rate(self):
-        passes = policy.recent_performance([10.] * 6 + [-1.] * 6)
+        reference = {"n": 12, "wins": 7, "mean_net_pct": .5}
+        passes = policy.recent_performance([10.] * 6 + [-1.] * 6, reference)
         self.assertTrue(passes["passes"])
         self.assertEqual(passes["performance_gate"]["criterion"], "win_rate_times_mean_net_return")
         for returns in ([.5] * 6 + [-.1] * 6, [1.] * 7 + [-2.] * 5, [20.] * 4 + [-1.] * 8):
             with self.subTest(returns=returns):
-                outcome = policy.recent_performance([1.] * 20 + returns)
+                outcome = policy.recent_performance([1.] * 20 + returns, reference)
                 self.assertEqual(outcome["funded"]["n"], 12)
                 self.assertTrue(outcome["enough_evidence"])
                 self.assertFalse(outcome["passes"])
         pending = policy.recent_performance([-1.] * 20 + [None])
         self.assertFalse(pending["enough_evidence"])
         self.assertEqual(pending["missing_positions"], 1)
+        for missing in (None, {"n": 12, "wins": 6, "mean_net_pct": .5}, {"n": 12, "wins": 7, "mean_net_pct": -.5}):
+            result = policy.recent_performance([10.] * 6 + [-1.] * 6, missing)
+            self.assertFalse(result["passes"])
+            self.assertIsNone(result["performance_gate"]["product_threshold_exclusive"])
 
     def test_win_return_product_uses_the_strict_threshold_and_inclusive_lower_win_bound(self):
-        for wins, mean, expected in ((4, .60, True), (3, 20., False), (5, .47964, False), (5, .47965, True)):
+        reference = {"n": 7, "wins": 4, "mean_net_pct": .35}
+        for wins, mean, expected in ((4, .60001, True), (3, 20., False), (5, .48, False), (5, .48001, True)):
             with self.subTest(wins=wins, mean=mean):
                 paid = {"n": 10, "wins": wins, "mean_net_pct": mean, "meets_55_and_positive_net_in_this_sample": False}
-                result = policy.funded_performance_gate(paid)
-                self.assertEqual(result["product_threshold_exclusive"], 23.982)
+                result = policy.funded_performance_gate(paid, reference)
+                self.assertEqual(result["product_threshold_exclusive"], 24.)
                 self.assertEqual(result["passes"], expected)
+        same_trade = {"n": 10, "wins": 5, "mean_net_pct": .7}
+        strong_reference = policy.funded_performance_gate(same_trade, {"n": 10, "wins": 7, "mean_net_pct": 1.})
+        self.assertEqual(strong_reference["product_threshold_exclusive"], 84.)
+        self.assertFalse(strong_reference["passes"])
         exact_55 = policy.funded_performance_gate(policy.observed_target(pd.Series([.1] * 11 + [-.01] * 9)))
         self.assertEqual(exact_55["criterion"], "win_rate_at_least_55_with_positive_return")
 
@@ -239,7 +249,7 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
             rows = [row for row in observations(months, True) if row["probability"] >= .55]
             for i, row in enumerate(rows):
                 won = i % 4 < 2
-                row.update(probability=.67 if won else .56, trial_net=6. if won else -1., fixed_net=-2.)
+                row.update(probability=.67 if won else .56, trial_net=6. if won else -1., fixed_net=1. if i % 4 < 3 else -1.)
             return rows
 
         training = returns(("2026-01", "2026-02", "2026-03"))
@@ -247,12 +257,28 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         rule = self.check_up(training, review_at)
         self.assertEqual(rule["status"], "awaiting_confirmation")
         self.assertEqual(rule["training"]["funded"]["win_pct"], 50.)
+        self.assertEqual(rule["training"]["performance_gate"]["product_threshold_exclusive"], 45.)
         self.assertEqual(rule["training"]["performance_gate"]["criterion"], "win_rate_times_mean_net_return")
         self.assertFalse(policy.admission(self.db, "rev", review_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
         forward = training + returns(("2026-04", "2026-05", "2026-06"))
         confirmed_at = pd.Timestamp("2026-06-10T12:02:00")
         self.assertEqual(self.check_up(forward, confirmed_at)["status"], "confirmed")
         self.assertTrue(policy.admission(self.db, "rev", confirmed_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
+        later = forward + returns(("2026-07", "2026-08", "2026-09"))
+        monitor = self.check_up(later, pd.Timestamp("2026-09-10T12:02:00"))["post_confirmation"]
+        self.assertTrue(monitor["passes"])
+        self.assertEqual(monitor["performance_gate"]["reference"]["n"], 12)
+
+    def test_an_older_compensated_approval_needs_a_qualified_reference_for_new_trades(self):
+        sealed_at = pd.Timestamp("2026-06-10T12:02:00")
+        old_rule = {"status": "confirmed", "cut": .55,
+                    "forward": {"performance_gate": {"criterion": "win_rate_times_mean_net_return"}}}
+        with self.db:
+            self.db.execute("INSERT INTO paper_raw_price_direction_policy_review VALUES (?, ?, ?, ?)",
+                            ("rev", sealed_at.floor("6h").isoformat(), sealed_at.isoformat(), json.dumps({"up": old_rule})))
+        admission = policy.admission(self.db, "rev", sealed_at + pd.Timedelta(minutes=1), "up", .8)
+        self.assertEqual(admission["status"], "awaiting_matched_reference")
+        self.assertFalse(admission["eligible"])
 
     def test_legacy_confirmed_rule_recovers_its_original_seal(self):
         self.check_up(observations(("2026-01", "2026-02", "2026-03"), True), pd.Timestamp("2026-03-10T06:02:00"))

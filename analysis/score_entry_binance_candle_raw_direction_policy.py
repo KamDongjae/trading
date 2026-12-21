@@ -13,7 +13,7 @@ from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTH
 
 CUTS = (TARGET, .575, .60)
 MIN_COMPENSATED_WIN_PCT = 40
-MIN_WIN_RETURN_PRODUCT = Decimal("57.1") * Decimal("0.35") * Decimal("1.2")
+WIN_RETURN_PREMIUM = Decimal("1.2")
 REGIMES = tuple(state for state in STATES if state != "unknown")
 REVIEW_HOURS = 6
 FAILED_STATES = ("confirmation_failed", "performance_failed")
@@ -76,26 +76,46 @@ def matched_trade_outcomes(rows, trial_cut=TARGET):
     omissions = {}
     for month in by_month:
         result = results(month)
-        omissions[month] = {key: result[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided")}
+        omissions[month] = {key: result[key] for key in ("positions_per_arm", "net_delta_pct_points", "losses_avoided", "fixed", "trial")}
     return {**results(), "reserved_positions_by_month": reserved, "matched_positions_by_month": by_month,
             "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
 
 
-def funded_performance_gate(paid):
-    """Assess win rate and average after-cost return in percentage units."""
+def funded_performance_gate(paid, reference=None):
+    """Use the 55%+ matched control's funded return as the bar for lower win rates."""
+    reference_n = reference["n"] if reference else 0
+    reference_product = None
+    benchmark = None
+    if reference_n:
+        wins = reference["wins"]
+        average = reference["mean_net_pct"]
+        if average is not None and isfinite(average):
+            reference_product = Decimal(str(average)) * (100 * wins)
+            benchmark = {"n": reference_n, "win_pct": 100 * wins / reference_n, "mean_net_pct": average}
+            if 100 * wins < round(TARGET * 100) * reference_n or average <= 0.:
+                reference_product = None
+    threshold = float(WIN_RETURN_PREMIUM * reference_product / reference_n) if reference_product is not None else None
     n, wins = paid["n"], paid["wins"]
     mean_pct = paid["mean_net_pct"]
     product, criterion = None, None
     if n and mean_pct is not None and isfinite(mean_pct):
         weighted_return = Decimal(str(mean_pct)) * (100 * wins)
         product = float(weighted_return / n)
-        if paid["meets_55_and_positive_net_in_this_sample"]:
+        if 100 * wins >= round(TARGET * 100) * n and mean_pct > 0.:
             criterion = "win_rate_at_least_55_with_positive_return"
         elif (MIN_COMPENSATED_WIN_PCT * n <= 100 * wins < round(TARGET * 100) * n
-              and weighted_return > MIN_WIN_RETURN_PRODUCT * n):
+              and reference_product is not None
+              and weighted_return * reference_n > WIN_RETURN_PREMIUM * reference_product * n):
             criterion = "win_rate_times_mean_net_return"
     return {"passes": criterion is not None, "criterion": criterion,
-            "win_rate_times_mean_net_pct": product, "product_threshold_exclusive": float(MIN_WIN_RETURN_PRODUCT)}
+            "win_rate_times_mean_net_pct": product, "product_threshold_exclusive": threshold,
+            "reference": benchmark, "reference_qualifies": reference_product is not None}
+
+
+def matched_reference(matched):
+    if not matched["missing_matched_funding_clocks_by_month"]:
+        return matched["fixed"]
+    return None
 
 
 def proof(rows, cut, *, diagnostics=False):
@@ -109,10 +129,19 @@ def proof(rows, cut, *, diagnostics=False):
               and len(matched["matched_positions_by_month"]) >= MIN_CONFIRMATION_MONTHS
               and matched["positions_per_arm"] >= MIN_CALIBRATION and not matched["missing_matched_funding_clocks_by_month"])
     paid = observed_target(net)
-    performance = funded_performance_gate(paid)
+    reference = matched_reference(matched)
+    performance = funded_performance_gate(paid, reference)
+    compensated = performance["criterion"] == "win_rate_times_mean_net_return"
+    matched_performance = funded_performance_gate(matched["trial"], reference)
     trimmed = observed_target(net.drop(net.idxmax())) if len(net) else paid
     entry_months = pd.Series([row["signal_at"][:7] for row in verified], dtype=str)
     omitted = {month: observed_target(net.loc[entry_months.ne(month)]) for month in sorted(months)}
+    matched_folds = matched["omit_each_month"]
+    omitted_performance = {month: funded_performance_gate(item, matched_folds.get(month, {}).get("fixed") if reference else None)
+                           for month, item in omitted.items()}
+    compensated_folds = {month for month, item in matched_folds.items()
+                         if compensated and funded_performance_gate(item["trial"], item["fixed"])["criterion"]
+                         == "win_rate_times_mean_net_return"}
     price_gain = sum(int(row["price_sign"] == (1 if row["verdict"] == "LONG" else -1))
                      - int(row.get("fixed_price_sign", row["price_sign"]) == (1 if row["fixed_side"] == "LONG" else -1))
                      for row in verified)
@@ -122,28 +151,29 @@ def proof(rows, cut, *, diagnostics=False):
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
     checks = {
         "sufficient_settled_and_matched_trades": enough,
-        "win_rate_and_profit": performance["passes"],
-        "without_best_trade": funded_performance_gate(trimmed)["passes"],
-        "each_month_omission": all(funded_performance_gate(item)["passes"] for item in omitted.values()),
+        "win_rate_and_profit": performance["passes"] and (not compensated or matched_performance["passes"]),
+        "without_best_trade": funded_performance_gate(trimmed, reference)["passes"],
+        "each_month_omission": all(item["passes"] for item in omitted_performance.values()),
         "price_direction_not_worse": price_gain >= 0,
         "order_of_winners_and_losses": ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.,
-        "equal_count_each_month_omission": all(item["positions_per_arm"] > 0 and item["net_delta_pct_points"] > 0.
-                                               and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()),
+        "equal_count_each_month_omission": all(
+            item["positions_per_arm"] > 0 and item["net_delta_pct_points"] > 0.
+            and (item["losses_avoided"] > 0 or month in compensated_folds) for month, item in matched_folds.items()),
     }
     return {"enough_evidence": bool(enough), "admitted_clocks": len(admitted), "verified_clocks": len(verified),
             "verified_trade_months": len(months), "funded": paid, "performance_gate": performance, "funded_without_best_trade": trimmed,
-            "funded_omit_each_entry_month": omitted,
+            "funded_omit_each_entry_month": omitted, "performance_gate_omit_each_entry_month": omitted_performance,
             "extra_correct_price_directions_on_same_clocks": price_gain, "score_order": ordering,
             "matched_trade_count_and_cost": matched,
             **({"failed_checks": [name for name, passed in checks.items() if not passed]} if diagnostics else {}),
             "passes": all(checks.values())}
 
 
-def recent_performance(returns):
+def recent_performance(returns, reference=None):
     sample = pd.Series(list(returns), dtype=float).iloc[-MIN_CALIBRATION:]
     verified = sample.dropna()
     paid = observed_target(verified)
-    performance = funded_performance_gate(paid)
+    performance = funded_performance_gate(paid, reference)
     enough = len(verified) == MIN_CALIBRATION
     return {"window_positions": MIN_CALIBRATION, "observed_positions": len(sample), "funded": paid, "performance_gate": performance,
             "missing_positions": len(sample) - len(verified), "enough_evidence": enough,
@@ -151,8 +181,15 @@ def recent_performance(returns):
 
 
 def monitor_rule(rows, cut, confirmed_at):
-    held = disjoint_entries([row for row in rows if row["signal_at"] > confirmed_at and row["probability"] >= cut])
-    performance = recent_performance(row["trial_net"] if row["price_sign"] is not None else None for row in held)
+    later = [row for row in rows if row["signal_at"] > confirmed_at]
+    held = disjoint_entries([row for row in later if row["probability"] >= cut])
+    reference = None
+    if len(held) >= MIN_CALIBRATION:
+        start, end = held[-MIN_CALIBRATION]["signal_at"], held[-1]["signal_at"]
+        matched = matched_trade_outcomes([row for row in later if start <= row["signal_at"] <= end], cut)
+        if matched["positions_per_arm"] == MIN_CALIBRATION:
+            reference = matched_reference(matched)
+    performance = recent_performance((row["trial_net"] if row["price_sign"] is not None else None for row in held), reference)
     return {**performance, "first_signal_at_kst": held[-MIN_CALIBRATION]["signal_at"] if len(held) >= MIN_CALIBRATION
             else (held[0]["signal_at"] if held else None), "latest_signal_at_kst": held[-1]["signal_at"] if held else None}
 
@@ -240,5 +277,9 @@ def admission(db, revision, signal, state, probability):
     rule = json.loads(latest["rules"]).get(state, {})
     cut = rule.get("cut")
     status = rule.get("status", "awaiting_training")
+    evidence = (rule.get("forward") or {}).get("performance_gate", {})
+    if (status == "confirmed" and evidence.get("criterion") == "win_rate_times_mean_net_return"
+            and not evidence.get("reference_qualifies")):
+        status = "awaiting_matched_reference"
     return {"status": status, "cut": cut, "review_sealed_at_kst": latest["sealed_at"],
             "eligible": status == "confirmed" and probability >= cut}
