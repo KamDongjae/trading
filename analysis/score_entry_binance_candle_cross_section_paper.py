@@ -619,6 +619,7 @@ def fixed_score_by_context(clocks, snapshots, exact, due, field):
             direction = 1 if side == "LONG" else -1
             results.setdefault(state, {})[side] = {"reserved": len(reserved), "awaiting_four_hours": len(reserved) - len(receipts),
                 "missing_receipts": len(receipts) - len(settled), "funded": funds,
+                "performance_gate": entry_policy.funded_performance_gate(funds),
                 "price_direction_hits": sum(direction * row["price_change_pct"] > 0. for row in settled)}
     return {"scope": "Independent paper portfolios per regime and side; positions can overlap across portfolios.",
             "by_regime_and_side": results}
@@ -793,6 +794,7 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
                                     for row in sample) for sample in (checked, priced_entries))
             paid = observed_target(pd.Series([row["actual"]["all_in_net_pct"] for row in priced_entries], dtype=float))
             results[state] = {"admitted_at_55": len(chosen), "funded_at_55": paid, "disjoint_direction_checks": len(checked),
+                              "performance_gate": entry_policy.funded_performance_gate(paid),
                               "actual_price_direction_hits": hits, "actual_price_direction_hits_at_55": entry_hits}
         sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results,
                         "latest": directions[-1] if directions else None,

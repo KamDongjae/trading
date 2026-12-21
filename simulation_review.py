@@ -109,7 +109,9 @@ RETURN_REVIEW_FOCUS = (
     "과거 재생, 진입 전 저장된 모의 신호, 정산 대기 건수, 분봉·펀딩 대조를 마친 정산을 구분하세요. "
     "거래 구간이 겹치는 장세별 표본은 합산하지 마세요. "
     "상승·하락·횡보·급등·급락의 롱·숏 기준은 적용 전에 고정한 컷, 독립 정산 건수와 월 수, "
-    "비용 차감 후 승률 55%와 순손익으로 판단하세요. 새 모의 관측이 없으면 기록만 하고 후보 검증 상태를 유지하세요. "
+    "비용 차감 후 승률 55% 이상과 양의 평균 순수익률을 확인하세요. 바이낸스 4시간은 순승률이 40% 이상 55% 미만이어도 "
+    "순승률(%) × 거래당 평균 순수익률(%)이 23.982를 넘으면 수익 기준을 통과합니다. 표본·동일 거래 수·월 제외·독립 검증도 확인하세요. "
+    "새 모의 관측이 없으면 기록만 하고 후보 검증 상태를 유지하세요. "
     "승인 이후 최근 정산 12건의 승률과 순손익을 기존 확인 표본과 구분하고, 기준 해제 사유와 후속 후보의 확인 상태를 기록하세요. "
     "가격과 펀딩으로 독립 대조하지 못한 결과나 55점 미만 진단으로 새 기준을 승인하지 마세요. "
     "포지션 정리는 사용자 담당입니다. 12시간 자동 정리, 보유시간 상한, 포지션 매칭 복구는 자동 변경 대상에서 제외하세요. "
@@ -741,7 +743,7 @@ def compact_paper_decision(paper, *, short=False):
         return {key: row[key] for key in keys if key in row}
 
     def paid_summary(row):
-        return pick(row or {}, ("n", "wins", "win_pct", "sum_net_pct", "meets_55_and_positive_net_in_this_sample"))
+        return pick(row or {}, ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct", "meets_55_and_positive_net_in_this_sample"))
 
     def direction_summary(row):
         return {**pick(row, ("priced", "hits", "right_direction_without_net_win", "brier_three_way", "score_strength_aligned")),
@@ -758,7 +760,7 @@ def compact_paper_decision(paper, *, short=False):
             result["cross_section_forward_paper"]["by_score"] = {
                 name: {**pick(row, ("reserved_nonoverlapping_clocks",)),
                        "by_regime": {state: {**pick(cell, ("admitted_at_55", "disjoint_direction_checks",
-                                                          "actual_price_direction_hits", "actual_price_direction_hits_at_55")),
+                                                          "actual_price_direction_hits", "actual_price_direction_hits_at_55", "performance_gate")),
                                              "funded_at_55": paid_summary(cell.get("funded_at_55", {}))}
                                      for state, cell in row.get("by_regime", {}).items()}}
                 for name, row in forward["by_score"].items()}
@@ -766,10 +768,11 @@ def compact_paper_decision(paper, *, short=False):
             detail = {}
             for arm, row in prospective.get("arms", {}).items():
                 profile = pick(row, ("forecast_slots", "admitted_at_55", "admitted_awaiting_maturity", "admitted_due_without_receipt",
-                                     "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis", "price_directions_including_below_55"))
+                                     "settled_price_hits_at_55", "settled_at_55", "settlement_diagnosis", "price_directions_including_below_55",
+                                     "performance_gate"))
                 if contexts := row.get("by_regime_and_side"):
-                    profile["by_regime_and_side"] = {state: {**pick(cell, ("months", "matched_n", "enough_evidence")),
-                                                               "settled": pick(cell["settled"], ("n", "wins", "sum_net_pct"))}
+                    profile["by_regime_and_side"] = {state: {**pick(cell, ("months", "matched_n", "enough_evidence", "performance_gate")),
+                                                               "settled": pick(cell["settled"], ("n", "wins", "win_pct", "mean_net_pct", "sum_net_pct"))}
                                                         for state, cell in contexts.items()}
                 detail[arm] = profile
             result["cross_section_forward_paper"]["prospective_validation"] = {**pick(prospective, (

@@ -1,6 +1,8 @@
 """Freeze and confirm paper entry cutoffs for the raw price direction model."""
 
+from decimal import Decimal
 import json
+from math import isfinite
 
 import pandas as pd
 
@@ -10,6 +12,8 @@ from score_entry_net_policy_audit import MIN_CALIBRATION, MIN_CONFIRMATION_MONTH
 
 
 CUTS = (TARGET, .575, .60)
+MIN_COMPENSATED_WIN_PCT = 40
+MIN_WIN_RETURN_PRODUCT = Decimal("57.1") * Decimal("0.35") * Decimal("1.2")
 REGIMES = tuple(state for state in STATES if state != "unknown")
 REVIEW_HOURS = 6
 FAILED_STATES = ("confirmation_failed", "performance_failed")
@@ -77,6 +81,23 @@ def matched_trade_outcomes(rows, trial_cut=TARGET):
             "missing_matched_funding_clocks_by_month": pending, "omit_each_month": omissions}
 
 
+def funded_performance_gate(paid):
+    """Assess win rate and average after-cost return in percentage units."""
+    n, wins = paid["n"], paid["wins"]
+    mean_pct = paid["mean_net_pct"]
+    product, criterion = None, None
+    if n and mean_pct is not None and isfinite(mean_pct):
+        weighted_return = Decimal(str(mean_pct)) * (100 * wins)
+        product = float(weighted_return / n)
+        if paid["meets_55_and_positive_net_in_this_sample"]:
+            criterion = "win_rate_at_least_55_with_positive_return"
+        elif (MIN_COMPENSATED_WIN_PCT * n <= 100 * wins < round(TARGET * 100) * n
+              and weighted_return > MIN_WIN_RETURN_PRODUCT * n):
+            criterion = "win_rate_times_mean_net_return"
+    return {"passes": criterion is not None, "criterion": criterion,
+            "win_rate_times_mean_net_pct": product, "product_threshold_exclusive": float(MIN_WIN_RETURN_PRODUCT)}
+
+
 def proof(rows, cut, *, diagnostics=False):
     admitted = disjoint_entries([row for row in rows if row["probability"] >= cut])
     verified = [row for row in admitted if row["trial_net"] is not None and row["price_sign"] is not None
@@ -88,6 +109,7 @@ def proof(rows, cut, *, diagnostics=False):
               and len(matched["matched_positions_by_month"]) >= MIN_CONFIRMATION_MONTHS
               and matched["positions_per_arm"] >= MIN_CALIBRATION and not matched["missing_matched_funding_clocks_by_month"])
     paid = observed_target(net)
+    performance = funded_performance_gate(paid)
     trimmed = observed_target(net.drop(net.idxmax())) if len(net) else paid
     entry_months = pd.Series([row["signal_at"][:7] for row in verified], dtype=str)
     omitted = {month: observed_target(net.loc[entry_months.ne(month)]) for month in sorted(months)}
@@ -100,16 +122,16 @@ def proof(rows, cut, *, diagnostics=False):
     ordering = score_win_order(realized_scores, "probability", ("verdict",))
     checks = {
         "sufficient_settled_and_matched_trades": enough,
-        "win_rate_and_profit": paid["meets_55_and_positive_net_in_this_sample"],
-        "without_best_trade": trimmed["meets_55_and_positive_net_in_this_sample"],
-        "each_month_omission": all(item["meets_55_and_positive_net_in_this_sample"] for item in omitted.values()),
+        "win_rate_and_profit": performance["passes"],
+        "without_best_trade": funded_performance_gate(trimmed)["passes"],
+        "each_month_omission": all(funded_performance_gate(item)["passes"] for item in omitted.values()),
         "price_direction_not_worse": price_gain >= 0,
         "order_of_winners_and_losses": ordering["win_loss_pairs"] >= MIN_CALIBRATION and ordering["winning_score_higher_pct"] > 50.,
         "equal_count_each_month_omission": all(item["positions_per_arm"] > 0 and item["net_delta_pct_points"] > 0.
                                                and item["losses_avoided"] > 0 for item in matched["omit_each_month"].values()),
     }
     return {"enough_evidence": bool(enough), "admitted_clocks": len(admitted), "verified_clocks": len(verified),
-            "verified_trade_months": len(months), "funded": paid, "funded_without_best_trade": trimmed,
+            "verified_trade_months": len(months), "funded": paid, "performance_gate": performance, "funded_without_best_trade": trimmed,
             "funded_omit_each_entry_month": omitted,
             "extra_correct_price_directions_on_same_clocks": price_gain, "score_order": ordering,
             "matched_trade_count_and_cost": matched,
@@ -121,10 +143,11 @@ def recent_performance(returns):
     sample = pd.Series(list(returns), dtype=float).iloc[-MIN_CALIBRATION:]
     verified = sample.dropna()
     paid = observed_target(verified)
+    performance = funded_performance_gate(paid)
     enough = len(verified) == MIN_CALIBRATION
-    return {"window_positions": MIN_CALIBRATION, "observed_positions": len(sample), "funded": paid,
+    return {"window_positions": MIN_CALIBRATION, "observed_positions": len(sample), "funded": paid, "performance_gate": performance,
             "missing_positions": len(sample) - len(verified), "enough_evidence": enough,
-            "passes": bool(enough and paid["meets_55_and_positive_net_in_this_sample"])}
+            "passes": bool(enough and performance["passes"])}
 
 
 def monitor_rule(rows, cut, confirmed_at):
@@ -163,7 +186,7 @@ def next_state(rows, previous, checked, *, cuts=CUTS):
                 "training_reason": "performance_checks_failed" if any(item["enough_evidence"] for _, item in training)
                 else "insufficient_settled_and_matched_trades",
                 "cut_evidence": {f"{cutoff:.3f}": {
-                    **{key: item[key] for key in ("admitted_clocks", "verified_clocks", "verified_trade_months", "failed_checks")},
+                    **{key: item[key] for key in ("admitted_clocks", "verified_clocks", "verified_trade_months", "performance_gate", "failed_checks")},
                     "matched_positions_per_arm": item["matched_trade_count_and_cost"]["positions_per_arm"]}
                     for cutoff, item in training}}
     _, _, negative_cut, evidence = max(candidates, key=lambda candidate: candidate[:3])

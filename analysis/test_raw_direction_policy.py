@@ -176,13 +176,14 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         rows = [row for row in rows if row["probability"] >= .55]
         for i, row in enumerate(rows):
             won = i < 8
-            row.update(price_sign=1, trial_net=5. if won else -.8, fixed_net=-8., probability=.72 if won else .62)
+            gain = 5. if i < 4 else .3
+            row.update(price_sign=1, trial_net=gain if won else -.8, fixed_net=-8., probability=.72 if won else .62)
         result = policy.proof(rows, .55)
         self.assertTrue(result["enough_evidence"])
         self.assertTrue(result["funded_without_best_trade"]["meets_55_and_positive_net_in_this_sample"])
         omitted = result["funded_omit_each_entry_month"]["2026-01"]
         self.assertEqual(omitted["wins"], 4)
-        self.assertFalse(omitted["meets_55_and_positive_net_in_this_sample"])
+        self.assertFalse(policy.funded_performance_gate(omitted)["passes"])
         self.assertFalse(result["passes"])
 
     def test_fresh_losses_suspend_a_confirmed_cut_and_require_new_confirmation(self):
@@ -209,8 +210,11 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         pending = self.check_up(rows, thaw + pd.Timedelta(hours=6))
         self.assertEqual(pending["forward"]["verified_clocks"], 0)
 
-    def test_performance_requires_both_positive_returns_and_the_win_floor(self):
-        for returns in ([10.] * 6 + [-1.] * 6, [1.] * 7 + [-2.] * 5):
+    def test_performance_allows_a_high_return_to_compensate_a_lower_win_rate(self):
+        passes = policy.recent_performance([10.] * 6 + [-1.] * 6)
+        self.assertTrue(passes["passes"])
+        self.assertEqual(passes["performance_gate"]["criterion"], "win_rate_times_mean_net_return")
+        for returns in ([.5] * 6 + [-.1] * 6, [1.] * 7 + [-2.] * 5, [20.] * 4 + [-1.] * 8):
             with self.subTest(returns=returns):
                 outcome = policy.recent_performance([1.] * 20 + returns)
                 self.assertEqual(outcome["funded"]["n"], 12)
@@ -219,6 +223,36 @@ class PaperRawDirectionPolicyTest(unittest.TestCase):
         pending = policy.recent_performance([-1.] * 20 + [None])
         self.assertFalse(pending["enough_evidence"])
         self.assertEqual(pending["missing_positions"], 1)
+
+    def test_win_return_product_uses_the_strict_threshold_and_inclusive_lower_win_bound(self):
+        for wins, mean, expected in ((4, .60, True), (3, 20., False), (5, .47964, False), (5, .47965, True)):
+            with self.subTest(wins=wins, mean=mean):
+                paid = {"n": 10, "wins": wins, "mean_net_pct": mean, "meets_55_and_positive_net_in_this_sample": False}
+                result = policy.funded_performance_gate(paid)
+                self.assertEqual(result["product_threshold_exclusive"], 23.982)
+                self.assertEqual(result["passes"], expected)
+        exact_55 = policy.funded_performance_gate(policy.observed_target(pd.Series([.1] * 11 + [-.01] * 9)))
+        self.assertEqual(exact_55["criterion"], "win_rate_at_least_55_with_positive_return")
+
+    def test_compensated_win_rate_still_needs_matched_months_and_forward_confirmation(self):
+        def returns(months):
+            rows = [row for row in observations(months, True) if row["probability"] >= .55]
+            for i, row in enumerate(rows):
+                won = i % 4 < 2
+                row.update(probability=.67 if won else .56, trial_net=6. if won else -1., fixed_net=-2.)
+            return rows
+
+        training = returns(("2026-01", "2026-02", "2026-03"))
+        review_at = pd.Timestamp("2026-03-10T12:02:00")
+        rule = self.check_up(training, review_at)
+        self.assertEqual(rule["status"], "awaiting_confirmation")
+        self.assertEqual(rule["training"]["funded"]["win_pct"], 50.)
+        self.assertEqual(rule["training"]["performance_gate"]["criterion"], "win_rate_times_mean_net_return")
+        self.assertFalse(policy.admission(self.db, "rev", review_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
+        forward = training + returns(("2026-04", "2026-05", "2026-06"))
+        confirmed_at = pd.Timestamp("2026-06-10T12:02:00")
+        self.assertEqual(self.check_up(forward, confirmed_at)["status"], "confirmed")
+        self.assertTrue(policy.admission(self.db, "rev", confirmed_at + pd.Timedelta(hours=1), "up", .8)["eligible"])
 
     def test_legacy_confirmed_rule_recovers_its_original_seal(self):
         self.check_up(observations(("2026-01", "2026-02", "2026-03"), True), pd.Timestamp("2026-03-10T06:02:00"))

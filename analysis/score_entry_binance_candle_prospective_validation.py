@@ -197,10 +197,11 @@ def results(rows, *, arm_names=ARMS):
         paid = [row for row in selected if row["trial_net"] is not None]
         diagnosis = settled_diagnosis(paid)
         hits = diagnosis["right_direction_and_win"] + diagnosis["right_direction_but_nonpositive"]
+        funded = observed_target(pd.Series([row["trial_net"] for row in paid], dtype=float))
         profile = {"forecast_slots": sum(row["arms"][name] is not None for row in rows), "admitted_at_55": len(selected),
                    "admitted_awaiting_maturity": sum(not row["due"] for row in selected),
                    "admitted_due_without_receipt": sum(row["due"] for row in selected) - len(paid),
-                   "settled_price_hits_at_55": hits, "settled_at_55": observed_target(pd.Series([row["trial_net"] for row in paid], dtype=float)),
+                   "settled_price_hits_at_55": hits, "settled_at_55": funded, "performance_gate": policy.funded_performance_gate(funded),
                    "price_directions_including_below_55": price_direction_counts(directional),
                    "settlement_diagnosis": diagnosis,
                    "by_regime_and_side": {}}
@@ -211,6 +212,7 @@ def results(rows, *, arm_names=ARMS):
             priced = [row for row in group if row["score_valid"] and row["price_sign"] is not None]
             profile["by_regime_and_side"][context] = {"settled": evidence["funded"], "months": evidence["verified_trade_months"],
                                                      "matched_n": evidence["matched_trade_count_and_cost"]["positions_per_arm"],
+                                                     "performance_gate": evidence["performance_gate"],
                                                      "enough_evidence": evidence["enough_evidence"], "failed_checks": evidence["failed_checks"],
                                                      "price_directions_including_below_55": price_direction_counts(priced),
                                                      "settlement_diagnosis": settled_diagnosis(admitted)}
