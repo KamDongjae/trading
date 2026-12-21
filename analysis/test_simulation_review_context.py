@@ -299,6 +299,23 @@ class ReviewContextTest(unittest.TestCase):
             publish.assert_not_called()
             self.assertEqual(target.read_text(encoding="utf-8"), "metric = 1\n")
 
+    def test_opt_in_minute_stop_report_uses_independent_replay_even_with_existing_hourly_stop(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "results").mkdir()
+            (root / "auto_entry_loss_review.py").write_text("", encoding="utf-8")
+            target = root / "loss_cases.py"
+            before = "def stop_sim():\n    return {}\n"
+            target.write_text(before, encoding="utf-8")
+            after = before + "\nMINUTE_STOP_SIM_ENABLED = False\n\ndef _stop_sim(trades, split):\n    return {'minute_stop_sim': {}}\n"
+            with (patch.object(review, "ask") as ask, patch.object(review, "publish_files") as publish):
+                with self.assertRaisesRegex(ValueError, "original simulation statistics were not saved"):
+                    review.apply_code_change(root, "2026-12-22T06:00+09:00", target.name, "분봉 손실 진단 추가",
+                                             prepared_patch=(after, {"summary": "Diagnostic", "verification": "Pending"}))
+            self.assertEqual([call.args[0] for call in ask.call_args_list], [review.CODE_EDITOR])
+            publish.assert_not_called()
+            self.assertEqual(target.read_text(encoding="utf-8"), before)
+
 
 if __name__ == "__main__":
     unittest.main()

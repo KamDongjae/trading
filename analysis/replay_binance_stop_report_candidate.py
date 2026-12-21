@@ -4,6 +4,7 @@ import argparse
 from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 import importlib.util
 from io import StringIO
@@ -96,6 +97,93 @@ def representative_stop(stop_sim, trades):
     raise ValueError("No actual qualifying stop with recorded fees in this simulation")
 
 
+def canonical_summary(report):
+    return json.dumps(report, sort_keys=True, default=str).encode("utf-8")
+
+
+def minute_report_counts(groups):
+    verified = {}
+    for label in ("all", "h1", "h2"):
+        row = groups[label]
+        n, stopped, unstopped, missing, covered, mismatched = (
+            row[key] for key in ("n", "stopped_n", "unstopped_n", "no_minute_n",
+                                 "covered_unstopped_n", "replay_mismatch_n"))
+        ambiguous = row.get("ambiguous_n", 0)
+        assert all(isinstance(value, int) and value >= 0
+                   for value in (n, stopped, unstopped, missing, covered, mismatched, ambiguous)), label
+        assert stopped + unstopped + missing == n, label
+        assert covered + stopped + missing + mismatched + ambiguous == n, label
+        verified[label] = n
+    assert verified["h1"] + verified["h2"] == verified["all"], "Minute report halves must cover the whole sample"
+    return verified
+
+
+def anonymized_minute_boundaries(candidate, trades, split):
+    target = None
+    examined = 0
+    nearby = []
+    for index, source in enumerate(trades.to_dict("records")):
+        modeled = baseline._modeled_exit(source)
+        adverse = modeled.get("estimated_adverse_candle_pct")
+        if adverse is None or not 5.0 <= adverse <= 5.6:
+            continue
+        examined += 1
+        single = candidate._stop_sim(trades.iloc[[index]], split)["all"]
+        bucket = next((name for name in ("stopped_n", "covered_unstopped_n", "replay_mismatch_n",
+                                        "ambiguous_n", "no_minute_n") if single.get(name) == 1), None)
+        assert bucket is not None, "The boundary case must belong to one minute replay bucket"
+        identity = f"{source.get('ticker')}|{source.get('ts')}"
+        replay, reason = candidate._minute_stop_input(source)
+        simulated_pnl, exclusion = candidate._checked_minute_stop(source, replay) if replay is not None else (None, reason)
+        evidence = {"trade_id_sha256_prefix": sha256(identity.encode("utf-8")).hexdigest()[:12],
+                    "recorded_adverse_pct": adverse,
+                    "modeled_exit": {k: modeled[k] for k in ("touch", "loss", "liq5", "reason")},
+                    "minute_input_reason": reason, "minute_exclusion": exclusion,
+                    "simulated_pnl": simulated_pnl, "minute_bucket": bucket}
+        if source.get("ticker") == "ANIME" and abs(adverse - 5.3030) < .00005:
+            target = evidence
+        if bucket != "no_minute_n" and len(nearby) < 2:
+            nearby.append(evidence)
+    return {"rows_checked_near_boundary": examined, "published_anime_boundary": target,
+            "nearby_rows_with_minute_data": nearby}
+
+
+def minute_numeric_check(candidate):
+    hour = pd.Timestamp("2000-01-01", tz="UTC")
+    row = {"side": "short", "exit_reason": "timeout", "entry_price": 100, "exit_price": 99,
+           "original_leverage": 3, "entry_fee_pct": .7, "exit_fee_pct": .7, "amount": 100.}
+    replay = hour, [(hour, ("100", "105.4", "98", "99"))]
+    outputs = []
+    for numeric in (float, Decimal):
+        with (patch.object(candidate, "LIQUIDATION_PCT", numeric(str(candidate.LIQUIDATION_PCT))),
+              patch.object(candidate, "LOSS_BOUNDARY", numeric(str(candidate.LOSS_BOUNDARY)))):
+            pnl, reason = candidate._checked_minute_stop(row, replay)
+        assert reason is None and pnl is not None and math.isclose(pnl, -20.1), "Synthetic 5.3% stop must yield -20.1"
+        outputs.append(pnl)
+    assert outputs[0] == outputs[1], "Float and Decimal stop inputs must produce the same result"
+    return {"float": outputs[0], "decimal": outputs[1], "expected_pnl3": -20.1}
+
+
+def verify_minute_report(candidate, old, trades, preds, split, kwargs):
+    assert candidate.MINUTE_STOP_SIM_ENABLED is False and callable(candidate._stop_sim), "Minute report must default off"
+    disabled = candidate.summarize_backtest(trades, preds, split, **kwargs)
+    old_output = canonical_summary(old)
+    assert old_output == canonical_summary(disabled), "The default report must match the current baseline"
+    assert abs(float(candidate.LIQUIDATION_PCT) / 100 - candidate.LIQ5_MOVE) < 1.e-9, "Liquidation boundaries must agree"
+    with patch.object(candidate, "MINUTE_STOP_SIM_ENABLED", True):
+        enabled = candidate.summarize_backtest(trades, preds, split, **kwargs)
+        groups = enabled.pop("minute_stop_sim")
+        assert minute_report_counts(groups)["all"] == len(trades), "The enabled report must count every simulated trade"
+        assert old_output == canonical_summary(enabled), "The minute report must leave existing metrics intact"
+        boundary = anonymized_minute_boundaries(candidate, trades, split)
+        coverage = groups["all"]
+        assert 0. <= coverage["covered_ratio"] <= 1., "Minute coverage must be a fraction"
+        numeric = minute_numeric_check(candidate)
+    return {"isolated_import_callable_default": "True False", "unchanged_default_report_sha256": sha256(old_output).hexdigest(),
+            "validated_partitions": minute_report_counts(groups), "minute_stop_sim": groups,
+            "boundary_checks": boundary, "float_decimal_stop_pnl": numeric}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id")
@@ -135,6 +223,11 @@ def main():
         with redirect_stdout(diagnostics), redirect_stderr(diagnostics):
             spec.loader.exec_module(proposed)
             proposed._self_check_mismatch()
+            if hasattr(proposed, "MINUTE_STOP_SIM_ENABLED"):
+                checks["optional_minute_report"] = verify_minute_report(proposed, old, trades, preds, split, kwargs)
+                checks["actual_trades_verified"] = len(trades)
+                assert "mismatch self-check: 12/12 passed" in diagnostics.getvalue()
+                return old
             checks["synthetic_checks"] = synthetic_checks(proposed)
             new = proposed.summarize_backtest(trades, preds, split, **kwargs)
             checks["actual_individual_stop"] = representative_stop(proposed.stop_sim, trades)
@@ -179,15 +272,18 @@ def main():
     emit("verification_script_sha256", script_hash)
     emit("candidate_sha256", candidate_hash)
     emit("baseline_blob", args.baseline_blob)
-    cases = checks["synthetic_checks"]
-    emit("a_inputs", cases["a_inputs"])
-    for level, outcome in cases["a_stop"].items():
-        emit("a_stop", {"level": level, **outcome})
-    for name in ("b", "c", "liq_nan", "empty"):
-        emit(name, cases[name])
+    if "optional_minute_report" in checks:
+        emit("minute_report", checks["optional_minute_report"])
+    else:
+        cases = checks["synthetic_checks"]
+        emit("a_inputs", cases["a_inputs"])
+        for level, outcome in cases["a_stop"].items():
+            emit("a_stop", {"level": level, **outcome})
+        for name in ("b", "c", "liq_nan", "empty"):
+            emit(name, cases[name])
+        emit("e", checks["actual_stop_sim"])
+        emit("f_real", {**checks["actual_account_match_coverage"], **checks["account_snapshots"]})
     emit("d", {"existing_output_identical": True, **expected})
-    emit("e", checks["actual_stop_sim"])
-    emit("f_real", {**checks["actual_account_match_coverage"], **checks["account_snapshots"]})
     print(json.dumps({"status": "actual_replay_passed", "run_id": args.run_id,
                       "verified_at_kst": datetime.now(timezone(timedelta(hours=9))).isoformat(),
                       "candidate_sha256": candidate_hash, "candidate_text_sha256": sha256(text.encode()).hexdigest(),

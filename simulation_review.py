@@ -1239,8 +1239,14 @@ def run_stop_report_replay(root, run_id, candidate, baseline, expected_source):
     runner = root / STOP_REPORT_REPLAY_SCRIPT
     script_sha256 = sha256(runner.read_bytes()).hexdigest()
     head_blob = git(root, "rev-parse", "HEAD:loss_cases.py").strip()
-    if git_bytes(root, "show", head_blob).decode("utf-8").splitlines() != (root / "loss_cases.py").read_text(encoding="utf-8").splitlines():
+    baseline_path = root / "loss_cases.py"
+    head_source = git_bytes(root, "show", head_blob).decode("utf-8")
+    if head_source.splitlines() != baseline_path.read_text(encoding="utf-8").splitlines():
         raise ValueError("The local baseline loss report does not match HEAD")
+    scope = subprocess.run(["git", "diff", "--no-index", "--stat", "--", str(baseline_path), str(candidate)],
+                           cwd=root, capture_output=True, check=False, encoding="utf-8", errors="replace", timeout=30)
+    if scope.returncode != 1 or "1 file changed" not in scope.stdout:
+        raise ValueError("Could not verify the stop report candidate changes one file")
     result = subprocess.run([*command, "sandbox", "--include-managed-config", "--permission-profile", ":workspace", "--",
                              sys.executable, "-I", "-B", "-X", "utf8", str(runner), run_id, str(candidate), head_blob],
                             cwd=candidate.parent, capture_output=True, encoding="utf-8", errors="replace", timeout=STOP_REPORT_REPLAY_TIMEOUT)
@@ -1258,7 +1264,9 @@ def run_stop_report_replay(root, run_id, candidate, baseline, expected_source):
             or candidate.read_text(encoding="utf-8") != expected_source or replay["existing_output_identical"] is not True):
         raise ValueError("Isolated verification does not match the requested candidate and baseline")
     replay["pipeline_execution"] = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
-                                    "cwd": str(candidate.parent), "head_blob": head_blob, "script_sha256": script_sha256}
+                                    "cwd": str(candidate.parent), "head_blob": head_blob, "script_sha256": script_sha256,
+                                    "head_source_sha256": sha256(head_source.encode("utf-8")).hexdigest(),
+                                    "git_diff_stat": scope.stdout.strip()}
     slot = datetime.fromisoformat(run_id)
     target = root / "results" / "verification" / f"binance_loss_case_candidate_{slot:%Y-%m-%d_%H%M}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1460,7 +1468,10 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                 raise ValueError("The candidate changes code reserved for manual position cleanup")
             evidence = {"editor_report": edited, "syntax_compiled": True}
             if target == "loss_cases.py":
-                contains_new_stop = "\ndef stop_sim(" in after and "\ndef stop_sim(" not in before
+                adds_hourly_stop = "\ndef stop_sim(" in after and "\ndef stop_sim(" not in before
+                adds_minute_stop = ("MINUTE_STOP_SIM_ENABLED" not in before
+                                    and "MINUTE_STOP_SIM_ENABLED" in after and "minute_stop_sim" in after)
+                contains_new_stop = adds_hourly_stop or adds_minute_stop
                 evidence["loss_report_context"] = context = loss_cases_review_context(
                     root, run_id, after, stop_report_candidate=candidate if contains_new_stop else None)
                 if candidate.is_symlink() or candidate.read_text(encoding="utf-8") != after or set(work.iterdir()) != {candidate}:
