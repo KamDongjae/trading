@@ -187,6 +187,9 @@ def _account_match_coverage(account_index, trade_counts, source_records, matched
     return {"source_n": source_records, **{key: counts[key] for key in (
         "binance_valid_n", "in_backtest_entry_span_n", "same_side_n", "same_ticker_and_side_n", "same_hour_n")},
         "ambiguous_exact_n": counts["same_hour_n"] - matched_n, "matched_n": matched_n,
+        "outside_backtest_span_n": counts["binance_valid_n"] - counts["in_backtest_entry_span_n"],
+        "in_span_mismatch_n": counts["in_backtest_entry_span_n"] - counts["same_hour_n"],
+        "ambiguous_n": counts["same_hour_n"] - matched_n,
         "binance_sides": dict(side_counts),
         "earliest_backtest_entry_kst": earliest.isoformat() if earliest is not None else None,
         "latest_backtest_entry_kst": latest.isoformat() if latest is not None else None}
@@ -367,6 +370,67 @@ def _reentry_block_report(trades, split, *, exit_offset=None):
         return {"status": "error", "reason": str(exc)}
 
 
+def stop_sim(trades, stops=(0.10, 0.12, 0.15), lev=3, *, split=None):
+    """Simulate diagnostic stop fills from held candle extremes, excluding funding."""
+    frame = pd.DataFrame(trades)
+    held_sources = Counter(adverse_price_through_exit=0, missing=0)
+    cost_sources = Counter(entry_exit_fees=0, LEV3_COST_fallback=0)
+    before, through, costs = [], [], []
+    for row in frame.to_dict("records"):
+        first = _adverse_interval(row, "adverse_price_before_exit", None)
+        last = _adverse_interval(row, "adverse_price_through_exit", None)
+        before.append(first[0] if first else None)
+        through.append(last[0] if last else None)
+        held_sources["adverse_price_through_exit" if first and last else "missing"] += 1
+        fees = pd.to_numeric([row.get("entry_fee_pct"), row.get("exit_fee_pct")], errors="coerce")
+        if np.isfinite(fees).all() and (fees >= 0).all():
+            costs.append(float(fees.sum()) * lev / 100)
+            cost_sources["entry_exit_fees"] += 1
+        else:
+            costs.append(LEV3_COST * lev / 3)
+            cost_sources["LEV3_COST_fallback"] += 1
+    timestamps = pd.to_datetime(frame.get("ts", pd.Series(dtype="datetime64[ns]")))
+    if split is None:
+        split = timestamps.min() + (timestamps.max() - timestamps.min()) / 2
+    h1 = timestamps.lt(split)
+    h2 = timestamps.ge(split)
+    amounts = frame.get("amount", pd.Series(dtype=float)).to_numpy()
+    old = frame.get("pnl", pd.Series(dtype=float)).to_numpy()
+    liq = frame.get("liq", pd.Series(dtype=bool)).fillna(False).astype(bool).to_numpy()
+    cost = np.asarray(costs)
+    original_pnl, original_liq = float(old.sum()), int(liq.sum())
+    known = np.asarray([move is not None for move in before], dtype=bool)
+    metrics = {}
+    for stop in stops:
+        threshold = Decimal(str(stop)) * 100
+        was_hit = np.asarray([v is not None and v >= threshold for v in before], dtype=bool)
+        is_hit = np.asarray([v is not None and v >= threshold for v in through], dtype=bool)
+        stopped = was_hit | (known & is_hit)
+        uncertain = stopped & ~was_hit
+        proceeds = np.where(stopped, (-lev * float(stop) - cost) * amounts, old)
+        pnl, early, late = (float(v.sum()) for v in (proceeds, proceeds[h1], proceeds[h2]))
+        liquidated = int((liq & ~stopped).sum())
+        result = {"stopped_n": int(stopped.sum()), "uncertain_n": int(uncertain.sum()),
+                  "uncertain_liq_n": int((uncertain & liq).sum()), "liq3": liquidated,
+                  "pnl3": pnl, "h1_pnl3": early, "h2_pnl3": late,
+                  "passes": not held_sources["missing"] and pnl >= .9 * original_pnl and early > 0 and late > 0 and liquidated < original_liq}
+        if held_sources["missing"]:
+            result["reason"] = "held_extreme_missing"
+        metrics[f"{float(stop):g}"] = result
+    return {"n": len(frame), "baseline_pnl3": original_pnl, "baseline_liq3": original_liq,
+            "held_source_counts": dict(held_sources), "cost_source_counts": dict(cost_sources), "funding_included": False,
+            "uncertain_basis": "exit candle first touch (all); liq subset in uncertain_liq_n", "stops": metrics}
+
+
+def _stop_sim_report(trades, split):
+    if trades is None or trades.empty:
+        return {"status": "skipped", "reason": "empty_trades"}
+    try:
+        return stop_sim(trades, split=split)
+    except Exception as exc:
+        return {"status": "error", "reason": type(exc).__name__}
+
+
 def summarize_backtest(trades, preds, split, *, account_records=None, account_source=None):
     result = summarize(trades, preds, split)
     if trades is None or trades.empty:
@@ -431,7 +495,7 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
 def summarize(trades, preds, split, top=12):
     """trades: run_side_exit 결과, preds: ts·ticker·특성 열이 있는 예측 표."""
     if trades is None or trades.empty:
-        return {"definition": "5배 ROI ≤ -30%", "n": 0}
+        return {"definition": "5배 ROI ≤ -30%", "n": 0, "stop_sim": _stop_sim_report(trades, split)}
     extra = [c for c in FEATURES if c not in trades.columns and c in preds.columns]
     t = trades
     if extra:
@@ -525,6 +589,7 @@ def summarize(trades, preds, split, top=12):
         out["by_hour_kst"] = {int(h): int(n) for h, n in loss.groupby(loss["ts"].dt.hour).size().items()}
         repeat = loss["ticker"].value_counts()
         out["repeat_tickers"] = {k: int(v) for k, v in repeat[repeat >= 2].head(10).items()}
+    out["stop_sim"] = _stop_sim_report(trades, split)
     return out
 
 
