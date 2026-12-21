@@ -27,7 +27,7 @@ from score_entry_binance_candle_funding_paper_costs import READY_LAG
 from score_entry_binance_funding_payments import MAX_PRIOR_AGE, cashflows, fetch_events
 from score_entry_binance_marginal_confirmation_shadow import fetch_closed
 from score_entry_context import FEE, SLIP, entry_returns
-from score_entry_net_policy_audit import STATES, TARGET, kst_now, observed_target
+from score_entry_net_policy_audit import MIN_CONFIRMATION_MONTHS, STATES, TARGET, kst_now, observed_target, score_win_order
 from simulation_review import write_json
 
 
@@ -46,6 +46,7 @@ RANK_OBSERVER_RECIPE = "second_raw_contract_same_side_per_regime_4h_v1"
 EXTREME_PRICE_RECIPE = "highest_price_probability_same_side_extreme_raw55_4h_v1"
 EXTREME_PRICE_KEY = "extreme_price_first_observation"
 EXTREME_STATES = ("surge", "crash")
+MIN_SCORE_BAND_RECEIPTS = 24
 FIELDS = ["contract", "ticker", "verdict", "probability", "price_up_probability", "price_down_probability"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cross_section_clock (
@@ -623,6 +624,70 @@ def fixed_score_by_context(clocks, snapshots, exact, due, field):
             "by_regime_and_side": results}
 
 
+def score_band_order(sample):
+    bands = {str(band): observed_target(rows.net_pct) for band, rows in sample.groupby("band")}
+    supported = [band for band, result in bands.items() if result["n"] >= MIN_SCORE_BAND_RECEIPTS]
+    inversions = []
+    for lower, higher in zip(supported, supported[1:]):
+        win_delta = bands[higher]["win_pct"] - bands[lower]["win_pct"]
+        net_delta = bands[higher]["mean_net_pct"] - bands[lower]["mean_net_pct"]
+        if win_delta < 0. or net_delta < 0.:
+            inversions.append({"lower_band": int(lower), "higher_band": int(higher),
+                               "win_rate_delta_pp": win_delta, "mean_net_delta_pp": net_delta})
+    return bands, supported, inversions
+
+
+def within_side_score_order(clocks, snapshots, exact, due, field):
+    """Measure whether larger scores rank funded outcomes within each regime and side."""
+    candidates = {(state, side): [] for state in entry_policy.REGIMES for side in cross.SIDES}
+    for clock in clocks:
+        signal, state = clock["signal_at"], clock["market_regime"]
+        if state not in entry_policy.REGIMES:
+            continue
+        leaders = {}
+        offered = (row for row in snapshots[signal] if row[field] is not None
+                   and np.isfinite(row[field]) and 0. <= row[field] <= 1.)
+        for row in sorted(offered, key=lambda item: (-item[field], item["contract"])):
+            leaders.setdefault(row["verdict"], row)
+        for side, row in leaders.items():
+            candidates[state, side].append({**clock, "contract": row["contract"], "score": row[field]})
+    results = {}
+    for (state, side), offers in candidates.items():
+        # Reserve the clocks before checking maturity and receipts, so a failed settlement cannot backfill a winner.
+        reserved = entry_policy.disjoint_entries(offers)
+        due_rows = [row for row in reserved if row["signal_at"] in due]
+        paid = []
+        for row in due_rows:
+            receipt = exact.get((row["signal_at"], row["contract"]))
+            if receipt is not None and np.isfinite(receipt["all_in_net_pct"]):
+                paid.append((row["signal_at"][:7], row["score"], receipt["all_in_net_pct"]))
+        sample = pd.DataFrame(paid, columns=["month", "score", "net_pct"])
+        sample["band"] = (sample.score.astype(float).mul(100).clip(upper=99.999) // 10).astype(int) * 10
+        bands, supported, inversions = score_band_order(sample)
+        order = score_win_order(sample, "score", ("month",))
+        omitted = {}
+        status = "insufficient_data"
+        if len(supported) >= 2 and sample.month.nunique() >= MIN_CONFIRMATION_MONTHS and len(paid) == len(due_rows):
+            if inversions:
+                status = "inverted"
+            else:
+                for month in sorted(sample.month.unique()):
+                    remaining = sample.loc[sample.month.ne(month)]
+                    _, remaining_bands, remaining_inversions = score_band_order(remaining)
+                    omitted[month] = {"supported_bands": remaining_bands, "inversions": remaining_inversions,
+                                      "ranking": score_win_order(remaining, "score", ("month",))}
+                checks = [{"supported_bands": supported, "inversions": [], "ranking": order}, *omitted.values()]
+                status = "supported" if all(len(check["supported_bands"]) >= 2 and not check["inversions"]
+                    and (check["ranking"]["winning_score_higher_pct"] or 0.) > 50. for check in checks) else "unconfirmed"
+        results.setdefault(state, {})[side] = {"status": status, "reserved": len(reserved), "settled": len(paid),
+            "awaiting_four_hours": len(reserved) - len(due_rows), "missing_receipts": len(due_rows) - len(paid),
+            "months": int(sample.month.nunique()), "bands": bands, "supported_bands": [int(b) for b in supported],
+            "observed_inversions": inversions, "win_loss_order_within_month": order, "without_each_month": omitted}
+    return {"minimum_4h_receipts_per_band": MIN_SCORE_BAND_RECEIPTS, "minimum_months": MIN_CONFIRMATION_MONTHS,
+            "basis": "Nonoverlapping sealed paper offers with exact fee, slippage and funding outcomes per regime and side.",
+            "by_regime_and_side": results}
+
+
 def contract_rank_audit(parent_revision, primary_book, secondary_book, observed, *, recipe=RANK_OBSERVER_RECIPE):
     parent_clocks, parent_forecasts, parent_receipts = primary_book
     clocks, forecasts, receipts = secondary_book
@@ -732,6 +797,8 @@ def audit(db, meta, observed, *, report_adaptive=True, book=None):
         sides[field] = {"reserved_nonoverlapping_clocks": len(directions), "by_regime": results,
                         "latest": directions[-1] if directions else None,
                         "fixed_55_by_context": fixed_score_by_context(clocks, snapshots, exact, due, field)}
+        if report_adaptive:
+            sides[field]["within_side_score_order"] = within_side_score_order(clocks, snapshots, exact, due, field)
     result = {"status": "observing" if clocks else "awaiting_first_publication", "mode": "paper_only", "revision": meta["revision"],
             "registered_at_kst": meta["registered_at_kst"], "published_clocks": len(clocks), "independent_contract_receipts": len(exact),
             "score_floor": TARGET, "hold_minutes": 240, "entry_delay_minutes": 5, "fee_per_side": FEE, "slippage_per_side": SLIP,
