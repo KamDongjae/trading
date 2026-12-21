@@ -1,0 +1,25 @@
+클래스 비율: {'급락': 0.1, '하강': 0.4, '상승': 0.4, '급등': 0.1}
+검증 학습 291,200행 / 평가 143,547행
+
+[홀드아웃 2026-10-22~] n=143,547  4분류 정확도 0.463 (최빈값 기준 0.400)
+  시장 상·하위 2분류 정확도 0.545, 로그손실 1.0361
+  점수 상위5% 시장대비 24h +0.47% / 하위5% -2.03% → spread +2.50%, 시각별 순위상관 IC +0.071
+  급락 상위5% 정밀도 0.495 (기본비율 0.100)
+  급등 상위5% 정밀도 0.297 (기본비율 0.100)
+  급락≥0.52 1,394건, 정밀도 0.623
+  P급등 분위수(5/50/95/99%): [0.01  0.067 0.283 0.348]  P급락: [0.002 0.032 0.389 0.518]
+최종 모델 학습 291,880행
+Traceback (most recent call last):
+  File "C:\Users\K\Desktop\trading\chart_forecast.py", line 540, in <module>
+    live() if a.live else train(a.output_dir)
+                          ~~~~~^^^^^^^^^^^^^^
+  File "C:\Users\K\Desktop\trading\chart_forecast.py", line 313, in train
+    model_path, lite_path = _save_model(M, sample_rows, output_dir)
+                            ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\K\Desktop\trading\chart_forecast.py", line 331, in _save_model
+    pkl.replace(model_path)
+    ~~~~~~~~~~~^^^^^^^^^^^^
+  File "C:\Users\K\AppData\Local\Programs\Python\Python313\Lib\pathlib\_local.py", line 780, in replace
+    os.replace(self, target)
+    ~~~~~~~~~~^^^^^^^^^^^^^^
+PermissionError: [WinError 5] 액세스가 거부되었습니다: 'C:\\Users\\K\\Desktop\\trading\\models\\tmpitbye48h\\chart_forecast_v2.pkl' -> 'C:\\Users\\K\\Desktop\\trading\\models\\chart_forecast_v2.pkl'
