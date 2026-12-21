@@ -242,6 +242,10 @@ class ReviewContextTest(unittest.TestCase):
             root = Path(folder)
             (root / "results").mkdir()
             (root / "auto_entry_loss_review.py").write_text("", encoding="utf-8")
+            script = root / review.STOP_REPORT_REPLAY_SCRIPT
+            script.parent.mkdir()
+            script.write_text("# local replay fixture\n", encoding="utf-8")
+            script_digest = sha256(script.read_bytes()).hexdigest()
             target = root / "loss_cases.py"
             target.write_text("metric = 1\n", encoding="utf-8")
             run = "2026-12-21T18:00+09:00"
@@ -260,12 +264,16 @@ class ReviewContextTest(unittest.TestCase):
                                         "candidate_text_sha256": digest, "candidate_sha256": digest, "verified_at_kst": run,
                                         "existing_output_identical": True, "separate_isolated_import_passed": True,
                                         "candidate_self_check_completed": True, "actual_anonymized_row_confirmed": True,
-                                        "diagnostics": {}, "pipeline_execution": {"exit_code": 0, "stdout": "OK\n"}})
+                                        "diagnostics": {}, "pipeline_execution": {"exit_code": 0, "stdout": "OK\n",
+                                                                                   "script_sha256": script_digest}})
 
             def reviewer(name, instruction, payload, fields, **kwargs):
                 self.assertEqual(name, review.CODE_REVIEWER)
                 observed.append("review")
-                evidence = payload["verification_evidence"]["loss_report_context"]["executed_replay_verification"]
+                context = payload["verification_evidence"]["loss_report_context"]
+                evidence = context["executed_replay_verification"]
+                self.assertEqual(context["verification_script"]["sha256"], script_digest)
+                self.assertEqual(payload["verification_evidence"]["editor_report"]["verification_script_sha256"], script_digest)
                 self.assertEqual(evidence["pipeline_execution"]["stdout"], "OK\n")
                 return {"decision": "APPROVE", "reason": "Independent evidence", "fix": "없음"}
 

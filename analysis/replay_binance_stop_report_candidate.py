@@ -34,7 +34,7 @@ def baseline_statistics(report):
             "account_matches": model["account_matches"], "modeled_touch_n": model["touch_n"]}
 
 
-def synthetic_checks(stop_sim):
+def synthetic_checks(candidate):
     hour = pd.Timestamp("2000-01-01")
 
     def position(before, through, amount, pnl, fee, liq=False):
@@ -43,14 +43,22 @@ def synthetic_checks(stop_sim):
                 "amount": amount, "pnl": pnl, "liq": liq, "entry_fee_pct": fee, "exit_fee_pct": fee}
 
     rows = [position(105, 105, 100, 10, .5), position(111, 111, 50, 20, .5), position(120, 120, 200, -180, 1, True)]
-    levels = stop_sim(rows)["stops"]
+    levels = candidate.stop_sim(rows)["stops"]
     for key, count, cash in (("0.1", 2, -78.5), ("0.12", 1, -54.), ("0.15", 1, -72.)):
         assert levels[key]["stopped_n"] == count and math.isclose(levels[key]["pnl3"], cash), key
-    for liquidated in (False, True):
-        stop = stop_sim([position(105, 110, 100, -90, .5, liquidated)])["stops"]["0.1"]
+    boundary = {}
+    for label, liquidated in (("b", True), ("c", False), ("liq_nan", float("nan"))):
+        result = candidate.stop_sim([position(105, 110, 100, -90, .5, liquidated)])
+        stop = result["stops"]["0.1"]
         assert stop["stopped_n"] == stop["uncertain_n"] == 1
-        assert stop["uncertain_liq_n"] == int(liquidated) and stop["liq3"] == 0
-    return {key: {"stopped_n": row["stopped_n"], "pnl3": row["pnl3"]} for key, row in levels.items()}
+        assert result["baseline_liq3"] == stop["uncertain_liq_n"] == int(liquidated is True) and stop["liq3"] == 0
+        boundary[label] = {key: stop[key] for key in ("stopped_n", "uncertain_n", "uncertain_liq_n", "liq3")}
+    empty = candidate.summarize(pd.DataFrame(), pd.DataFrame(), hour)["stop_sim"]
+    assert empty["status"] == "skipped"
+    return {"a_inputs": [{key: row[key] for key in ("adverse_price_before_exit", "amount", "pnl", "entry_fee_pct", "exit_fee_pct")}
+                         for row in rows],
+            "a_stop": {key: {"stopped_n": row["stopped_n"], "pnl3": round(row["pnl3"], 2)} for key, row in levels.items()},
+            **boundary, "empty": empty}
 
 
 def compare(old, new):
@@ -92,12 +100,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id")
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("baseline_blob")
     args = parser.parse_args()
     slot = datetime.fromisoformat(args.run_id)
     candidate = args.candidate.resolve()
     pinned = json.loads((ROOT / "results" / f"{slot.date().isoformat()}.json").read_bytes())["runs"][args.run_id]
     source = candidate.read_bytes()
     expected = baseline_statistics(pinned["loss_cases"])
+    recorded_coverage = pinned["loss_cases"]["model_5x"]["account_match_coverage"]
     cache = ROOT / "results/.cache"
     window = json.loads((cache / "prediction-window.json").read_bytes())
     if window != [pinned["data_start"], pinned["data_end"]]:
@@ -125,11 +135,16 @@ def main():
         with redirect_stdout(diagnostics), redirect_stderr(diagnostics):
             spec.loader.exec_module(proposed)
             proposed._self_check_mismatch()
-            checks["synthetic_checks"] = synthetic_checks(proposed.stop_sim)
+            checks["synthetic_checks"] = synthetic_checks(proposed)
             new = proposed.summarize_backtest(trades, preds, split, **kwargs)
             checks["actual_individual_stop"] = representative_stop(proposed.stop_sim, trades)
         assert "mismatch self-check: 12/12 passed" in diagnostics.getvalue()
         replay, coverage = compare(old, new)
+        for field in ("source_n", "binance_valid_n", "matched_n"):
+            assert coverage[field] == recorded_coverage[field], field
+        account_source = old["model_5x"]["account_match_coverage"].get("source", {})
+        checks["account_snapshots"] = {"published_kst": recorded_coverage.get("source", {}).get("account_snapshot_kst"),
+                                        "replayed_kst": account_source.get("account_snapshot_kst")}
         assert replay["n"] == expected["n"] == len(trades) and replay["funding_included"] is False
         assert sum(replay["held_source_counts"].values()) == sum(replay["cost_source_counts"].values()) == len(trades)
         for outcome in replay["stops"].values():
@@ -157,11 +172,26 @@ def main():
     assert checks["actual_trades_verified"] == expected["n"]
     assert candidate.read_bytes() == source
     text = source.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-    print("mismatch self-check: 12/12 passed")
-    print("HEAD summary identical with new keys removed")
+    script_hash = sha256(Path(__file__).read_bytes()).hexdigest()
+    candidate_hash = sha256(source).hexdigest()
+    def emit(label, value):
+        print(label, json.dumps(value, allow_nan=False))
+    emit("verification_script_sha256", script_hash)
+    emit("candidate_sha256", candidate_hash)
+    emit("baseline_blob", args.baseline_blob)
+    cases = checks["synthetic_checks"]
+    emit("a_inputs", cases["a_inputs"])
+    for level, outcome in cases["a_stop"].items():
+        emit("a_stop", {"level": level, **outcome})
+    for name in ("b", "c", "liq_nan", "empty"):
+        emit(name, cases[name])
+    emit("d", {"existing_output_identical": True, **expected})
+    emit("e", checks["actual_stop_sim"])
+    emit("f_real", {**checks["actual_account_match_coverage"], **checks["account_snapshots"]})
     print(json.dumps({"status": "actual_replay_passed", "run_id": args.run_id,
                       "verified_at_kst": datetime.now(timezone(timedelta(hours=9))).isoformat(),
-                      "candidate_sha256": sha256(source).hexdigest(), "candidate_text_sha256": sha256(text.encode()).hexdigest(),
+                      "candidate_sha256": candidate_hash, "candidate_text_sha256": sha256(text.encode()).hexdigest(),
+                      "verification_script_sha256": script_hash,
                       "baseline_statistics": expected, "existing_output_identical": True, "separate_isolated_import_passed": True,
                       "candidate_self_check_completed": True, "actual_anonymized_row_confirmed": True, "diagnostics": checks}, allow_nan=False))
     print("OK")

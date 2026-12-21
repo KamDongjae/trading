@@ -36,6 +36,7 @@ CODE_EDITOR = "codex"    # [2026-12-08 사용자 요청] 코드 작성은 GPT, d
 CODE_REVIEWER = "claude"
 CODE_REVIEW_ROUNDS = 2  # [2026-12-08 사용자 요청] GPT 거부 시 해결책 받아 1회 재수정·재검토
 STOP_REPORT_REPLAY_TIMEOUT = 300
+STOP_REPORT_REPLAY_SCRIPT = Path("analysis/replay_binance_stop_report_candidate.py")
 CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
 ISOLATED_IMPORT_GUIDANCE = (
     "Python -I 가져오기 검증을 쓸 때는 작업 폴더에서 검토 대상 파일의 절대 경로를 구하고 "
@@ -1235,12 +1236,13 @@ def run_stop_report_replay(root, run_id, candidate, baseline, expected_source):
     command = [executable("codex")]
     if os.name == "nt":
         command += ["-c", "features.prefer_mxc=true"]
-    runner = root / "analysis/replay_binance_stop_report_candidate.py"
+    runner = root / STOP_REPORT_REPLAY_SCRIPT
+    script_sha256 = sha256(runner.read_bytes()).hexdigest()
     head_blob = git(root, "rev-parse", "HEAD:loss_cases.py").strip()
     if git_bytes(root, "show", head_blob).decode("utf-8").splitlines() != (root / "loss_cases.py").read_text(encoding="utf-8").splitlines():
         raise ValueError("The local baseline loss report does not match HEAD")
     result = subprocess.run([*command, "sandbox", "--include-managed-config", "--permission-profile", ":workspace", "--",
-                             sys.executable, "-I", "-B", "-X", "utf8", str(runner), run_id, str(candidate)],
+                             sys.executable, "-I", "-B", "-X", "utf8", str(runner), run_id, str(candidate), head_blob],
                             cwd=candidate.parent, capture_output=True, encoding="utf-8", errors="replace", timeout=STOP_REPORT_REPLAY_TIMEOUT)
     if result.returncode:
         raise ValueError(f"Isolated stop report replay exited with {result.returncode}: {_clip(result.stderr, 900)}")
@@ -1252,10 +1254,11 @@ def run_stop_report_replay(root, run_id, candidate, baseline, expected_source):
     normalized = expected_source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if (replay["status"] != "actual_replay_passed" or replay["run_id"] != run_id or replay["baseline_statistics"] != baseline
             or replay["candidate_text_sha256"] != sha256(normalized.encode("utf-8")).hexdigest()
+            or replay["verification_script_sha256"] != script_sha256
             or candidate.read_text(encoding="utf-8") != expected_source or replay["existing_output_identical"] is not True):
         raise ValueError("Isolated verification does not match the requested candidate and baseline")
     replay["pipeline_execution"] = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
-                                    "cwd": str(candidate.parent), "head_blob": head_blob}
+                                    "cwd": str(candidate.parent), "head_blob": head_blob, "script_sha256": script_sha256}
     slot = datetime.fromisoformat(run_id)
     target = root / "results" / "verification" / f"binance_loss_case_candidate_{slot:%Y-%m-%d_%H%M}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1288,17 +1291,23 @@ def loss_cases_review_context(root, run_id, candidate, *, stop_report_candidate=
         baseline, fields_seen = None, []
     replay = loss_cases_replay_evidence(root, run_id, candidate, baseline)
     replay_error = None
-    if stop_report_candidate is not None and not (replay or {}).get("pipeline_execution"):
+    script = None
+    if stop_report_candidate is not None:
         try:
             if baseline is None:
                 raise ValueError("The original simulation statistics were not saved")
-            run_stop_report_replay(root, run_id, stop_report_candidate, baseline, candidate)
-            replay = loss_cases_replay_evidence(root, run_id, candidate, baseline)
+            script_source = (root / STOP_REPORT_REPLAY_SCRIPT).read_bytes()
+            script = {"source": script_source.decode("utf-8"), "sha256": sha256(script_source).hexdigest()}
+            if ((replay or {}).get("pipeline_execution") or {}).get("script_sha256") != script["sha256"]:
+                replay = None
+                run_stop_report_replay(root, run_id, stop_report_candidate, baseline, candidate)
+                replay = loss_cases_replay_evidence(root, run_id, candidate, baseline)
         except (OSError, RuntimeError, TypeError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as error:
             replay_error = str(error)
     return {"candidate_reporting_functions": candidate_context, "account_input_fields": sorted(fields),
             "saved_matched_report_fields": fields_seen, "published_baseline_counts_before_edit": baseline,
-            "executed_replay_verification": replay, "executed_replay_error": replay_error}
+            "executed_replay_verification": replay, "executed_replay_error": replay_error,
+            **({"verification_script": script} if script else {})}
 
 
 AUTO_LOG_MIGRATION_PROBE = """
@@ -1463,6 +1472,11 @@ def apply_code_change(root, run_id, target, plan, editor_name=CODE_EDITOR, revie
                     feedback = {"local_check": True, "reason": reason,
                                 "fix": "실제 저장된 백테스트와 합성 사례에서 진단 추가 전후를 비교하고 실패 원인을 해결하세요."}
                     continue
+                if contains_new_stop:
+                    replay = context["executed_replay_verification"]
+                    evidence["editor_report"] = {"summary": edited.get("summary", ""),
+                                                 "verification": replay["diagnostics"],
+                                                 "verification_script_sha256": context["verification_script"]["sha256"]}
             if target == "trading_client.py" and "def _prepare_auto_log(" in after:
                 checked = auto_log_migration_evidence(candidate)
                 if candidate.is_symlink() or candidate.read_text(encoding="utf-8") != after or set(work.iterdir()) != {candidate}:
