@@ -567,17 +567,17 @@
  },
  "upbit_XRP_1d": {
   "complete_back": true,
-  "rows": 1269,
+  "rows": 1270,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-12-21T00:00:00",
-  "updated": "2026-12-21 21:28:59"
+  "last": "2026-12-22T00:00:00",
+  "updated": "2026-12-22 17:37:27"
  },
  "upbit_XRP_1h": {
   "complete_back": true,
-  "rows": 19249,
+  "rows": 19269,
   "first": "2024-10-08T20:00:00",
-  "last": "2026-12-21T12:00:00",
-  "updated": "2026-12-21 21:29:06"
+  "last": "2026-12-22T08:00:00",
+  "updated": "2026-12-22 17:37:35"
  },
  "upbit_ZIL_1d": {
   "complete_back": true,
@@ -595,22 +595,22 @@
  },
  "upbit_ZRX_1d": {
   "complete_back": true,
-  "rows": 1269,
+  "rows": 1270,
   "first": "2023-07-02T00:00:00",
-  "last": "2026-12-21T00:00:00",
-  "updated": "2026-12-21 21:29:12"
+  "last": "2026-12-22T00:00:00",
+  "updated": "2026-12-22 17:37:37"
  },
  "upbit_ZRX_1h": {
   "complete_back": true,
-  "rows": 18970,
+  "rows": 18990,
   "first": "2024-10-09T11:00:00",
-  "last": "2026-12-21T12:00:00",
-  "updated": "2026-12-21 21:29:18"
+  "last": "2026-12-22T08:00:00",
+  "updated": "2026-12-22 17:37:45"
  },
  "_last_run": {
-  "finished": "2026-12-21 21:29:18",
+  "finished": "2026-12-22 17:37:45",
   "tickers": 40,
-  "seconds": 408
+  "seconds": 309
  },
  "upbit_HIVE_1d": {
   "complete_back": true,
@@ -647,11 +647,11 @@
   "missing": true
  },
  "bithumb_XPR_1h": {
-  "rows": 972,
+  "rows": 986,
   "first": "2026-11-08T03:00:00",
-  "last": "2026-12-21T12:00:00",
+  "last": "2026-12-22T07:00:00",
   "legacy": true,
-  "updated": "2026-12-21 21:28:54",
+  "updated": "2026-12-22 17:37:23",
   "complete_back": false
  },
  "bithumb_ZIL_1d": {
