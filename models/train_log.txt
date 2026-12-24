@@ -81,3 +81,4 @@
 [2026-12-21 21:35:48] 학습 완료 390s rows=363890 tickers=46 2024-10-13~2026-12-20 {"holdout_days": 60, "holdout_ic": 0.136, "holdout_up_rate_p55": 56.5, "holdout_up_rate_p45": 33.0, "holdout_up_rate_all": 39.1, "holdout_ic_x4": 0.212}
 [2026-12-22 17:45:51] 학습 완료 486s rows=364291 tickers=46 2024-10-13~2026-12-21 {"holdout_days": 60, "holdout_ic": 0.138, "holdout_up_rate_p55": 55.4, "holdout_up_rate_p45": 33.4, "holdout_up_rate_all": 39.1, "holdout_ic_x4": 0.213}
 [2026-12-23 14:46:16] 학습 완료 396s rows=364728 tickers=46 2024-10-13~2026-12-22 {"holdout_days": 60, "holdout_ic": 0.144, "holdout_up_rate_p55": 56.7, "holdout_up_rate_p45": 33.3, "holdout_up_rate_all": 39.1, "holdout_ic_x4": 0.209}
+[2026-12-24 11:46:15] 학습 완료 499s rows=365131 tickers=46 2024-10-13~2026-12-23 {"holdout_days": 60, "holdout_ic": 0.144, "holdout_up_rate_p55": 54.7, "holdout_up_rate_p45": 35.0, "holdout_up_rate_all": 40.0, "holdout_ic_x4": 0.208}
