@@ -677,6 +677,22 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
     return report
 
 
+def _half_sign(h1, h2):
+    if pd.isna(h1) or pd.isna(h2) or h1 == 0 or h2 == 0:
+        return "zero_or_missing"
+    if h1 > 0 and h2 > 0:
+        return "consistent_pos"
+    if h1 < 0 and h2 < 0:
+        return "consistent_neg"
+    return "reversed"
+
+
+assert _half_sign(46.77, -42.96) == "reversed"
+assert _half_sign(-93.57, 43.78) == "reversed"
+assert _half_sign(1, 2) == "consistent_pos"
+assert _half_sign(0, 1) == "zero_or_missing"
+
+
 def summarize(trades, preds, split, top=12):
     """trades: run_side_exit 결과, preds: ts·ticker·특성 열이 있는 예측 표."""
     if trades is None or trades.empty:
@@ -737,6 +753,8 @@ def summarize(trades, preds, split, top=12):
                 if len(removed) < max(5, 0.05 * len(t)) or len(removed) > 0.5 * len(t):
                     continue
                 keep_op = "<=" if op == ">" else ">="
+                h1_change = _num(-removed.loc[removed["ts"] < split, "pnl"].sum(), 2)
+                h2_change = _num(-removed.loc[removed["ts"] >= split, "pnl"].sum(), 2)
                 filters.append({
                     "exclude": f"{c} {op} {edge:.4g}", "rule": f"({c} {keep_op} {edge:.4g})",
                     "removed_n": int(len(removed)), "removed_loss_n": int(removed["loss"].sum()),
@@ -744,8 +762,9 @@ def summarize(trades, preds, split, top=12):
                     "removed_touch_n": int(removed["touch"].sum()),
                     "pnl3_change": _num(-removed["pnl"].sum(), 2),
                     "pnl5_change": _num(-removed["pnl5"].sum(), 2),
-                    "h1_pnl3_change": _num(-removed.loc[removed["ts"] < split, "pnl"].sum(), 2),
-                    "h2_pnl3_change": _num(-removed.loc[removed["ts"] >= split, "pnl"].sum(), 2),
+                    "h1_pnl3_change": h1_change,
+                    "h2_pnl3_change": h2_change,
+                    "half_sign": _half_sign(h1_change, h2_change),
                 })
     base_rate = t["loss"].mean() if len(t) else 0
     filters = [f for f in filters if (f["removed_loss_rate_pct"] or 0) > base_rate * 100]
