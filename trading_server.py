@@ -4909,6 +4909,10 @@ def _v3_strategy():
 def _v3_entry_rule_apply(results, pmf, rule, rejects=None):
     """[2026-11-30] 합의 진입식(entry_rule)이 'True'가 아니면 바이낸스 V3 숏 판정에 적용 — 백테스트(binance_backtest14 events)와 같은 변수.
     값이 하나라도 없으면 보수적으로 대기."""
+    for r in results:
+        r['entry_rule_text'] = None
+        r['entry_rule_eval'] = None
+        r['mkt_r24_used'] = None
     if rule == 'True':
         return
     import strategy_rules
@@ -4922,6 +4926,8 @@ def _v3_entry_rule_apply(results, pmf, rule, rejects=None):
     for r in results:
         if 'SHORT' not in (r.get('verdict'), r.get('verdict_raw')):
             continue
+        r['entry_rule_text'] = rule
+        r['mkt_r24_used'] = mkt_r24 if isinstance(mkt_r24, (int, float)) and mkt_r24 == mkt_r24 else None
         f = pmf.get(r.get('ticker')) or {}
         x = {'rsi': r.get('rsi'), 'atr_pct': f.get('atr_pct'), 'r24': f.get('r24'), 'r168': f.get('r168'),
              'mkt_r4': mkt_r4, 'mkt_r24': mkt_r24, 'p_up': r.get('p_up'), 'exp4': r.get('exp4'),
@@ -4931,6 +4937,7 @@ def _v3_entry_rule_apply(results, pmf, rule, rejects=None):
             if any(v != v for v in x.values()):
                 raise ValueError('NaN')
             ok = bool(strategy_rules.evaluate_rule(rule, x))
+            r['entry_rule_eval'] = ok
             why = f"합의 진입식 미충족({rule})"
         except Exception:
             ok, why = False, "합의 진입식 값 없음"
