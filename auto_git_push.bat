@@ -22,7 +22,7 @@ if errorlevel 1 (
     echo Index already contains staged changes. Auto push stopped.
     exit /b 1
 )
-git pull --rebase --autostash || exit /b 1
+python -X utf8 "%~dp0auto_git_sync.py" || exit /b 1
 
 rem 공유용 코드, 설정, 모의매매 리포트를 올린다. 기기 백업과 포지션 상태는 로컬에 보관한다.
 set "push_paths=results\.auto-git-paths-%RANDOM%-%RANDOM%.nul"
@@ -65,7 +65,7 @@ del /q "%push_attempt_log%"
 if not "%remote_advanced%"=="0" exit /b %first_push_result%
 
 rem The independent review publisher may update the remote after the first pull.
-echo [%date% %time%] remote advanced during auto push, rebasing and retrying once
-git pull --rebase --autostash || exit /b 1
+echo [%date% %time%] remote advanced during auto push, synchronizing and retrying once
+python -X utf8 "%~dp0auto_git_sync.py" || exit /b 1
 git push --porcelain
 exit /b %errorlevel%
