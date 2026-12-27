@@ -221,6 +221,14 @@ class ReviewContextTest(unittest.TestCase):
         self.assertTrue(review.is_manual_cleanup_plan(exclusions.replace("포지션 매칭 코드", "포지션 매칭 코드도 변경한다")))
         self.assertTrue(review.is_manual_cleanup_plan(exclusions + "\n- _auto_close_check에 진입 차단을 추가한다."))
 
+    def test_recording_only_scope_is_not_a_cleanup_request(self):
+        scope = "주문·건너뜀·레버리지·보유시간·정리·포지션 매칭 동작은 바꾸지 않는다(기록 전용)."
+        plan = "[대상] trading_client.py 한 파일. " + scope + "\n진입 진단을 별도 파일에 기록한다."
+        self.assertFalse(review.is_manual_cleanup_plan(plan))
+        self.assertTrue(review.is_manual_cleanup_plan(scope.replace("정리", "정리 변경")))
+        self.assertTrue(review.is_manual_cleanup_plan(scope + " 포지션 매칭을 수정한다."))
+        self.assertTrue(review.is_manual_cleanup_plan(scope.replace("바꾸지 않는다", "바꾼다")))
+
     def test_prepared_patch_still_requires_the_independent_diff_review(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

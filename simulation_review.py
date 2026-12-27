@@ -132,6 +132,7 @@ MANUAL_CLEANUP_EXCLUSIONS = ("건드리지않습니다", "수정하지않습니�
 MANUAL_CLEANUP_ACTION = re.compile(r"(?:변경|수정|적용|편집|활성화|복구|수행|추가|제거|삭제|교체)(?:하고|하며|하되|합니다|하세요|한다|하도록)")
 MANUAL_CLEANUP_EXCLUDED_ITEM = re.compile(
     r"(?:\d+시간)?자동정리|보유시간상한|포지션매칭(?:복구)?|" + "|".join(re.escape(marker) for marker in MANUAL_CLEANUP_MARKERS if marker.isascii()), re.IGNORECASE)
+DIAGNOSTIC_SCOPE_ITEM = re.compile(r"주문|건너뜀|레버리지|보유시간|정리|자동정리|보유시간상한|포지션매칭")
 
 
 def mentions_manual_cleanup(text):
@@ -144,6 +145,11 @@ def is_manual_cleanup_plan(plan):
         sentence = re.sub(r"^\s*[-*+]\s+", "", sentence)
         normalized = "".join(sentence.split()).rstrip(".!?")
         if not mentions_manual_cleanup(sentence):
+            continue
+        # Accept only an explicit list of excluded behaviors in a recording-only plan.
+        scope, separator, ending = normalized.partition("동작은바꾸지않는다")
+        if (separator and ending == "(기록전용)"
+                and all(DIAGNOSTIC_SCOPE_ITEM.fullmatch(item) for item in scope.split("·"))):
             continue
         heading, separator, listed = normalized.partition(":")
         if not separator:
