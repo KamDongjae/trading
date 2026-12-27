@@ -114,7 +114,9 @@ def main():
     if a.result_json and not a.require_prediction_cache:
         write_json(window_path, window)
     uni = b8.band_universe(M, onboard, meme_set, *b14.FULL)
+    del M
     P = P[b3.membership_mask(P['ts'], P['ticker'].values, uni)]
+    del uni
     if a.test_end and P.empty:
         ap.error('No predictions in the historical validation window')
     orig = b3.EXP4_MAX
@@ -130,12 +132,15 @@ def main():
         write_json(a.result_json, {"status": "measured", "cut": a.cuts[0],
                                   "entry_rule": a.entry_rule, **report})
         return 0
+    # All cuts use the same chronology. Sorting 2.5M rows again for each cut
+    # exhausts Windows commit memory during the scheduled review.
+    ordered = P.sort_values(['ts', 'ticker'])
     runs = []
     for c in a.cuts:
         b3.EXP4_MAX = c
-        ev = b14.events(P, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
+        ev = b14.events(ordered, 'short', age_min=a.min_listing_days, atr_max=a.atr_max,
                         entry_rule=a.entry_rule if a.entry_rule != 'True' else None,
-                        p_up_max=p_up_max)
+                        p_up_max=p_up_max, presorted=True)
         tr = b15.run_side_exit(ev, bf, 'short', EXIT_PCT, take_profit_pct=take_profit_pct or None,
                                report_inputs=bool(a.result_json and not runs))
         s = b2.stats(tr, split)
@@ -143,6 +148,7 @@ def main():
         dd = b9.max_dd(tr)
         runs.append((c, len(ev), s, hs, dd, tr))
         log(f"cut {c:+.2f}: 판정 {len(ev)} · {s['n']}건 ${s['pnl']:+,.0f} (앞 {s['h1']:+,.0f} / 뒤 {s['h2']:+,.0f}) 건당 {s['roi']:+.1f}% 청산 {s['liq']} 낙폭 ${dd:+,.0f}")
+    del ordered
     b3.EXP4_MAX = orig
     if a.result_json:
         # [2026-12-07 사용자 요청] 활성 cut(첫 후보)의 5배 기준 손실 30%↑ 케이스 요약 → 토론 자료

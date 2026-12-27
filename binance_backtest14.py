@@ -70,11 +70,12 @@ def get_preds(bf, onboard, meme_set, M, test_start, end, reuse_cache=True, cache
 
 
 def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True,
-           *, age_min=None, atr_max=None, entry_rule=None, p_up_max=None):
+           *, age_min=None, atr_max=None, entry_rule=None, p_up_max=None, presorted=False):
     """판정 상태머신(코인별 시간순). 반환: 새로 뜬 판정 목록 (ts, tk, side, exp4, pup, atr, r168, age).
     guard_mode='start': 판정이 뜬 순간 가드에 걸리면 그 판정이 끝날 때까지 진입 없음(백테스트 기준 정의)
     guard_mode='any'  : 판정이 이어지는 동안 가드가 풀리는 첫 시각에 새 신호(가드 대기 → 판정으로 바뀌는 서버 표시 방식)"""
-    P = P.sort_values(['ts', 'ticker'])
+    if not presorted:
+        P = P.sort_values(['ts', 'ticker'])
     if side == 'short':
         p_up_max = b3.PUP_MAX if p_up_max is None else p_up_max
         raw = (P['exp4'] < b3.EXP4_MAX) & (P['p_up'] < p_up_max) & ~(P['mkt_r4'] >= b3.MKT_R4_BLOCK)
@@ -91,13 +92,12 @@ def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True,
     age_min = AGE_MIN if age_min is None else age_min
     atr_max = ATR_MAX if atr_max is None else atr_max
     gd = (P['age_d'] >= age_min) & (P['atr_pct'] < atr_max) & (P['r168'] < R7_MAX) if guard else pd.Series(True, index=P.index)
-    P = P.assign(raw=raw.values, gd=gd.values)
     ev = []
     prev, prev_raw, track, stop_until, blocked = {}, {}, {}, {}, {}
     never = pd.Timestamp('1900-01-01')
-    for r in P.itertuples(index=False):
+    for r, raw_flag, guard_flag in zip(P.itertuples(index=False), raw, gd, strict=True):
         tk, ts, px = r.ticker, r.ts, r.p
-        v = bool(r.raw)
+        v = bool(raw_flag)
         if side == 'short':   # 숏 손절 차단(서버 _short_stop_apply 와 같음)
             tr = track.get(tk)
             if tr:
@@ -108,17 +108,17 @@ def events(P, side, rsi_min=0, bear_proxy=False, guard_mode='start', guard=True,
                     track.pop(tk, None)
             if v and ts < stop_until.get(tk, never):
                 v = False
-            elif r.raw and not prev_raw.get(tk):
+            elif raw_flag and not prev_raw.get(tk):
                 track[tk] = (px, ts)
-            prev_raw[tk] = bool(r.raw)
+            prev_raw[tk] = bool(raw_flag)
         was = prev.get(tk, False)
         if guard_mode == 'start':
             if v and not was:
-                blocked[tk] = not r.gd
+                blocked[tk] = not guard_flag
             shown = v and not blocked.get(tk, False)
             new = v and not was and not blocked[tk]
         else:
-            shown = v and bool(r.gd)
+            shown = v and bool(guard_flag)
             new = shown and not prev.get(('shown', tk), False)
             prev[('shown', tk)] = shown
         prev[tk] = v
