@@ -39,9 +39,12 @@ STOP_REPORT_REPLAY_TIMEOUT = 300
 STOP_REPORT_REPLAY_SCRIPT = Path("analysis/replay_binance_stop_report_candidate.py")
 CODE_EDIT_TIMEOUT = 3600  # 큰 파일(trading_server.py) 편집 시간 [2026-12-07 사용자 요청 1200→3600초]
 ISOLATED_IMPORT_GUIDANCE = (
-    "Python -I 가져오기 검증을 쓸 때는 작업 폴더에서 검토 대상 파일의 절대 경로를 구하고 "
+    "Python -I -B 가져오기 검증을 쓸 때는 작업 폴더에서 검토 대상 파일의 절대 경로를 구하고 "
     "importlib.util.spec_from_file_location으로 그 파일을 지정하세요. "
     "-I에서는 현재 폴더가 모듈 검색 경로에 자동으로 들어가지 않습니다. "
+    "trading_client.py는 가져올 때 명령 폴더를 생성합니다. 검증 시 모의 경로와 모의 주문을 사용하고 "
+    "os.makedirs를 모의 처리해 작업 폴더에 server_cmds가 생기지 않게 하세요. "
+    "검증용 CSV와 임시 데이터는 편집 폴더 밖의 별도 임시 폴더에만 저장하세요. "
 )
 # [2026-12-09 사용자 요청] 회차마다 양쪽 참여 가능 여부 확인. 5분은 '미응답' 기준(짧은 확인 질문에 5분 안에
 # 답이 없거나 CLI 오류)이고, 정상 진행 중인 긴 작업(코드 편집 CODE_EDIT_TIMEOUT 등)에는 적용하지 않음.
