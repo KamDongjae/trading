@@ -5054,8 +5054,8 @@ class TradingClient:
             try:
                 try:
                     locked = _AUTO_LOG_LOCK.acquire(timeout=1)
-                    # 잠금을 얻지 못하면 헤더를 읽지 않고 9열로 기록한다.
-                    if locked:
+                    # 대기 시간이 지나도 기존 로그의 헤더와 같은 열 수로 기록한다.
+                    if locked or os.path.isfile(path):
                         version = _auto_log_version(path)
                 except Exception as e:
                     print(f"자동진입 기록 9열로 유지: {e}")
