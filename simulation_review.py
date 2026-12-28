@@ -147,9 +147,19 @@ def mentions_manual_cleanup(text):
 
 
 def is_manual_cleanup_plan(plan):
+    unchanged_list = False
     for sentence in re.split(r"(?<=[.!?])\s+|[\r\n]+", str(plan)):
+        bullet = re.match(r"^\s*[-*+]\s+", sentence)
         sentence = re.sub(r"^\s*[-*+]\s+", "", sentence)
         normalized = "".join(sentence.split()).rstrip(".!?")
+        if normalized == "[바꾸지않는것]" and not bullet:
+            unchanged_list = True
+            continue
+        if unchanged_list and bullet:
+            if all(DIAGNOSTIC_SCOPE_ITEM.fullmatch(item) for item in normalized.split(",")):
+                continue
+        else:
+            unchanged_list = False
         if not mentions_manual_cleanup(sentence):
             continue
         # Accept only an explicit list of excluded behaviors in a recording-only plan.

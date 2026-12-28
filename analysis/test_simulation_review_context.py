@@ -237,6 +237,16 @@ class ReviewContextTest(unittest.TestCase):
         self.assertTrue(review.is_manual_cleanup_plan(scope.replace("바꾸지 않습니다", "바꿉니다")))
         self.assertTrue(review.is_manual_cleanup_plan(scope + " _auto_close_check에 변경을 추가합니다."))
 
+    def test_unchanged_section_only_excludes_explicit_bullets(self):
+        protected = "- 보유시간, 12시간 정리, _auto_close_check, 포지션 매칭 복구"
+        plan = ("[바꾸지 않는 것]\n- 주문, 건너뜀 사유, AUTO_ENTRY_LEVERAGE=3, AUTO_ENTRY_LEV_MAX=3\n"
+                + protected + "\n- auto_entry_log.csv의 열과 헤더\n[상수] 진단 기록 추가")
+        self.assertFalse(review.is_manual_cleanup_plan(plan))
+        self.assertTrue(review.is_manual_cleanup_plan(plan.replace("바꾸지 않는 것", "바꾸는 것")))
+        self.assertTrue(review.is_manual_cleanup_plan(plan.replace("매칭 복구", "매칭 복구 변경")))
+        self.assertTrue(review.is_manual_cleanup_plan(plan + "\n" + protected))
+        self.assertTrue(review.is_manual_cleanup_plan(plan.replace(protected, protected[2:])))
+
     def test_prepared_patch_still_requires_the_independent_diff_review(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
