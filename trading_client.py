@@ -427,6 +427,8 @@ _AUTO_LOG_FIELDS = ('time', 'exchange', 'ticker', 'side', 'usd', 'leverage', 'mo
 _SHORT_GATE_FIELDS = ('sg_exp4', 'sg_cut', 'sg_p_up', 'sg_p_up_reference_cap', 'sg_reason', 'sg_would_block')
 _AUTO_LOG_EXTRA = _SHORT_GATE_FIELDS + ('lev_requested', 'lev_applied')
 _AUTO_LOG_SG_FIELDS = _AUTO_LOG_FIELDS[:4] + ('status',) + _AUTO_LOG_EXTRA
+_BT_RULE_FIELDS = ('bt_rule_pass', 'bt_rule_fail_reason', 'bt_exp4', 'bt_verdict_source', 'bt_model_ts')
+_AUTO_LOG_BT_FIELDS = _AUTO_LOG_FIELDS[:4] + ('status',) + _BT_RULE_FIELDS
 _AUTO_LOG_LOCK = threading.Lock()
 
 
@@ -670,19 +672,47 @@ def _short_gate_diag(exchange, side, ind):
     return result
 
 
-def _auto_log_extended(path):
+def _bt_rule_diag(exchange, side, row):
+    if exchange != 'binance' or side != 'short':
+        return {}
+    values = dict(row)
+    if '_auto_diag' in row:
+        values.update(zip(AUTO_DIAG_SNAPSHOT_FIELDS, row['_auto_diag']))
+    if not str(values.get('prediction_model') or '').startswith('binance_v3'):
+        return {}
+    missing, failed = [], []
+    # p_up 0.45는 클라이언트 참고값이다. 서버 cut과 같은 기준인지는 다음 회차에서 확인한다.
+    for name, limit in (('p_up', 0.45), ('mkt_r24', 2.302), ('model_atr_pct', 3.0), ('listing_days', 600)):
+        raw = values.get(name)
+        number = _f(raw, None)
+        if isinstance(raw, bool) or number is None or not isfinite(number):
+            missing.append('missing:' + name)
+        elif (number < limit if name == 'listing_days' else number > limit):
+            failed.append(name)
+    return {'bt_rule_pass': 'unknown' if missing else '0' if failed else '1',
+            'bt_rule_fail_reason': '|'.join(missing + failed),
+            'bt_exp4': values.get('exp4', ''),
+            'bt_verdict_source': values.get('verdict_source', ''),
+            'bt_model_ts': values.get('model_ts', '')}
+
+
+def _auto_log_version(path):
     """구버전과 공유하는 잠금이 없으므로 기존 로그를 교체하지 않고 헤더만 확인한다."""
     try:
         with open(path, 'rb') as source:
             header = source.readline()
         if not header:
-            return True
-        columns = next(csv.reader([header.decode('utf-8-sig')]), ())
-        return tuple(columns) == _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA
+            return 22
+        columns = tuple(next(csv.reader([header.decode('utf-8-sig')], strict=True), ()))
+        if columns == _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA + _BT_RULE_FIELDS:
+            return 22
+        if columns == _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA:
+            return 17
+        return 9
     except FileNotFoundError:
-        return True
+        return 22
     except (UnicodeError, csv.Error):
-        return False
+        return 9
 
 
 def _windows_auto_log_opener(path, flags):
@@ -4611,6 +4641,11 @@ class TradingClient:
                         diag.update(lev_requested=lev_requested, lev_applied=args[1])
             except Exception:
                 diag = {'sg_reason': 'diag_error'}
+            if is_mock and status in ('submitted', 'fail') and args:
+                try:
+                    diag.update(_bt_rule_diag(ex, side, rows_by_t.get(ticker, {})))
+                except Exception:
+                    diag.update(bt_rule_pass='error', bt_rule_fail_reason='')
             self._auto_log(ex, ticker, side, status, message, *args, diag=diag)
             if is_mock and AUTO_RESHADOW_ENABLED:
                 try:
@@ -5014,15 +5049,21 @@ class TradingClient:
             path = os.fspath(AUTO_ENTRY_LOG)
             mode = {'open_force': '잔고무시', 'open': '잔고내', 'close': '자동정리'}.get(action, '')
             row = (time.strftime('%Y-%m-%d %H:%M:%S'), ex, t, ptype, usd or '', lev or '', mode, status, msg)
-            locked = extended = False
+            locked = False
+            version = 9
             try:
                 try:
                     locked = _AUTO_LOG_LOCK.acquire(timeout=1)
-                    extended = locked and _auto_log_extended(path)
+                    # 잠금을 얻지 못하면 헤더를 읽지 않고 9열로 기록한다.
+                    if locked:
+                        version = _auto_log_version(path)
                 except Exception as e:
                     print(f"자동진입 기록 9열로 유지: {e}")
                 extra = tuple((diag or {}).get(field, '') for field in _AUTO_LOG_EXTRA)
-                if extended:
+                bt = tuple((diag or {}).get(key, '') for key in _BT_RULE_FIELDS)
+                if version == 22:
+                    _append_auto_log(path, _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA + _BT_RULE_FIELDS, row + extra + bt)
+                elif version == 17:
                     _append_auto_log(path, _AUTO_LOG_FIELDS + _AUTO_LOG_EXTRA, row + extra)
                 else:
                     _append_auto_log(path, _AUTO_LOG_FIELDS, row)
@@ -5031,6 +5072,12 @@ class TradingClient:
                         _append_auto_log(sidecar, _AUTO_LOG_SG_FIELDS, row[:4] + (status,) + extra)
                     except Exception as e:
                         print(f"자동진입 진단 별도 기록 실패: {e}")
+                if version != 22:
+                    try:
+                        sidecar = os.path.splitext(path)[0] + '.bt.csv'
+                        _append_auto_log(sidecar, _AUTO_LOG_BT_FIELDS, row[:4] + (status,) + bt)
+                    except Exception as e:
+                        print(f"백테스트 진단 별도 기록 실패: {e}")
             finally:
                 if locked:
                     _AUTO_LOG_LOCK.release()
