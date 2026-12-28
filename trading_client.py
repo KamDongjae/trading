@@ -83,6 +83,9 @@ RESULTS_FILE = os.path.join(SCRIPT_DIR, "server_results.csv")
 HISTORY_FILE = os.path.join(SCRIPT_DIR, "trade_history_usd.csv")  # 서버가 실제로 쓰는 파일명과 일치시킴(기존엔 이름이 달라서 청산기록이 항상 비어 보였음)
 AUTO_ENTRY_FILE = os.path.join(SCRIPT_DIR, "auto_entry.json")  # [2026-11-21 추가] 자동진입 체크박스 상태(기기별)
 AUTO_ENTRY_LOG = os.path.join(SCRIPT_DIR, "auto_entry_log.csv")  # 자동진입 기록
+AUTO_RESHADOW_ENABLED = True
+AUTO_RESHADOW_H = 72
+AUTO_RESHADOW_LOG = 'auto_entry_shadow.csv'
 AUTO_BT_GATE_LOG = 'auto_entry_bt_gate.csv'
 AUTO_BT_GATE_LOG_ENABLED = True  # 일반 자동진입 직전 바이낸스 숏 참고 기록만 켜고 끈다.
 AUTO_BT_GATE_CSV = 'auto_bt_gate_log.csv'
@@ -516,6 +519,66 @@ def _write_bt_gate_diag(rec):
                              'error', f'bt_gate_diag_error: {type(exc).__name__}')
         except Exception:
             print(f'bt_gate_diag_error: {type(exc).__name__}', file=sys.stderr)
+
+
+_RESHADOW_FIELDS = (
+    'ts_kst', 'exchange', 'ticker', 'side', 'verdict_ts', 'order_result',
+    'would_block', 'hours_since', 'last_loss_close_ts', 'last_loss_roi',
+)
+_reshadow_seen = set()
+_reshadow_lock = threading.Lock()
+
+
+def _reshadow_eval(now_ts, last_loss_close_ts, last_loss_roi):
+    ts = _f(last_loss_close_ts, None)
+    roi = _f(last_loss_roi, None)
+    if ts is None or roi is None or not isfinite(ts) or not isfinite(roi):
+        return 'unknown', None
+    hours = (now_ts - ts) / 3600
+    return ('true' if roi < 0 and 0 <= hours < AUTO_RESHADOW_H else 'false'), hours
+
+
+def _reshadow_last_loss(ex, ticker, liq_rows=(), hist_rows=()):
+    latest = (None, None)
+    for rows in (liq_rows, hist_rows):
+        for row in rows:
+            if not isinstance(row, dict) or row.get('exchange') != ex or row.get('ticker') != ticker:
+                continue
+            if row.get('entry_source') != 'auto' or row.get('type') not in ('청산', '강제청산', '강제청산(크로스)'):
+                continue
+            if row.get('funding_status') not in (None, '', 'ok'):
+                continue
+            roi = _f(row.get('pnl_rate_pct'), None)
+            if roi is None or not isfinite(roi) or roi >= 0:
+                continue
+            try:
+                ts = datetime.strptime(row.get('exit_time'), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone(timedelta(hours=9))).timestamp()
+            except (ValueError, TypeError, OverflowError, OSError):
+                continue
+            if latest[0] is None or ts > latest[0]:
+                latest = ts, roi
+    return latest
+
+
+def _reshadow_write(ex, ticker, side, status, row, liq_rows=(), hist_rows=()):
+    if not AUTO_RESHADOW_ENABLED:
+        return
+    now = datetime.now(timezone(timedelta(hours=9)))
+    raw = dict(zip(AUTO_DIAG_SNAPSHOT_FIELDS, row.get('_auto_diag', ())))
+    verdict_ts = str(row.get('verdict_ts') or row.get('signal_ts') or row.get('model_ts')
+                     or row.get('score_time') or raw.get('score_time') or '')
+    key = (ex, ticker, verdict_ts)
+    with _reshadow_lock:
+        if verdict_ts and key in _reshadow_seen:
+            return
+        ts, roi = _reshadow_last_loss(ex, ticker, liq_rows, hist_rows)
+        result, hours = _reshadow_eval(now.timestamp(), ts, roi)
+        path = os.path.join(os.path.dirname(AUTO_ENTRY_LOG), AUTO_RESHADOW_LOG)
+        _append_auto_log(path, _RESHADOW_FIELDS, (
+            now.strftime('%Y-%m-%d %H:%M:%S'), ex, ticker, side, verdict_ts, status, result, hours, ts, roi,
+        ))
+        if verdict_ts:
+            _reshadow_seen.add(key)
 
 
 _BT_GATE_RECORD_FIELDS = (
@@ -4523,6 +4586,18 @@ class TradingClient:
         return None
 
     def _submit_auto_signals(self, ex, new_signals, rows_by_t, *, source, decisions=None, is_mock=False):
+        liq_rows = hist_rows = ()
+        if is_mock and AUTO_RESHADOW_ENABLED:
+            try:
+                liq_rows = tuple(self._load_auto_liq(all_devices=True))
+            except Exception:
+                liq_rows = ()
+            try:
+                with open(HISTORY_FILE, encoding='utf-8-sig', newline='') as stream:
+                    hist_rows = tuple(csv.DictReader(stream))
+            except Exception:
+                hist_rows = ()
+
         def log(ticker, side, status, message, *args):
             diag = {}
             try:
@@ -4537,6 +4612,14 @@ class TradingClient:
             except Exception:
                 diag = {'sg_reason': 'diag_error'}
             self._auto_log(ex, ticker, side, status, message, *args, diag=diag)
+            if is_mock and AUTO_RESHADOW_ENABLED:
+                try:
+                    _reshadow_write(ex, ticker, side, status, rows_by_t.get(ticker, {}), liq_rows, hist_rows)
+                except Exception as error:
+                    try:
+                        self._auto_log(ex, ticker, side, 'warn', f'reshadow: {type(error).__name__}')
+                    except Exception:
+                        pass
             if decisions is not None:
                 decisions[ticker] = "주문 요청됨" if status == "submitted" else message
 
