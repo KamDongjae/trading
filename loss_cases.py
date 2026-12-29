@@ -201,6 +201,63 @@ def _account_match_coverage(account_index, trade_counts, source_records, matched
         "latest_backtest_entry_kst": latest.isoformat() if latest is not None else None}
 
 
+def _kst_time(value):
+    """Return a naive KST timestamp, treating naive inputs as KST."""
+    time = pd.Timestamp(value)
+    if time.tzinfo is not None:
+        time = time.tz_convert("Asia/Seoul").tz_localize(None)
+    return time
+
+
+def _near_hour_diag(coverage, records, trade_keys, account_index, matched_pairs):
+    """Diagnose +/-1h backtest-entry candidates for unmatched Binance records (display only)."""
+    diag = {"span_rule": "earliest-60m <= entry_kst <= latest+60m (inclusive)",
+            "checked_n": 0, "outside_span_n": 0, "one_candidate_n": 0,
+            "ambiguous_n": 0, "no_candidate_n": 0, "lag_minutes": [], "would_change_n": 0}
+    earliest = _kst_time(coverage["earliest_backtest_entry_kst"])
+    latest = _kst_time(coverage["latest_backtest_entry_kst"])
+    if pd.isna(earliest) or pd.isna(latest):
+        return {**diag, "span_unavailable": True}
+
+    window = pd.Timedelta(hours=1)
+    matched_accounts = {id(account) for _, account in matched_pairs}
+    matched_keys = {_account_key(case["entry_ts"], case["ticker"], case["side"])
+                    for case, _ in matched_pairs}
+    entries = {}
+    for index, (row, key) in enumerate(zip(records, trade_keys, strict=True)):
+        if key is not None and row.get("exchange", "binance") == "binance":
+            entries.setdefault(key[1:], []).append((index, _kst_time(row["entry_ts"])))
+
+    # Count every claim, including ambiguous records, before considering unique matches.
+    claims = Counter()
+    single_candidates = []
+    for key, accounts in account_index.items():
+        for account in accounts:
+            if id(account) in matched_accounts:
+                continue
+            entry = _kst_time(account["entry_time"])
+            if not earliest - window <= entry <= latest + window:
+                diag["outside_span_n"] += 1
+                continue
+            diag["checked_n"] += 1
+            candidates = [(index, entry - time) for index, time in entries.get(key[1:], ())
+                          if abs(entry - time) <= window]
+            claims.update(index for index, _ in candidates)
+            if not candidates:
+                diag["no_candidate_n"] += 1
+            elif len(candidates) > 1:
+                diag["ambiguous_n"] += 1
+            else:
+                index, lag = candidates[0]
+                single_candidates.append(index)
+                diag["lag_minutes"].append(lag / pd.Timedelta(minutes=1))
+
+    diag["one_candidate_n"] = len(single_candidates)
+    diag["would_change_n"] = sum(claims[index] == 1 and trade_keys[index] not in matched_keys
+                                 for index in single_candidates)
+    return diag
+
+
 def _account_model_mismatches(pairs, threshold_roi=-0.3, lev_model=5):
     """매칭된 계좌와 모델의 손익률을 백분율로 비교해 분류한다."""
     def finite(x):
@@ -653,6 +710,10 @@ def summarize_backtest(trades, preds, split, *, account_records=None, account_so
     coverage = _account_match_coverage(account_index, key_counts, len(accounts), len(matched))
     if account_source is not None:
         coverage["source"] = account_source
+    try:
+        coverage["near_hour_diag"] = _near_hour_diag(coverage, records, trade_keys, account_index, _mismatch_pairs)
+    except Exception as exc:
+        coverage["near_hour_diag"] = {"error": str(exc)}
     report = {**result, "legacy_group_counts": groups,
             "model_5x": {"method": ESTIMATE_METHOD, "n": len(records),
                          "adverse_48h_period": "진입 뒤 48개 1시간 봉 전체",
