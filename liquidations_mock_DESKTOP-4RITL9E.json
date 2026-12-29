@@ -97,5 +97,14 @@
   "pnl": -45.06,
   "type": "강제청산",
   "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "AIOT",
+  "side": "short",
+  "entry_time": "2026-12-27 21:06:21",
+  "exit_time": "2026-12-28 17:17:15",
+  "pnl": -90.06,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
  }
 ]
