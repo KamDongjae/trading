@@ -210,11 +210,11 @@ python data_collector.py
 - CVD는 실제 체결 데이터가 아니라 OHLCV 기반 추정치입니다.
 - "20일 박스"/"최근 3일" 같은 표현은 실제 일수가 아니라 **캔들 개수로 고정**되어 있어서, 기준봉(1h/2h/6h/12h)을 바꾸면 실제 기간도 같이 바뀝니다.
 - `grok_recommender.py`의 앙상블/백테스트/재보정 로직은 최근 추가된 기능으로, 장기간 실전 검증은 아직 안 됐습니다.
-## 3시간 주기 시뮬레이션 검토
+## 6시간 주기 시뮬레이션 검토
 
 자동진입 손실 개선안에는 점수 계산, 필터, 진입·청산 로직, 진단 기록의 코드 수정도 포함합니다. Claude와 GPT는 변경 범위와 검증 기준을 검토합니다. 합의된 코드 변경을 구현하고 확인하면 변경 파일을 즉시 커밋하고 원격 Git에 푸시합니다. 정기 검토 프로그램은 합의한 코드 개선안을 기록하며, 기존 자동 게시 경로는 검증된 컷과 진입식을 처리합니다.
 
-Windows 작업 스케줄러의 `TradingSimulationReview`는 로그인 상태에서 한국 시간 00:00, 03:00, 06:00, 09:00, 12:00, 15:00, 18:00, 21:00에 실행됩니다. 각 회차는 로컬 `history_binance/` 데이터로 Binance V3 숏 12개월 백테스트를 수행하고 `results/YYYY-MM-DD.json`의 `runs[run_id]`에 저장합니다. `run_id` 예시는 `2026-11-30T12:00+09:00`입니다. 회차 결과의 첫 후보가 해당 회차의 활성 전략입니다.
+Windows 작업 스케줄러의 `TradingSimulationReview`는 로그인 상태에서 한국 시간 00:00, 06:00, 12:00, 18:00에 실행됩니다. 각 회차는 로컬 `history_binance/` 데이터로 Binance V3 숏 12개월 백테스트를 수행하고 `results/YYYY-MM-DD.json`의 `runs[run_id]`에 저장합니다. `run_id` 예시는 `2026-11-30T12:00+09:00`입니다. 회차 결과의 첫 후보가 해당 회차의 활성 전략입니다.
 
 예약 백테스트는 `trading_server.py`에서 상장일 하한, ATR 상한, 숏 `exp4` 기준을 읽습니다. 결과에는 적용한 서버 설정과 후보별 반기 거래 수, 손익, 청산율, 최대 낙폭이 저장됩니다. 서버 설정이 바뀐 뒤의 첫 회차는 서버 `exp4` 값을 활성 기준으로 시작합니다.
 
@@ -228,8 +228,8 @@ Claude는 `cut` 외에 Python 숏 진입식을 제안할 수 있습니다. 실�
 
 검토 단계에는 인증된 `claude`와 `codex` CLI가 필요합니다. PATH 대신 사용자 환경 변수 `SIM_REVIEW_CLAUDE`, `SIM_REVIEW_CODEX`에 실행 파일의 절대 경로를 지정할 수 있습니다. 예약 작업은 `register_simulation_review.ps1`로 등록할 수 있습니다. 수동 실행은 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_simulation_review.ps1`을 사용하고, 결과만 생성하려면 뒤에 `--simulate-only`를 추가합니다. 실행 로그는 `results/review-YYYY-MM-DD.log`에 기록됩니다.
 
-### 대시보드와 Gmail 알림
+### 대시보드
 
-각 회차가 끝나면 `simulation_review.py`가 최근 30일 요약을 `reports/simulation_review/`의 `runs.json`, `candidates.json`, `decisions.json`에 씁니다. 이 파일은 `auto_git_push.bat`이 GitHub에 올립니다. Claude 클라우드 예약 작업이 한국시간 02:40부터 3시간마다 이 파일을 읽어 claude.ai 대시보드를 갱신합니다. 새 회차가 있으면 `simulation_mail_summary.py`가 만든 요약을 Gmail로 보냅니다. 대시보드 페이지 원본은 `reports/simulation_review/dashboard_index.html`입니다.
+각 회차가 끝나면 `simulation_review.py`가 최근 30일 요약을 `reports/simulation_review/`의 `runs.json`, `candidates.json`, `decisions.json`에 씁니다. 이 파일은 `auto_git_push.bat`이 GitHub에 올립니다. Claude 클라우드 예약 작업이 한국시간 02:40, 08:40, 14:40, 20:40(6시간마다)에 이 파일을 읽어 claude.ai 대시보드를 갱신합니다. 대시보드 페이지 원본은 `reports/simulation_review/dashboard_index.html`입니다.
 
 주기를 바꾼 뒤에는 PC에서 `register_simulation_review.ps1`을 다시 실행해야 작업 스케줄러에 반영됩니다.
