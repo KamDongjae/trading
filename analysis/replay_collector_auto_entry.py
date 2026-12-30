@@ -13,6 +13,8 @@ import pandas as pd
 
 from train_binance_collector_weights import ROOT, fit, make_features
 from score_entry_context import FEE, SLIP, new_entry_signals
+sys.path.append(str(ROOT))  # [2026-12-30] data_paths: C:+D:\trading_data 둘 다 찾기
+from data_paths import big_glob, big_path  # noqa: E402
 
 sys.path.insert(0, str(ROOT))
 from sizing_rule import run as size_order
@@ -34,7 +36,7 @@ def read_market(exchange, cutoff):
         "upbit": "claude_view/upbit_market_log_??????.csv",
     }
     rows = pd.concat([pd.read_csv(path, usecols=lambda c: c in FIELDS, low_memory=False)
-                      for path in sorted(ROOT.glob(patterns[exchange]))], ignore_index=True)
+                      for path in big_glob(patterns[exchange], ROOT)], ignore_index=True)
     rows.timestamp = pd.to_datetime(rows.timestamp)
     if "interval" in rows:
         rows = rows[rows.interval.eq("1h")]
@@ -359,7 +361,7 @@ def main():
         parser.error("Replay currently supports the recorded rule sizing mode.")
     forecast = []
     if args.shadow:
-        files = sorted(ROOT.glob("binance_short_filter_shadow_??????.csv"))
+        files = big_glob("binance_short_filter_shadow_??????.csv", ROOT)
         if not files:
             parser.error("No live shadow logs are available yet.")
         shadow = pd.concat([pd.read_csv(p, usecols=["timestamp", "ticker", "short_percentile",

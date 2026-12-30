@@ -8,8 +8,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.environ.get('TS_DIR', ROOT))
 import trading_server as srv
+from data_paths import BIG_DATA_DIR  # [2026-12-30] D:\trading_data 도 찾기
 
-pats = sys.argv[1:] or [os.path.join(ROOT, 'market_data_log_binance_2026*.csv')]
+pats = sys.argv[1:] or [os.path.join(ROOT, 'market_data_log_binance_20[0-9][0-9]*.csv'),
+                        os.path.join(str(BIG_DATA_DIR), 'market_data_log_binance_20[0-9][0-9]*.csv')]
 # backfill/phone 파일은 같은 시각 다른 가격이 섞여 미래수익률이 오염되므로 제외
 files = [f for p in pats for f in sorted(glob.glob(p)) if 'backfill' not in f and 'phone' not in f]
 d = pd.concat([pd.read_csv(f, low_memory=False) for f in files])

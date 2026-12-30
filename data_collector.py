@@ -46,6 +46,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 import trading_server as srv  # noqa: E402  (trading_server.py를 같은 폴더에 둬야 함)
+from data_paths import big_write_path  # noqa: E402  [2026-12-30] 큰 월별 바이낸스 CSV → D:\trading_data
 
 COLLECT_INTERVAL_SEC = 300
 CANDLE_INTERVAL_OVERRIDE = None  # 예: "1h" / "2h" / "6h" / "12h"
@@ -498,7 +499,7 @@ def _append_binance_score_diagnostics(ts, results, before_filter, diagnostics):
         for i, row in enumerate(sorted(eligible, key=lambda r: (direction * r[field], r["ticker"])), 1):
             row[rank] = i
     month = ts[:7].replace("-", "")
-    path = os.path.join(SCRIPT_DIR, f"binance_score_diagnostics_v2_{month}.csv")
+    path = big_write_path(f"binance_score_diagnostics_v2_{month}.csv")
     with open(path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=BINANCE_SCORE_DIAGNOSTIC_HEADER)
         if f.tell() == 0:
@@ -536,7 +537,7 @@ def _append_binance_short_filter_shadow(ts, results):
     percentiles = pd.Series(-estimate).rank(pct=True)
     model_id = hashlib.sha256(model_data).hexdigest()[:12]
     month = ts[:7].replace("-", "")
-    path = os.path.join(SCRIPT_DIR, f"binance_short_filter_shadow_{month}.csv")
+    path = big_write_path(f"binance_short_filter_shadow_{month}.csv")
     with open(path, "a", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         if stream.tell() == 0:
@@ -617,7 +618,7 @@ def collect_binance_once():
             _append_binance_short_filter_shadow(ts, results)
         except Exception as e:
             print(f"⚠️ 바이낸스 숏 필터 비교 로그 저장 실패: {e}")
-    path = os.path.join(SCRIPT_DIR, f"market_data_log_binance_{datetime.now():%Y%m}.csv")
+    path = big_write_path(f"market_data_log_binance_{datetime.now():%Y%m}.csv")
     new = not os.path.exists(path)
     try:
         with open(path, "a", newline="", encoding="utf-8") as f:

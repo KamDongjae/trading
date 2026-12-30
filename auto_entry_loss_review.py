@@ -4,6 +4,7 @@ import csv
 from datetime import datetime, timedelta
 import math
 from pathlib import Path
+from data_paths import big_glob  # [2026-12-30] C:+D:\trading_data 둘 다 찾기
 
 
 DOCUMENTS = Path("C:/storage/emulated/0/Documents")
@@ -199,7 +200,7 @@ def attach_entry_features(root, samples):
                 by_ticker.setdefault(case["ticker"], []).append((case, entered - timedelta(minutes=10), entered))
     if not by_ticker:
         return
-    for path in sorted(root.glob("binance_score_diagnostics_v2_*.csv")):
+    for path in big_glob("binance_score_diagnostics_v2_*.csv", root):
         try:
             stream = path.open(encoding="utf-8-sig", newline="")
         except FileNotFoundError:

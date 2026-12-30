@@ -13,6 +13,9 @@ from score_entry_directional_model_audit import CONTEXT, same_count
 from score_entry_net_policy_audit import EXCHANGES, ROOT, TARGET, kst_now, observed_target, score_win_order
 from score_entry_policy_stability_audit import START, choose_scores, policy_report
 from score_entry_relative_cut_audit import nonoverlapping_entries
+import sys  # noqa: E402
+sys.path.append(str(ROOT))  # [2026-12-30] data_paths: C:+D:\trading_data 둘 다 찾기
+from data_paths import big_glob, big_path  # noqa: E402
 from score_entry_signals import read_market
 from simulation_review import write_json
 
@@ -22,7 +25,7 @@ EVENT = ["timestamp", "ticker", "verdict"]
 
 def diagnostics_until(observed):
     chunks = []
-    for path in sorted(ROOT.glob("binance_score_diagnostics_v2_*.csv")):
+    for path in big_glob("binance_score_diagnostics_v2_*.csv", ROOT):
         # Read a fixed prefix and drop any final line the collector has not completed.
         complete, _, _ = path.read_bytes().rpartition(b"\n")
         frame = pd.read_csv(BytesIO(complete), usecols=hourly.DIAGNOSTIC_FIELDS, low_memory=False)

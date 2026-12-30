@@ -17,6 +17,9 @@ from score_entry_binance_state_pause_shadow import readback as pause_readback
 from score_entry_context import five_regimes, prefill_opportunities
 from score_entry_context_calibration import offsets
 from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, observed_target, score_win_order, shadow_revision_history
+import sys  # noqa: E402
+sys.path.append(str(ROOT))  # [2026-12-30] data_paths: C:+D:\trading_data 둘 다 찾기
+from data_paths import big_glob, big_path  # noqa: E402
 from score_entry_policy_shadow import connect, save_and_settle, start_recording
 from score_entry_relative_cut_audit import nonoverlapping_entries
 from score_entry_relative_strength import relative_features
@@ -43,7 +46,7 @@ def normalize_diagnostics(rows):
 def diagnostics_tail(observed, window):
     frames = []
     for month in pd.period_range(observed - window, observed, freq="M"):
-        path = ROOT / f"binance_score_diagnostics_v2_{month.strftime('%Y%m')}.csv"
+        path = big_path(f"binance_score_diagnostics_v2_{month.strftime('%Y%m')}.csv", ROOT)
         if not path.is_file():
             continue
         with path.open("rb") as file:

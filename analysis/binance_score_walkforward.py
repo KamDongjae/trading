@@ -13,6 +13,8 @@ from sklearn.preprocessing import StandardScaler
 from score_entry_context import five_regimes, new_entry_signals
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT))  # [2026-12-30] data_paths: C:+D:\trading_data 둘 다 찾기
+from data_paths import big_glob, big_path  # noqa: E402
 FEATURES = "long_score short_score atr_pct vol_z cvd_1h rsi rsi_delta bb_percent ls_ratio oi_change_pct funding chg_30m_pct ema_gap trend".split()
 REPLACEMENT_FEATURES = [name for name in FEATURES if name not in ("long_score", "short_score")]
 PAST_RETURN_HOURS = (1, 4, 24)
@@ -31,7 +33,7 @@ def load_data(as_of, exchange="binance", include_pending=False, include_past_ret
     }[exchange]
     aliases = {"cvd_diff": "cvd_1h", "chg_30m": "chg_30m_pct"} if exchange == "upbit" else {}
     fields = columns | {price_column} | aliases.keys()
-    paths = sorted(ROOT.glob(pattern))
+    paths = big_glob(pattern, ROOT)
     market = pd.concat([pd.read_csv(p, usecols=lambda col: col in fields, low_memory=False) for p in paths])
     market = market.rename(columns={source: dest for source, dest in aliases.items() if dest not in market})
     market["quote_price"] = market[price_column]
@@ -83,8 +85,8 @@ def load_data(as_of, exchange="binance", include_pending=False, include_past_ret
     for floor, name in ((0.20, "ema_020"), (0.50, "ema_050")):
         data[name] = -data.ema_gap / valid_atr.clip(lower=floor)
     data["v3_short"] = -data.exp4
-    diagnostics = sorted(ROOT.glob("binance_score_diagnostics_??????.csv"))
-    diagnostics += sorted(ROOT.glob("binance_score_diagnostics_v2_??????.csv"))
+    diagnostics = big_glob("binance_score_diagnostics_??????.csv", ROOT)
+    diagnostics += big_glob("binance_score_diagnostics_v2_??????.csv", ROOT)
     data["exp4_krw"] = np.nan
     if diagnostics and exchange == "binance":
         krw = pd.concat([pd.read_csv(p, usecols=["timestamp", "ticker", "exp4_krw"])

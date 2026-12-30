@@ -13,6 +13,9 @@ from score_entry_context import five_regimes, new_entry_signals, prefill_opportu
 from score_entry_context_calibration import BITHUMB_CONTEXT_TRIAL
 from score_entry_coverage_shadow import readback as coverage_readback
 from score_entry_net_policy_audit import HORIZON, ROOT, TARGET, kst_now, shadow_revision_history
+import sys  # noqa: E402
+sys.path.append(str(ROOT))  # [2026-12-30] data_paths: C:+D:\trading_data 둘 다 찾기
+from data_paths import big_glob, big_path  # noqa: E402
 from score_entry_opportunity_audit import (
     BITHUMB_BUNDLE, LEGACY_BITHUMB_SCORE_RECIPE, bithumb_score_recipe, blend_movement, magnitude_features,
 )
@@ -58,7 +61,7 @@ def recent_market(now, venue="binance"):
     cutoff = now - LOOKBACK
     months = pd.period_range(cutoff, now, freq="M")
     if venue == "binance":
-        files = [ROOT / f"market_data_log_binance_{month.strftime('%Y%m')}.csv" for month in months]
+        files = [big_path(f"market_data_log_binance_{month.strftime('%Y%m')}.csv", ROOT) for month in months]
     elif venue == "upbit":
         files = [ROOT / "claude_view" / f"upbit_market_log_{month.strftime('%Y%m')}.csv" for month in months]
     else:
