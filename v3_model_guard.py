@@ -95,13 +95,52 @@ def _file_lock(path):
         yield
 
 
+def _valid_schedule_time(value, now):
+    # Reject malformed/future metadata; keep the legacy mtime fallback.
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if np.isfinite(value) and 0 < value <= now else None
+
+
+def _candidate_completed_ts(path, now):
+    try:
+        manifest = json.loads(path.read_text(encoding='utf-8'))
+        if manifest.get('status') != STAGED or manifest.get('profile') != 'binance_v3':
+            return None
+        stamp = pd.Timestamp(manifest['completed_at_utc'])
+        if stamp.tzinfo is None:
+            return None
+        return _valid_schedule_time(stamp.timestamp(), now)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+
+
+def _active_trained_ts(lite_path, now):
+    # The JSON is metadata only: do not load or unpickle the active model.
+    try:
+        lite = json.loads(lite_path.read_text(encoding='utf-8'))
+        if lite.get('profile') != 'binance_v3':
+            return None
+        return _valid_schedule_time(lite.get('trained_ts'), now)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def candidate_due(model_path):
     root = _root(model_path)
     now = time.time()
+    interval = pm.V3_RETRAIN_HOURS * 3600
     candidates = [path for path in root.glob('*/candidate_manifest.json') if not path.parent.name.startswith('.')]
     for path in candidates:
         try:
-            if now - path.stat().st_mtime < pm.V3_RETRAIN_HOURS * 3600:
+            completed = _candidate_completed_ts(path, now)
+            if completed is None:
+                completed = path.stat().st_mtime
+            if now - completed < interval:
                 return False
         except FileNotFoundError:
             continue
@@ -113,9 +152,14 @@ def candidate_due(model_path):
             return state['next_attempt_ts'] <= now
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    for path in (Path(model_path), Path(pm._paths('binance_v3')[1])):
+    lite_path = Path(pm._paths('binance_v3')[1])
+    trained = _active_trained_ts(lite_path, now)
+    if trained is not None:
+        return now - trained >= interval
+    # Legacy/corrupt/missing metadata: preserve old file-age policy.
+    for path in (Path(model_path), lite_path):
         try:
-            if now - path.stat().st_mtime < pm.V3_RETRAIN_HOURS * 3600:
+            if now - path.stat().st_mtime < interval:
                 return False
         except FileNotFoundError:
             continue
