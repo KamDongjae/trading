@@ -140,22 +140,43 @@ def download_klines(sym, coin, onboard_ms, start_ms, now_ms):
 def download_funding(sym, coin, start_ms, now_ms):
     path = os.path.join(OUT_DIR, f"binance_{coin}_funding.csv")
     last = last_ts_ms(path)
-    t = (last + 1) if last else start_ms
+    # CSV timestamps have whole-second precision. Resume at the next
+    # second, not +1ms, or a fundingTime such as xx:00:00.004 repeats.
+    t = (last + 1000) if last is not None else start_ms
+    last_second = last
+    last_payload = None
     n = 0
     while t < now_ms:
         time.sleep(FUNDING_INTERVAL_SEC)
         data = get("/fapi/v1/fundingRate", {"symbol": sym, "startTime": t, "limit": 1000})
-        if data is None:
+        if data is None or not isinstance(data, list):
             return n, "fail"
         if not data:
             break
+        try:
+            times = [int(d["fundingTime"]) for d in data]
+        except (KeyError, TypeError, ValueError):
+            log(f"펀딩 시각 형식 오류: {sym}")
+            return n, "fail"
+        if any(a > b for a, b in zip(times, times[1:])) or times[-1] + 1 <= t:
+            log(f"펀딩 페이지 순서/진행 오류: {sym}")
+            return n, "fail"
         rows = []
-        for d in data:
-            kst, utc = fmt_ts(int(d["fundingTime"]))
-            rows.append([kst, utc, d.get("fundingRate"), d.get("markPrice", "")])
-        append_rows(path, ["ts_kst", "ts_utc", "funding_rate", "mark_price"], rows)
-        n += len(rows)
-        t = int(data[-1]["fundingTime"]) + 1
+        for d, ms in zip(data, times):
+            stored_second = ms // 1000 * 1000
+            payload = (d.get("fundingRate"), d.get("markPrice", ""))
+            if last_second is not None and stored_second <= last_second:
+                if stored_second == last_second and last_payload is not None and payload != last_payload:
+                    log(f"펀딩 동일 초 값 충돌: {sym} {stored_second}")
+                    return n, "fail"
+                continue
+            kst, utc = fmt_ts(ms)
+            rows.append([kst, utc, *payload])
+            last_second, last_payload = stored_second, payload
+        if rows:
+            append_rows(path, ["ts_kst", "ts_utc", "funding_rate", "mark_price"], rows)
+            n += len(rows)
+        t = times[-1] + 1
         if len(data) < 1000:
             break
     return n, "ok"
