@@ -449,6 +449,83 @@ BINANCE_SCORE_DIAGNOSTIC_HEADER = [
 ]
 
 
+# Separate monthly full-batch sidecar; do not change existing CSV schemas.
+_SCORE_STRENGTH_FIELDS = [
+    "relative_forecast_4h_pct", "score_scale_pct",
+] + [
+    f"{side}_{field}" for side in ("long", "short") for field in (
+        "raw_points_signed", "strength_uncapped", "score_pre_adjustment",
+        "floor_clipped", "ceiling_clipped", "zero_saturated",
+        "hundred_saturated", "adjustment_points",
+    )
+]
+_SCORE_STRENGTH_TIE_FIELDS = [
+    f"{side}_{field}" for side in ("long", "short") for field in (
+        "tie_count", "rank_low", "rank_high", "top3_boundary_tie",
+    )
+]
+BINANCE_SCORE_STRENGTH_HEADER = [
+    "timestamp", "ticker", "long_score", "short_score", "verdict",
+    "candidate_count", "diag_available",
+] + _SCORE_STRENGTH_FIELDS + _SCORE_STRENGTH_TIE_FIELDS
+
+
+def _append_binance_score_strength_diagnostics(ts, results):
+    """Observe final-score tie groups across the whole batch without mutation."""
+    def score(row, side):
+        try:
+            v = float(row.get(f"{side}_score"))
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    groups = {}
+    for side in ("long", "short"):
+        counts = {}
+        for r in results:
+            v = score(r, side)
+            if v is not None:
+                counts[v] = counts.get(v, 0) + 1
+        rank = 1
+        group = {}
+        for v in sorted(counts, reverse=True):
+            n = counts[v]
+            group[v] = (n, rank, rank + n - 1)
+            rank += n
+        groups[side] = group
+
+    rows = []
+    for r in results:
+        diag = r.get("_score_strength_diag")
+        available = isinstance(diag, dict) and all(k in diag for k in _SCORE_STRENGTH_FIELDS)
+        row = {"timestamp": ts, "ticker": r.get("ticker", ""),
+               "long_score": r.get("long_score"), "short_score": r.get("short_score"),
+               "verdict": r.get("verdict", ""), "candidate_count": len(results),
+               "diag_available": int(available)}
+        if available:
+            row.update({k: diag[k] for k in _SCORE_STRENGTH_FIELDS})
+        for side in ("long", "short"):
+            ties = groups[side].get(score(r, side))
+            if ties is not None:
+                n, lo, hi = ties
+                row.update({f"{side}_tie_count": n, f"{side}_rank_low": lo,
+                            f"{side}_rank_high": hi,
+                            f"{side}_top3_boundary_tie": int(n > 1 and lo <= 3 <= hi)})
+        rows.append(row)
+    month = ts[:7].replace("-", "")
+    path = big_write_path(f"binance_score_strength_diagnostics_v1_{month}.csv")
+    # Fail closed if an unrelated file already occupies this new sidecar path.
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, "r", newline="", encoding="utf-8") as f:
+            if next(csv.reader(f), None) != BINANCE_SCORE_STRENGTH_HEADER:
+                raise ValueError("score strength diagnostic header mismatch")
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=BINANCE_SCORE_STRENGTH_HEADER)
+        if f.tell() == 0:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
 def _append_binance_score_diagnostics(ts, results, before_filter, diagnostics):
     profile = srv._pm_profile("binance")
     long_profile = "krw" if srv.BINANCE_LONG_MODEL == "krw" else profile
@@ -637,6 +714,11 @@ def collect_binance_once():
             print(f"📌 바이낸스 새 진입 신호 {n}건 → {os.path.basename(BINANCE_SIGNAL_LOG_CSV)}")
     except Exception as e:
         print(f"⚠️ 바이낸스 신호 추적 실패: {e}")
+    # Independent sidecar after existing market-log and signal-tracker writes.
+    try:
+        _append_binance_score_strength_diagnostics(ts, results)
+    except Exception as e:
+        print(f"⚠️ 바이낸스 점수 강도 진단 로그 저장 실패: {e}")
     print(f"[{ts}] 바이낸스 {len(results)}개 저장 (레짐 {srv.current_market_regime_binance})")
     return len(results)
 

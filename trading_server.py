@@ -1674,6 +1674,33 @@ def _reversion_score(pred, sign):
     return int(max(0, min(100, round(sign * pred / REVERSION_SCORE_SCALE * 100))))
 
 
+def _reversion_strength_diagnostics(rsi, bb_percent, rsi_delta, price, ema20, ema60,
+                                    atr_pct, recent_pct, long_score, short_score):
+    """Logging only: unrounded 4h RELATIVE forecast and uncapped points.
+    These fields are not probabilities, entry thresholds, or replacement scores.
+    """
+    pred = predict_reversion_return(rsi, bb_percent, rsi_delta, price, ema20, ema60,
+                                    atr_pct, recent_pct)
+    if not math.isfinite(pred):
+        return {}
+    diag = {"relative_forecast_4h_pct": pred, "score_scale_pct": REVERSION_SCORE_SCALE}
+    for side, sign, final_score in (("long", 1, long_score), ("short", -1, short_score)):
+        raw = sign * pred / REVERSION_SCORE_SCALE * 100
+        rounded = round(raw)
+        pre = _reversion_score(pred, sign)
+        diag.update({
+            f"{side}_raw_points_signed": raw,
+            f"{side}_strength_uncapped": max(0.0, raw),
+            f"{side}_score_pre_adjustment": pre,
+            f"{side}_floor_clipped": int(rounded < 0),
+            f"{side}_ceiling_clipped": int(rounded > 100),
+            f"{side}_zero_saturated": int(pre == 0),
+            f"{side}_hundred_saturated": int(pre == 100),
+            f"{side}_adjustment_points": int(final_score) - pre,
+        })
+    return diag
+
+
 def calculate_long_score(rsi, bb_percent, cvd_diff, vol_window_sum, ls_ratio, oi_change_pct, chg_30m,
                           price_chg, extension_pct, vol_z=0.0, rsi_delta=0.0,
                           atr_pct=0.0, ema20=None, ema60=None, oi_notional_usd=None,
@@ -5452,6 +5479,13 @@ def _process_ticker_binance_raw(ticker):
         max_lev, liq_risk = calc_liq_risk(atr_pct, current_price, ema20, ls_ratio if ls_ratio is not None else 1.0)
         liq_risk = "|".join(f for f in str(liq_risk or "").split("|") if f and f != "NOFUT")  # 바이낸스 탭은 전부 선물 있음
         short_score = apply_short_risk_cap(short_score, liq_risk)
+        # Observation only: never feed into score, verdict, filters or order logic.
+        try:
+            _score_strength_diag = _reversion_strength_diagnostics(
+                rsi_val, bb_percent, rsi_delta, current_price, ema20, ema60,
+                atr_pct, recent_pct, long_score, short_score)
+        except Exception:
+            _score_strength_diag = {}
         components = {
             "ema_l": score_ema_trend(current_price, ema20, ema60, ema120, 'long', ema20_slope_pct),
             "ema_s": score_ema_trend(current_price, ema20, ema60, ema120, 'short', ema20_slope_pct),
@@ -5468,6 +5502,7 @@ def _process_ticker_binance_raw(ticker):
         return {
             "ticker": ticker, "exchange": "binance", "price": current_price, "price_usd": price_usd,
             "long_score": int(long_score), "short_score": int(short_score),
+            "_score_strength_diag": _score_strength_diag,
             "prepump_score": int(prepump_score), "preshort_score": int(preshort_score),
             "rsi": round(float(latest['RSI']), 1), "rsi_delta": round(rsi_delta, 1), "vol_z": round(vz, 1),
             "bb_percent": round(bb_percent, 1), "cvd": round(cvd_value, 2), "cvd_diff": round(cvd_diff, 2),

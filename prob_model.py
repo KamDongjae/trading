@@ -585,6 +585,10 @@ def predict(results, key='_pmf', profile='krw', eligible_tickers=None):
     )
     for row in results:
         row['prediction_model'] = model_id
+        # Diagnostic aliases only: legacy exp4 is relative, not absolute.
+        row['exp4_target'] = 'relative_ref_4h_pct'
+        row['exp4_relative_pct'] = None
+        row['exp4_absolute_pct'] = None
     if not obj:
         for r in results:
             r['p_up'] = None
@@ -620,6 +624,7 @@ def predict(results, key='_pmf', profile='krw', eligible_tickers=None):
             r['p_up'] = round(float(v), 3) if v is not None else None
             e4 = em.get(r.get('ticker'))
             r['exp4'] = round(float(e4), 3) if e4 is not None else None
+            r['exp4_relative_pct'] = r['exp4']
             n += v is not None
         return n
     except Exception as e:
@@ -627,6 +632,7 @@ def predict(results, key='_pmf', profile='krw', eligible_tickers=None):
         for r in results:
             r['p_up'] = None
             r['exp4'] = None
+            r['exp4_relative_pct'] = None
         return 0
 
 
