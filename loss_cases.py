@@ -50,7 +50,8 @@ def with_5x(trades, *, model=False):
     t = trades.copy()
     price_ret = (t["roi"] + LEV3_COST) / 3.0          # 숏 기준 가격수익(3배 비청산 거래)
     roi5 = LEV5 * price_ret - LEV5_COST
-    liq5 = t["liq"].astype(bool) | (t["max_adverse_pct"] / 100.0 >= LIQ5_MOVE)
+    liq = t.get("liq", pd.Series(False, index=t.index)).astype(bool)
+    liq5 = liq | (t["max_adverse_pct"] / 100.0 >= LIQ5_MOVE)
     t["roi5"] = np.where(liq5, -0.9, roi5)
     t["liq5"] = liq5
     t["pnl5"] = t["roi5"] * t["amount"]
@@ -459,7 +460,7 @@ def stop_sim(trades, stops=(0.10, 0.12, 0.15), lev=3, *, split=None):
     h2 = timestamps.ge(split)
     amounts = frame.get("amount", pd.Series(dtype=float)).to_numpy()
     old = frame.get("pnl", pd.Series(dtype=float)).to_numpy()
-    liq = frame.get("liq", pd.Series(dtype=bool)).fillna(False).astype(bool).to_numpy()
+    liq = frame.get("liq", pd.Series(False, index=frame.index)).fillna(False).astype(bool).to_numpy()
     cost = np.asarray(costs)
     original_pnl, original_liq = float(old.sum()), int(liq.sum())
     known = np.asarray([move is not None for move in before], dtype=bool)
@@ -754,6 +755,21 @@ assert _half_sign(1, 2) == "consistent_pos"
 assert _half_sign(0, 1) == "zero_or_missing"
 
 
+# 새 청산율 열은 결측을 비청산으로 집계하며, 기존 with_5x(결측=청산)와 기준이 다름
+def _filter_risk(trades):
+    if trades.empty:
+        return None, None
+    time_col = "entry_ts" if "entry_ts" in trades else "ts"
+    ordered = trades.sort_values(time_col, kind="stable")
+    equity = ordered["pnl"].cumsum()
+    peak = equity.cummax().clip(lower=0)
+    dd3 = float((peak - equity).max())
+    liqp = None
+    if "liq" in trades:
+        liqp = float(trades["liq"].fillna(False).astype(bool).mean() * 100)
+    return dd3, liqp
+
+
 def summarize(trades, preds, split, top=12):
     """trades: run_side_exit 결과, preds: ts·ticker·특성 열이 있는 예측 표."""
     if trades is None or trades.empty:
@@ -793,6 +809,7 @@ def summarize(trades, preds, split, top=12):
     buckets = {}
     filters = []
     base_pnl3 = float(t["pnl"].sum())
+    base_dd3, base_liqp = _filter_risk(t)
     for c in feats:
         s = t[c].astype(float)
         if s.notna().sum() < 10 or s.nunique() < 5:
@@ -810,12 +827,16 @@ def summarize(trades, preds, split, top=12):
         buckets[c] = rows
         for edge in edges:
             for op, mask in ((">", s > edge), ("<", s < edge)):
-                removed = t[mask.fillna(False)]
+                excluded = mask.fillna(False)
+                removed = t[excluded]
                 if len(removed) < max(5, 0.05 * len(t)) or len(removed) > 0.5 * len(t):
                     continue
                 keep_op = "<=" if op == ">" else ">="
                 h1_change = _num(-removed.loc[removed["ts"] < split, "pnl"].sum(), 2)
                 h2_change = _num(-removed.loc[removed["ts"] >= split, "pnl"].sum(), 2)
+                kept = t[~excluded]
+                # 사전 선별용 근사이며 최종 판정은 rule_trial 실측을 따른다.
+                dd3, liqp = _filter_risk(kept)
                 filters.append({
                     "exclude": f"{c} {op} {edge:.4g}", "rule": f"({c} {keep_op} {edge:.4g})",
                     "removed_n": int(len(removed)), "removed_loss_n": int(removed["loss"].sum()),
@@ -826,6 +847,9 @@ def summarize(trades, preds, split, top=12):
                     "h1_pnl3_change": h1_change,
                     "h2_pnl3_change": h2_change,
                     "half_sign": _half_sign(h1_change, h2_change),
+                    "kept_n": int(len(kept)),
+                    "dd3_change": _num(dd3 - base_dd3, 2) if dd3 is not None else None,
+                    "liqp_change": _num(liqp - base_liqp, 2) if liqp is not None else None,
                 })
     base_rate = t["loss"].mean() if len(t) else 0
     filters = [f for f in filters if (f["removed_loss_rate_pct"] or 0) > base_rate * 100]
