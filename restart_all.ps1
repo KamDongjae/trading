@@ -1,4 +1,4 @@
-# 서버, 클라이언트, 수집기를 종료하고 새 코드로 다시 켠다.
+﻿# 서버, 클라이언트, 수집기를 종료하고 새 코드로 다시 켠다.
 param([switch]$KeepClient)
 
 $ErrorActionPreference = 'Stop'
