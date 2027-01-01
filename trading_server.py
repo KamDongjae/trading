@@ -133,6 +133,11 @@ except NameError:
 # 어떤 파일관리자로든, PC에 USB로 연결해서든 바로 찾을 수 있게 한다.
 # (termux-setup-storage로 저장소 권한을 먼저 허용해야 함)
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
+_WINDOWS_PAPER_STATE = None
+if os.name == "nt":
+    from paper_state_paths import windows_paper_root
+    _WINDOWS_PAPER_STATE = windows_paper_root()
+    _ANDROID_PUBLIC_DIR = _WINDOWS_PAPER_STATE[0]
 # [2026-12-15 점검 수정] 테스트 파일 이름을 프로세스마다 다르게 + 5번 재시도.
 #   서버와 수집기가 거의 동시에 켜질 때 같은 '.write_test'를 서로 열고 지우다 실패하면
 #   대체 경로(trading 폴더)로 빠져 빈 계좌($10,000)로 도는 문제(12/15 17:37 재시작) 방지.
@@ -154,6 +159,8 @@ try:
     SCRIPT_DIR = _ANDROID_PUBLIC_DIR
     print(f"✅ 데이터 저장 위치: {SCRIPT_DIR} (공용 저장소)")
 except Exception:
+    if _WINDOWS_PAPER_STATE and _WINDOWS_PAPER_STATE[1]:
+        raise
     # 권한이 없거나 안드로이드가 아닌 환경(Windows/Mac/일반 Linux)이면
     # 기존 방식(스크립트 폴더 또는 cwd)으로 그대로 폴백한다.
     SCRIPT_DIR = _fallback_dir
@@ -7459,7 +7466,9 @@ if __name__ == "__main__":
     print("=" * 50)
 
     _recover_position_reset()
-    load_from_csv()
+    _loaded_paper = load_from_csv()
+    if _WINDOWS_PAPER_STATE and _WINDOWS_PAPER_STATE[1] and not _loaded_paper:
+        raise SystemExit("Configured paper account could not be loaded; refusing to initialize")
     load_history_csv()
     migrate_signal_log_schema()
 

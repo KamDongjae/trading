@@ -7,7 +7,9 @@ from pathlib import Path
 from data_paths import big_glob  # [2026-12-30] C:+D:\trading_data 둘 다 찾기
 
 
-DOCUMENTS = Path("C:/storage/emulated/0/Documents")
+from paper_state_paths import windows_paper_root
+_WINDOWS_PAPER_STATE = windows_paper_root()
+DOCUMENTS = Path(_WINDOWS_PAPER_STATE[0] if _WINDOWS_PAPER_STATE else "C:/storage/emulated/0/Documents")
 FEATURES = ("long_score", "short_score", "p_up", "exp4", "p_up_krw", "exp4_krw",
             "ema20_gap_atr", "listing_days", "model_atr_pct", "r168",
             "regime_4h_ret", "regime_24h_ret", "short_cut_applied", "model_trained_at")

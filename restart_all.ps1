@@ -1,4 +1,4 @@
-﻿# 서버, 클라이언트, 수집기를 종료하고 새 코드로 다시 켠다.
+# 서버, 클라이언트, 수집기를 종료하고 새 코드로 다시 켠다.
 param([switch]$KeepClient)
 
 $ErrorActionPreference = 'Stop'
@@ -7,7 +7,9 @@ $python = (Get-Command python.exe -CommandType Application | Select-Object -Firs
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUNBUFFERED = '1'
 Remove-Item Env:PYRAMIDE_BAT -ErrorAction SilentlyContinue
-$data = 'C:\storage\emulated\0\Documents\simulation_data_usd.csv'
+$paperRoot = (& python.exe -B (Join-Path $PSScriptRoot 'paper_state_paths.py'))
+if ($LASTEXITCODE -ne 0 -or -not $paperRoot) { throw 'Paper state root unavailable; refusing restart' }
+$data = Join-Path $paperRoot 'simulation_data_usd.csv'
 $bkdir = Join-Path $root 'backups\20261124_restart_all'
 New-Item -ItemType Directory -Force -Path $bkdir | Out-Null
 $bk = Join-Path $bkdir 'simulation_data_usd_before_restart.csv'
@@ -44,14 +46,14 @@ if (Test-Path $data) {
   "백업 $bk ($before 줄)"
 }
 Kill-Tree @('cmd.exe') '\s+/?c\s+"*([^"\s]*[\\/])?run_server\.bat(?:"|\s|$)' '서버 창'
-Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+"*([^"\s]*[\\/])?trading_server\.py(?:"|\s|$)' '서버 python'
+Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?"*([^"\s]*[\\/])?trading_server\.py(?:"|\s|$)' '서버 python'
 # 2) 클라
 if (-not $KeepClient) {
   Kill-Tree @('cmd.exe') '\s+/?c\s+"*([^"\s]*[\\/])?run_client\.bat(?:"|\s|$)' '클라 창'
-  Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+"*([^"\s]*[\\/])?trading_client\.py(?:"|\s|$)' '클라 python'
+  Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?"*([^"\s]*[\\/])?trading_client\.py(?:"|\s|$)' '클라 python'
 }
 Kill-Tree @('cmd.exe') '\s+/?c\s+"*([^"\s]*[\\/])?run_collector\.bat(?:"|\s|$)' '수집기 창'
-Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+"*([^"\s]*[\\/])?data_collector\.py(?:"|\s|$)' '수집기 python'
+Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?"*([^"\s]*[\\/])?data_collector\.py(?:"|\s|$)' '수집기 python'
 Start-Sleep -Seconds 2
 
 if ($backedUp) {

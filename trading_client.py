@@ -50,6 +50,11 @@ except NameError:
     _fallback_dir = os.getcwd()
 
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
+_WINDOWS_PAPER_STATE = None
+if os.name == "nt":
+    from paper_state_paths import windows_paper_root
+    _WINDOWS_PAPER_STATE = windows_paper_root()
+    _ANDROID_PUBLIC_DIR = _WINDOWS_PAPER_STATE[0]
 _BT_GATE_SELF_TEST = __name__ == "__main__" and sys.argv[1:2] == ['--test-bt-gate']
 if _BT_GATE_SELF_TEST:  # 로그 재생 시 쓰기 시험이나 명령 폴더 생성 없이 읽기만 한다.
     SCRIPT_DIR = _ANDROID_PUBLIC_DIR if os.path.isdir(_ANDROID_PUBLIC_DIR) else _fallback_dir
@@ -70,6 +75,8 @@ else:
                 time.sleep(0.5)
         SCRIPT_DIR = _ANDROID_PUBLIC_DIR
     except Exception:
+        if _WINDOWS_PAPER_STATE and _WINDOWS_PAPER_STATE[1]:
+            raise
         SCRIPT_DIR = _fallback_dir
 
 MARKET_SNAPSHOT = os.path.join(SCRIPT_DIR, "server_market.csv")

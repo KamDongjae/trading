@@ -37,6 +37,11 @@ except NameError:
     _fallback_dir = os.getcwd()
 
 _ANDROID_PUBLIC_DIR = "/storage/emulated/0/Documents"
+_WINDOWS_PAPER_STATE = None
+if os.name == "nt":
+    from paper_state_paths import windows_paper_root
+    _WINDOWS_PAPER_STATE = windows_paper_root()
+    _ANDROID_PUBLIC_DIR = _WINDOWS_PAPER_STATE[0]
 try:
     os.makedirs(_ANDROID_PUBLIC_DIR, exist_ok=True)
     _test_path = os.path.join(_ANDROID_PUBLIC_DIR, ".write_test")
@@ -45,6 +50,8 @@ try:
     os.remove(_test_path)
     SCRIPT_DIR = _ANDROID_PUBLIC_DIR
 except Exception:
+    if _WINDOWS_PAPER_STATE and _WINDOWS_PAPER_STATE[1]:
+        raise
     SCRIPT_DIR = _fallback_dir
 
 print(f"데이터 폴더: {SCRIPT_DIR}")
