@@ -2,7 +2,7 @@
 
 Reads reports/simulation_review/{runs,candidates,decisions}.json, which simulation_review.py
 exports on the Windows PC and auto_git_push.bat pushes to GitHub. Used by the cloud scheduled
-task that refreshes the dashboard and sends the Gmail summary.
+task that refreshes the dashboard (every 6 hours, after each review run).
 
     python simulation_mail_summary.py [--since RUN_ID]
 
