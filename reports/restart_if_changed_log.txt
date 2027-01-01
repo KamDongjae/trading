@@ -277,3 +277,38 @@
 [2027-01-01 06:37:36] restart_all 완료
 [2027-01-01 09:37:03] 정기 재시작(170분 경과) → restart_all 실행
 [2027-01-01 09:37:38] restart_all 완료
+[2027-01-01 12:37:08] 정기 재시작(170분 경과) → restart_all 실행
+[2027-01-01 12:37:09] restart_all 실패: 위치 D:\trading_main\restart_all.ps1:49 문자:48
++ Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?" ...
++                                                ~
+식 또는 문에서 예기치 않은 ']' 토큰입니다.
+
+위치 D:\trading_main\restart_all.ps1:49 문자:48
++ Kill-Tree @('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?" ...
++                                                ~
+식에 닫는 ')'가 없습니다.
+
+위치 D:\trading_main\restart_all.ps1:49 문자:73
++ ... ('python.exe','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?"*([^"\s]*[\ ...
++                                                                  ~
+'[' 뒤에 형식 이름이 없습니다.
+
+위치 D:\trading_main\restart_all.ps1:52 문자:51
++   Kill-Tree @('cmd.exe') '\s+/?c\s+"*([^"\s]*[\\/])?run_client\.bat(? ...
++                                                   ~
+식 또는 문에서 예기치 않은 ')' 토큰입니다.
+
+위치 D:\trading_main\restart_all.ps1:53 문자:86
++ ... ','pythonw.exe') '^("[^"]+"|\S+)\s+(?:-u\s+)?"*([^"\s]*[\\/])?trading ...
++                                                                 ~
+식 또는 문에서 예기치 않은 ')' 토큰입니다.
+
+위치 D:\trading_main\restart_all.ps1:55 문자:38
++ Kill-Tree @('cmd.exe') '\s+/?c\s+"*([^"\s]*[\\/])?run_collector\.bat( ...
++                                      ~
+'[' 뒤에 형식 이름이 없습니다.
+
+위치 D:\trading_main\restart_all.ps1:55 문자:89
++ ... e') '\s+/?c\s+"*([^"\s]*[\\/])?run_collector\.bat(?:"|\s|$)' '?섏쭛湲?李?
++                                                                          ~
+식에 닫는 ')'가 없습니다.
