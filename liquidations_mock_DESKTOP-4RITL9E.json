@@ -115,5 +115,14 @@
   "pnl": -54.17,
   "type": "강제청산",
   "device": "DESKTOP-4RITL9E"
+ },
+ {
+  "ticker": "BICO",
+  "side": "short",
+  "entry_time": "2027-01-01 15:05:16",
+  "exit_time": "2027-01-01 19:01:37",
+  "pnl": -108.38,
+  "type": "강제청산",
+  "device": "DESKTOP-4RITL9E"
  }
 ]
