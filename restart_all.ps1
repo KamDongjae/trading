@@ -2,7 +2,7 @@
 param([switch]$KeepClient)
 
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Users\K\Desktop\trading'
+$root = 'D:\trading_main'
 $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUNBUFFERED = '1'

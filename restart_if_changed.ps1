@@ -1,7 +1,7 @@
 ﻿# 세 Python 서비스의 코드 변경을 감지해 restart_all.ps1을 실행한다.
 # [2026-12-25] 코드 변경이 없어도 마지막 재시작 후 3시간(170분)이 지나면 정기 재시작(사용자 요청). 기록: reports\restart_periodic_state.txt
 $ErrorActionPreference = 'Continue'
-$root  = 'C:\Users\K\Desktop\trading'
+$root  = 'D:\trading_main'
 $state = Join-Path $root 'reports\restart_if_changed_state.txt'
 $log   = Join-Path $root 'reports\restart_if_changed_log.txt'
 $pstate = Join-Path $root 'reports\restart_periodic_state.txt'
